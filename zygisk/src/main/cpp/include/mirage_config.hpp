@@ -159,12 +159,30 @@ inline PropSpoofMode parse_prop_mode(const std::string &s) noexcept {
 }
 
 // ============================================================================
+// GPU 伪装模式：SAFE（默认安全兼容，不改 PCI ID 防引擎走错厂商分支）/ FULL（全量标识）
+// 两种模式均严格遵守「应用层边界隔离」，0 侵入 HWUI / WebView / Flutter / GPU 驱动
+// ============================================================================
+enum class GpuSpoofMode : uint8_t {
+    SAFE = 0,
+    FULL = 1,
+};
+
+inline const char *gpu_mode_to_str(GpuSpoofMode m) noexcept {
+    return (m == GpuSpoofMode::FULL) ? "full" : "safe";
+}
+
+inline GpuSpoofMode parse_gpu_mode(const std::string &s) noexcept {
+    if (s == "full" || s == "FULL") return GpuSpoofMode::FULL;
+    return GpuSpoofMode::SAFE;
+}
+
+// ============================================================================
 // 微模块 1：系统属性三引擎配置（Hook / 纯 COW / MountNS + Java Build 反射）
 // ============================================================================
 struct BuildModuleConfig {
     bool enabled = false;
-    PropSpoofMode prop_mode = PropSpoofMode::HOOK;           // 用户期望模式
-    PropSpoofMode effective_prop_mode = PropSpoofMode::HOOK; // 运行时实际生效模式（含安全降级）
+    PropSpoofMode prop_mode = PropSpoofMode::HOOK;
+    PropSpoofMode effective_prop_mode = PropSpoofMode::HOOK;
     bool force_spoof_sdk = false;
 
     std::unordered_map<std::string, std::string> prop_map;
@@ -187,10 +205,11 @@ struct BuildModuleConfig {
 };
 
 // ============================================================================
-// 微模块 2：OpenGL ES / Vulkan 独立渲染层 / MediaDrm / 屏幕高刷 / HDR 配置
+// 微模块 2：OpenGL ES / Vulkan 应用边界层 / MediaDrm / 屏幕高刷 / HDR 配置
 // ============================================================================
 struct GraphicsModuleConfig {
     bool enabled = false;
+    GpuSpoofMode gpu_mode = GpuSpoofMode::SAFE;
     int max_refresh_rate = 0;
     bool enable_hdr_spoof = false;
 
@@ -279,11 +298,11 @@ struct CpuClusterSpec {
 };
 
 struct VfsModuleConfig {
-    bool enabled = false;          // 聚合标志：enable_cpu || enable_mem || enable_vfs_nodes
-    bool enable_cpu = false;       // 伪装 CPU (/proc/cpuinfo, 核数, uname)
-    bool enable_mem = false;       // 伪装内存信息 (/proc/meminfo, sysinfo, DDR)
-    bool enable_vfs_nodes = false; // 伪装 CPU/GPU 文件节点 (/sys/devices/system/cpu/*, soc0, kgsl)
-    bool enable_mount_ns = false;  // 是否使用私有挂载命名空间方式伪装文件节点
+    bool enabled = false;
+    bool enable_cpu = false;
+    bool enable_mem = false;
+    bool enable_vfs_nodes = false;
+    bool enable_mount_ns = false;
 
     std::string cpu_hardware;
     std::string cpu_arch = "aarch64";

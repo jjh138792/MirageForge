@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cinttypes>
+#include <map>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -34,13 +35,11 @@ inline ino_t g_self_ino = 0;
 
 using PFN_loader_dlopen = void *(*)(const char *filename, int flags, const void *caller_addr);
 using PFN_loader_android_dlopen_ext = void *(*)(const char *filename, int flags, const void *extinfo, const void *caller_addr);
-using PFN_android_load_sphal_library = void *(*)(const char *name, int flag);
 
 inline void *(*orig_dlopen)(const char *filename, int flags) = nullptr;
 inline void *(*orig_android_dlopen_ext)(const char *filename, int flags, const void *extinfo) = nullptr;
 inline PFN_loader_dlopen orig_loader_dlopen = nullptr;
 inline PFN_loader_android_dlopen_ext orig_loader_android_dlopen_ext = nullptr;
-inline PFN_android_load_sphal_library orig_android_load_sphal_library = nullptr;
 
 inline void scan_and_commit_plt_hooks();
 
@@ -91,7 +90,6 @@ inline void init_linker_symbols() {
     orig_android_dlopen_ext = reinterpret_cast<decltype(orig_android_dlopen_ext)>(dlsym(RTLD_DEFAULT, "android_dlopen_ext"));
     orig_loader_dlopen = reinterpret_cast<PFN_loader_dlopen>(dlsym(RTLD_DEFAULT, "__loader_dlopen"));
     orig_loader_android_dlopen_ext = reinterpret_cast<PFN_loader_android_dlopen_ext>(dlsym(RTLD_DEFAULT, "__loader_android_dlopen_ext"));
-    orig_android_load_sphal_library = reinterpret_cast<PFN_android_load_sphal_library>(dlsym(RTLD_DEFAULT, "android_load_sphal_library"));
     if (!orig_loader_dlsym) {
         orig_loader_dlsym = reinterpret_cast<PFN_loader_dlsym>(dlsym(RTLD_DEFAULT, "__loader_dlsym"));
     }
@@ -116,14 +114,23 @@ inline bool ends_with_ext(const char *path, size_t path_len, const char *ext) no
     return std::memcmp(path + path_len - ext_len, ext, ext_len) == 0;
 }
 
-inline bool should_hook_elf_path(const char *path, size_t len) noexcept {
+inline bool should_hook_elf_path(const char *path, size_t len, bool *out_is_app) noexcept {
+    if (out_is_app) *out_is_app = false;
     if (path[0] != '/') return false;
 
+    // 绝对屏蔽模块自身、WebView、Flutter、Skia 与 GPU 驱动库
     if (std::strstr(path, "mirage_forge") != nullptr ||
         std::strncmp(path, "/data/adb/", 10) == 0 ||
         std::strstr(path, "libpairipcore") != nullptr ||
         std::strstr(path, "webviewchromium") != nullptr ||
-        std::strstr(path, "GLES_mali") != nullptr) {
+        std::strstr(path, "libmonochrome") != nullptr ||
+        std::strstr(path, "libtrichrome") != nullptr ||
+        std::strstr(path, "libflutter") != nullptr ||
+        std::strstr(path, "libimpeller") != nullptr ||
+        std::strstr(path, "libskia") != nullptr ||
+        std::strstr(path, "GLES_mali") != nullptr ||
+        std::strstr(path, "libadreno") != nullptr ||
+        std::strstr(path, "libVkLayer") != nullptr) {
         return false;
     }
 
@@ -145,29 +152,12 @@ inline bool should_hook_elf_path(const char *path, size_t len) noexcept {
     if (std::strncmp(path, "/data/", 6) == 0 ||
         std::strncmp(path, "/mnt/", 5) == 0 ||
         ends_with_ext(path, len, ".apk")) {
+        if (out_is_app) *out_is_app = true;
         return true;
     }
 
-    // 图形专属桥接库仅在开启「伪装 GPU」或高刷/HDR 时挂载（严守 0 改动）
-    if (g_cfg.gl.enabled || needs_display_lazy_hook()) {
-        static const char *const kGraphicsBridgeLibs[] = {
-            "libhardware.so",
-            "libvndksupport.so",
-            "libgraphicsenv.so",
-            "libEGL.so",
-            "libGLESv1_CM.so",
-            "libGLESv2.so",
-            "libGLESv3.so",
-            "libvulkan.so",
-            "libmediandk.so",
-            "libgui.so",
-            "libhwui.so",
-        };
-        for (const char *g : kGraphicsBridgeLibs) {
-            if (std::strcmp(fname, g) == 0) return true;
-        }
-    }
-
+    // 系统桥接库：彻底移除 libhwui / libvulkan / libEGL / libGLES* / libhardware / libvndksupport
+    // 系统 UI 渲染器与厂商驱动保持 100% 原生零改动！
     static const char *const kCoreBridgeLibs[] = {
         "libnativeloader.so",
         "libnativeloader_lazy.so",
@@ -193,24 +183,21 @@ inline bool should_hook_elf_path(const char *path, size_t len) noexcept {
     return false;
 }
 
-// 精准收紧增量扫描触发条件：杜绝 framework / connectivity / mapper / OpenCL 引发冗余全量扫描
+// 仅在加载 App 自身私有库或 Split APK 内嵌库时触发增量扫描，彻底杜绝系统库/驱动加载引发冗余扫描
 inline bool should_rescan_on_dlopen(const char *filename) noexcept {
     if (!filename || filename[0] == '\0') return false;
     if (std::strstr(filename, "libpairipcore") != nullptr ||
         std::strstr(filename, "webviewchromium") != nullptr ||
+        std::strstr(filename, "libmonochrome") != nullptr ||
+        std::strstr(filename, "libtrichrome") != nullptr ||
+        std::strstr(filename, "libflutter") != nullptr ||
+        std::strstr(filename, "libimpeller") != nullptr ||
+        std::strstr(filename, "libskia") != nullptr ||
         std::strstr(filename, "GLES_mali") != nullptr ||
         std::strstr(filename, "mapper.") != nullptr ||
         std::strstr(filename, "libOpenCL") != nullptr ||
         std::strstr(filename, "libframework-") != nullptr) {
         return false;
-    }
-
-    if (g_cfg.gl.enabled &&
-        (std::strstr(filename, "vulkan") != nullptr ||
-         std::strstr(filename, "libhardware") != nullptr ||
-         std::strstr(filename, "libGLESv") != nullptr ||
-         std::strstr(filename, "libEGL") != nullptr)) {
-        return true;
     }
 
     if (std::strncmp(filename, "/data/", 6) == 0 ||
@@ -219,18 +206,6 @@ inline bool should_rescan_on_dlopen(const char *filename) noexcept {
         return true;
     }
     return false;
-}
-
-inline void *hook_android_load_sphal_library(const char *name, int flag) {
-    void *handle = orig_android_load_sphal_library ? orig_android_load_sphal_library(name, flag) : nullptr;
-    if (handle && g_cfg.gl.enabled && name && std::strstr(name, "vulkan") != nullptr) {
-        ScopedHookGuard guard;
-        if (guard) {
-            emit_probe("SPHAL_LOAD", name, "Incremental GOT/PLT Hook");
-            scan_and_commit_plt_hooks();
-        }
-    }
-    return handle;
 }
 
 inline void *hook_dlsym_all(void *handle, const char *symbol) {
@@ -246,55 +221,42 @@ inline void *hook_dlsym_all(void *handle, const char *symbol) {
         return real_sym;
     }
 
+    // dlsym 仅注册在 App 私有 ELF 上，此处绝不会波及 libhwui / libvulkan / 厂商驱动
     if (g_cfg.gl.enabled) {
-        if (std::strcmp(symbol, "HMI") == 0) {
-            const auto *wrapped = wrap_hwvulkan_module_if_needed(static_cast<const HwModuleCompat *>(real_sym));
-            return const_cast<HwModuleCompat *>(wrapped);
-        }
-        if (std::strcmp(symbol, "android_load_sphal_library") == 0) {
-            auto fn = reinterpret_cast<PFN_android_load_sphal_library>(real_sym);
-            if (fn != hook_android_load_sphal_library) orig_android_load_sphal_library = fn;
-            return reinterpret_cast<void *>(hook_android_load_sphal_library);
-        }
-        if (std::strcmp(symbol, "hw_get_module") == 0) {
-            auto fn = reinterpret_cast<PFN_hw_get_module>(real_sym);
-            if (fn != hook_hw_get_module) orig_hw_get_module = fn;
-            return reinterpret_cast<void *>(hook_hw_get_module);
-        }
-        if (std::strcmp(symbol, "hw_get_module_by_class") == 0) {
-            auto fn = reinterpret_cast<PFN_hw_get_module_by_class>(real_sym);
-            if (fn != hook_hw_get_module_by_class) orig_hw_get_module_by_class = fn;
-            return reinterpret_cast<void *>(hook_hw_get_module_by_class);
-        }
-        if (std::strcmp(symbol, "vk_icdGetInstanceProcAddr") == 0) {
-            auto fn = reinterpret_cast<PFN_vkGetInstanceProcAddr>(real_sym);
-            if (fn != hook_icd_GetInstanceProcAddr) orig_icd_GetInstanceProcAddr = fn;
-            return reinterpret_cast<void *>(hook_icd_GetInstanceProcAddr);
-        }
         if (std::strcmp(symbol, "vkGetInstanceProcAddr") == 0) {
             auto fn = reinterpret_cast<PFN_vkGetInstanceProcAddr>(real_sym);
-            if (fn != hook_vkGetInstanceProcAddr) orig_vkGetInstanceProcAddr = fn;
+            if (fn != hook_vkGetInstanceProcAddr) {
+                __atomic_store_n(&orig_vkGetInstanceProcAddr, fn, __ATOMIC_RELEASE);
+            }
             return reinterpret_cast<void *>(hook_vkGetInstanceProcAddr);
         }
         if (std::strcmp(symbol, "vkGetPhysicalDeviceProperties") == 0) {
             auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(real_sym);
-            if (fn != hook_vkGetPhysicalDeviceProperties) orig_vkGetPhysicalDeviceProperties = fn;
+            if (fn != hook_vkGetPhysicalDeviceProperties) {
+                __atomic_store_n(&orig_vkGetPhysicalDeviceProperties, fn, __ATOMIC_RELEASE);
+            }
             return reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties);
         }
         if (std::strcmp(symbol, "vkGetPhysicalDeviceProperties2") == 0 ||
             std::strcmp(symbol, "vkGetPhysicalDeviceProperties2KHR") == 0) {
             auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(real_sym);
-            if (fn != hook_vkGetPhysicalDeviceProperties2) orig_vkGetPhysicalDeviceProperties2 = fn;
+            if (fn != hook_vkGetPhysicalDeviceProperties2) {
+                __atomic_store_n(&orig_vkGetPhysicalDeviceProperties2, fn, __ATOMIC_RELEASE);
+            }
             return reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2);
         }
         if (std::strcmp(symbol, "glGetString") == 0) {
             auto fn = reinterpret_cast<decltype(orig_glGetString)>(real_sym);
-            if (fn != hook_glGetString) orig_glGetString = fn;
+            if (fn != hook_glGetString) {
+                __atomic_store_n(&orig_glGetString, fn, __ATOMIC_RELEASE);
+            }
             return reinterpret_cast<void *>(hook_glGetString);
         }
         if (std::strcmp(symbol, "eglGetProcAddress") == 0) {
             auto fn = reinterpret_cast<decltype(orig_eglGetProcAddress)>(real_sym);
-            if (fn != hook_eglGetProcAddress) orig_eglGetProcAddress = fn;
+            if (fn != hook_eglGetProcAddress) {
+                __atomic_store_n(&orig_eglGetProcAddress, fn, __ATOMIC_RELEASE);
+            }
             return reinterpret_cast<void *>(hook_eglGetProcAddress);
         }
         if (std::strcmp(symbol, "AMediaDrm_getPropertyString") == 0) {
@@ -365,7 +327,7 @@ inline void *hook_android_dlopen_ext(const char *filename, int flags, const void
     return handle;
 }
 
-// 仅在启用 GPU 伪装或传统文件 PLT 回退时执行微秒级内存 GOT 直改（严守 0 改动与高性能）
+// 仅对 App 私有 ELF 与 Split APK 内嵌库执行微秒级内存 GOT 直改（0 侵入驱动与系统渲染器）
 inline void run_direct_got_patches() {
     const bool use_file_plt = should_use_file_io_plt();
     if (!g_cfg.gl.enabled && !use_file_plt) {
@@ -373,13 +335,10 @@ inline void run_direct_got_patches() {
     }
 
     std::vector<GotPatchSpec> specs;
-    specs.reserve(24);
+    specs.reserve(20);
 
     if (g_cfg.gl.enabled) {
-        specs.push_back({"android_load_sphal_library", reinterpret_cast<void *>(hook_android_load_sphal_library), reinterpret_cast<void **>(&orig_android_load_sphal_library)});
         specs.push_back({"dlsym", reinterpret_cast<void *>(hook_dlsym_all), reinterpret_cast<void **>(&orig_dlsym)});
-        specs.push_back({"hw_get_module", reinterpret_cast<void *>(hook_hw_get_module), reinterpret_cast<void **>(&orig_hw_get_module)});
-        specs.push_back({"hw_get_module_by_class", reinterpret_cast<void *>(hook_hw_get_module_by_class), reinterpret_cast<void **>(&orig_hw_get_module_by_class)});
         specs.push_back({"glGetString", reinterpret_cast<void *>(hook_glGetString), reinterpret_cast<void **>(&orig_glGetString)});
         specs.push_back({"eglGetProcAddress", reinterpret_cast<void *>(hook_eglGetProcAddress), reinterpret_cast<void **>(&orig_eglGetProcAddress)});
         specs.push_back({"vkGetInstanceProcAddr", reinterpret_cast<void *>(hook_vkGetInstanceProcAddr), reinterpret_cast<void **>(&orig_vkGetInstanceProcAddr)});
@@ -398,7 +357,7 @@ inline void run_direct_got_patches() {
         specs.push_back({"fopen64", reinterpret_cast<void *>(hook_fopen64), reinterpret_cast<void **>(&orig_fopen64)});
     }
 
-    uint32_t patched = apply_direct_got_patches_all(specs.data(), specs.size(), g_cfg.gl.enabled);
+    uint32_t patched = apply_direct_got_patches_all(specs.data(), specs.size());
     if (patched > 0 && g_cfg.probe.enabled) {
         emit_probe("GOT_DIRECT", "dl_iterate_phdr", "patched_slots=" + std::to_string(patched));
     }
@@ -420,7 +379,8 @@ inline void scan_and_commit_plt_hooks() {
     const bool use_popen_plt  = g_cfg.build.enabled && (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK);
     const bool use_loader_plt = needs_dynamic_loader_hooks();
 
-    std::set<std::pair<dev_t, ino_t>> batch_to_hook;
+    // key: (dev, inode), val: is_app_elf（严格隔离系统库与 App 边界）
+    std::map<std::pair<dev_t, ino_t>, bool> batch_to_hook;
     char line[1024];
 
     while (std::fgets(line, sizeof(line), fp)) {
@@ -459,18 +419,21 @@ inline void scan_and_commit_plt_hooks() {
             path[--len] = '\0';
         }
 
-        if (!should_hook_elf_path(path, len)) {
+        bool is_app = false;
+        if (!should_hook_elf_path(path, len, &is_app)) {
             continue;
         }
 
         g_hooked_elf_segments.insert(seg_id);
-        batch_to_hook.insert(std::make_pair(dev, inode));
+        auto key = std::make_pair(dev, inode);
+        batch_to_hook[key] = batch_to_hook[key] || is_app;
     }
     if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
 
-    for (const auto &elf_id : batch_to_hook) {
-        dev_t dev = elf_id.first;
-        ino_t inode = elf_id.second;
+    for (const auto &entry : batch_to_hook) {
+        dev_t dev = entry.first.first;
+        ino_t inode = entry.first.second;
+        bool is_app = entry.second;
 
         auto reg = [&](const char *sym, void *new_fn, void **orig_slot) {
             void **target_old = (orig_slot && *orig_slot == nullptr) ? orig_slot : &g_discard_old_slot;
@@ -480,10 +443,7 @@ inline void scan_and_commit_plt_hooks() {
         if (use_loader_plt) {
             reg("dlopen", reinterpret_cast<void *>(hook_dlopen), reinterpret_cast<void **>(&orig_dlopen));
             reg("android_dlopen_ext", reinterpret_cast<void *>(hook_android_dlopen_ext), reinterpret_cast<void **>(&orig_android_dlopen_ext));
-            if (g_cfg.gl.enabled) {
-                reg("android_load_sphal_library", reinterpret_cast<void *>(hook_android_load_sphal_library), reinterpret_cast<void **>(&orig_android_load_sphal_library));
-            }
-            if (g_cfg.gl.enabled || use_file_plt) {
+            if (is_app && (g_cfg.gl.enabled || use_file_plt)) {
                 reg("dlsym", reinterpret_cast<void *>(hook_dlsym_all), reinterpret_cast<void **>(&orig_dlsym));
             }
         }
@@ -544,9 +504,8 @@ inline void scan_and_commit_plt_hooks() {
             reg("uname", reinterpret_cast<void *>(hook_uname), reinterpret_cast<void **>(&orig_uname));
         }
 
-        if (g_cfg.gl.enabled) {
-            reg("hw_get_module", reinterpret_cast<void *>(hook_hw_get_module), reinterpret_cast<void **>(&orig_hw_get_module));
-            reg("hw_get_module_by_class", reinterpret_cast<void *>(hook_hw_get_module_by_class), reinterpret_cast<void **>(&orig_hw_get_module_by_class));
+        // 图形 API 仅对 App 私有 ELF 注册（Java OpenGL ES 由 install_java_gles_hooks 独立接管）
+        if (g_cfg.gl.enabled && is_app) {
             reg("glGetString", reinterpret_cast<void *>(hook_glGetString), reinterpret_cast<void **>(&orig_glGetString));
             reg("eglGetProcAddress", reinterpret_cast<void *>(hook_eglGetProcAddress), reinterpret_cast<void **>(&orig_eglGetProcAddress));
             reg("vkGetInstanceProcAddr", reinterpret_cast<void *>(hook_vkGetInstanceProcAddr), reinterpret_cast<void **>(&orig_vkGetInstanceProcAddr));

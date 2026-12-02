@@ -25,7 +25,7 @@ struct GotPatchSpec {
     void **orig_out;
 };
 
-// 直接基于内存中已有的 PT_GNU_RELRO / PT_LOAD 推算槽位原始页权限，彻底消除 /proc/self/maps I/O
+// 直接基于内存中已有的 PT_GNU_RELRO / PT_LOAD 推算槽位原始页权限，0 文件 I/O
 inline int infer_slot_prot_from_phdr(const struct dl_phdr_info *info, uintptr_t slot_addr) noexcept {
     uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
@@ -105,30 +105,69 @@ inline bool is_got_reloc_type(uint32_t r_type) noexcept {
 #endif
 }
 
-inline bool should_direct_got_patch_phdr(const char *name, bool gl_enabled) noexcept {
+// 严格应用层边界过滤：仅修补 App 自身私有 .so 与 Split APK 内嵌库
+// 绝对跳过所有系统库、GPU 驱动、libhwui (Skia)、Flutter 与 Chromium WebView，根治图形渲染闪退
+inline bool should_direct_got_patch_phdr(const char *name) noexcept {
     if (!name || name[0] == '\0') return false;
+
     if (std::strstr(name, "mirage_forge") != nullptr ||
         std::strncmp(name, "/data/adb/", 10) == 0 ||
         std::strstr(name, "libpairipcore") != nullptr ||
         std::strstr(name, "webviewchromium") != nullptr ||
+        std::strstr(name, "libmonochrome") != nullptr ||
+        std::strstr(name, "libtrichrome") != nullptr ||
+        std::strstr(name, "libflutter") != nullptr ||
+        std::strstr(name, "libimpeller") != nullptr ||
+        std::strstr(name, "libskia") != nullptr ||
         std::strstr(name, "GLES_mali") != nullptr ||
         std::strstr(name, "libllvm") != nullptr ||
-        std::strstr(name, "libadreno") != nullptr) {
+        std::strstr(name, "libadreno") != nullptr ||
+        std::strstr(name, "libVkLayer") != nullptr) {
         return false;
+    }
+
+    // 所有系统/厂商绝对路径一律放行，0 侵入系统渲染器与驱动
+    if (name[0] == '/') {
+        bool is_app_path = (std::strncmp(name, "/data/", 6) == 0) ||
+                           (std::strncmp(name, "/mnt/", 5) == 0) ||
+                           (std::strstr(name, ".apk") != nullptr);
+        if (!is_app_path) {
+            return false;
+        }
     }
 
     const char *slash = std::strrchr(name, '/');
     const char *fname = slash ? (slash + 1) : name;
 
-    // 跳过所有系统基础与巨型框架库，保持零拖慢
+    // 精确屏蔽系统图形库与驱动（注意精确匹配 libvulkan.so，避免误杀 App 内嵌 libvulkan_info.so）
+    static const char *const kSkipExact[] = {
+        "libvulkan.so",
+        "libhwui.so",
+        "libvndksupport.so",
+        "libhardware.so",
+        "libEGL.so",
+        "libGLESv1_CM.so",
+        "libGLESv2.so",
+        "libGLESv3.so",
+        "libgui.so",
+        "libmediandk.so",
+        "libflutter.so",
+    };
+    for (const char *ex : kSkipExact) {
+        if (std::strcmp(fname, ex) == 0) {
+            return false;
+        }
+    }
+
     static const char *const kSkipPrefixes[] = {
         "libc.", "libdl.", "libm.", "libz.", "liblog.",
         "libart", "libdex", "linker", "libopenjdk", "libicu",
         "libandroid", "libjavacore", "libbase", "libc++", "libutils",
         "libbinder", "libframework", "libcrypto", "libssl", "libsqlite",
-        "libskia", "libgui", "libui.", "libinput", "libmedia",
+        "libskia", "libui.", "libinput", "libmedia",
         "libstagefright", "libaudio", "libcamera", "libhidl", "libfmq",
         "libnativehelper", "libnativeloader", "mapper.", "libOpenCL",
+        "vulkan.", "libEGL_", "libGLES_",
     };
     for (const char *pfx : kSkipPrefixes) {
         if (std::strncmp(fname, pfx, std::strlen(pfx)) == 0) {
@@ -136,31 +175,11 @@ inline bool should_direct_got_patch_phdr(const char *name, bool gl_enabled) noex
         }
     }
 
-    // 1. 仅在开启「伪装 GPU」时才触碰图形/Vulkan 系统与 HAL 桥接库（严格遵守 0 改动）
-    if (gl_enabled) {
-        if (std::strcmp(fname, "libvulkan.so") == 0 ||
-            std::strcmp(fname, "libhwui.so") == 0 ||
-            std::strcmp(fname, "libvndksupport.so") == 0 ||
-            std::strcmp(fname, "libhardware.so") == 0 ||
-            std::strcmp(fname, "libEGL.so") == 0 ||
-            std::strcmp(fname, "libGLESv1_CM.so") == 0 ||
-            std::strcmp(fname, "libGLESv2.so") == 0 ||
-            std::strcmp(fname, "libGLESv3.so") == 0 ||
-            std::strncmp(fname, "vulkan.", 7) == 0) {
-            return true;
-        }
-    }
-
-    // 2. 应用自身库及未解压 Split APK 内嵌库（含 Bionic 返回的无路径裸 SONAME）
-    if (std::strstr(name, ".apk") != nullptr ||
-        std::strncmp(name, "/data/", 6) == 0 ||
-        std::strncmp(name, "/mnt/", 5) == 0) {
+    if (name[0] == '/') {
         return true;
     }
-    if (slash == nullptr && std::strstr(fname, ".so") != nullptr) {
-        return true;
-    }
-    return false;
+    // Bionic 对未解压 Split APK 内嵌 .so 在 dlpi_name 中常仅保留无 '/' 裸 SONAME（如 libvulkan_info.so）
+    return std::strstr(fname, ".so") != nullptr;
 }
 
 inline std::mutex g_direct_got_mtx;
@@ -169,7 +188,6 @@ inline std::unordered_set<uintptr_t> g_direct_got_bases;
 struct DirectGotIterateCtx {
     const GotPatchSpec *specs;
     size_t spec_count;
-    bool gl_enabled;
     uintptr_t page_sz;
     uint64_t char_mask[2]; // 128-bit ASCII 首字符快筛位图
     uint32_t patched_slots;
@@ -185,7 +203,7 @@ inline int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
     if (!info || !ctx || info->dlpi_addr == 0 || !info->dlpi_phdr) return 0;
 
     const char *name = info->dlpi_name ? info->dlpi_name : "";
-    if (!should_direct_got_patch_phdr(name, ctx->gl_enabled)) return 0;
+    if (!should_direct_got_patch_phdr(name)) return 0;
 
     uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
     if (!g_direct_got_bases.insert(base).second) {
@@ -311,8 +329,7 @@ inline int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
 
 inline uint32_t apply_direct_got_patches_all(
     const GotPatchSpec *specs,
-    size_t spec_count,
-    bool gl_enabled) {
+    size_t spec_count) {
     if (!specs || spec_count == 0) return 0;
     ErrnoRestorer errno_guard;
     if (!g_direct_got_mtx.try_lock()) return 0;
@@ -320,7 +337,7 @@ inline uint32_t apply_direct_got_patches_all(
     long psz = sysconf(_SC_PAGESIZE);
     if (psz <= 0) psz = 4096;
 
-    DirectGotIterateCtx ctx{specs, spec_count, gl_enabled, static_cast<uintptr_t>(psz), {0, 0}, 0};
+    DirectGotIterateCtx ctx{specs, spec_count, static_cast<uintptr_t>(psz), {0, 0}, 0};
     for (size_t i = 0; i < spec_count; ++i) {
         unsigned char c0 = static_cast<unsigned char>(specs[i].symbol[0]);
         if (c0 < 128) {

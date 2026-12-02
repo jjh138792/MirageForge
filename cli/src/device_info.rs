@@ -154,7 +154,96 @@ fn detect_ram_gb() -> i32 {
     16
 }
 
+fn parse_mali_gpuinfo_text(raw: &str) -> Option<String> {
+    let line = raw.lines().next()?.trim();
+    if line.is_empty() {
+        return None;
+    }
+    // 典型格式: "Mali-G710 7 cores 0x0000" 或 "Immortalis-G925 MC12 12 cores 0x0000"
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut name_parts: Vec<&str> = Vec::new();
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if idx > 0
+            && (tok.eq_ignore_ascii_case("cores")
+                || tok.eq_ignore_ascii_case("core")
+                || tok.starts_with("0x")
+                || tok.starts_with("0X")
+                || tok.chars().all(|c| c.is_ascii_digit()))
+        {
+            break;
+        }
+        name_parts.push(tok);
+    }
+    let name = name_parts.join(" ");
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn detect_mali_sysfs_gpu() -> Option<String> {
+    let direct = read_file_str("/sys/class/misc/mali0/device/gpuinfo");
+    if let Some(name) = parse_mali_gpuinfo_text(&direct) {
+        return Some(name);
+    }
+
+    if let Ok(entries) = fs::read_dir("/sys/devices/platform") {
+        for ent in entries.flatten() {
+            let p = ent.path().join("gpuinfo");
+            if p.exists() {
+                if let Ok(raw) = fs::read_to_string(&p) {
+                    if let Some(name) = parse_mali_gpuinfo_text(&raw) {
+                        return Some(name);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_known_gpu_from_line(line: &str) -> Option<String> {
+    const PREFIXES: &[&str] = &[
+        "Adreno",
+        "Mali-",
+        "Immortalis-",
+        "Xclipse",
+        "PowerVR",
+        "Maleoon",
+    ];
+    for &pfx in PREFIXES {
+        if let Some(pos) = line.find(pfx) {
+            let tail = &line[pos..];
+            let end = tail
+                .find(|c| c == ',' || c == '"' || c == ')' || c == ';' || c == '\n' || c == '\r')
+                .unwrap_or(tail.len());
+            let mut candidate = tail[..end].trim().to_string();
+            // 保留 "Adreno (TM) 830" 中的 "(TM)" 闭合括号
+            if candidate.contains("(TM") && !candidate.contains("(TM)") {
+                let rest_after = &tail[end..];
+                if let Some(after_tm) = rest_after.strip_prefix(')') {
+                    let end2 = after_tm
+                        .find(|c| c == ',' || c == '"' || c == ';' || c == '\n' || c == '\r')
+                        .unwrap_or(after_tm.len());
+                    candidate.push(')');
+                    candidate.push_str(after_tm[..end2].trim_end());
+                }
+            }
+            let cleaned = candidate.trim().to_string();
+            if cleaned.len() >= 5 {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
 fn detect_gpu_renderer(board: &str, soc_model: &str) -> String {
+    // 1. 高通 Adreno 原生内核节点
     let kgsl = read_file_str("/sys/class/kgsl/kgsl-3d0/gpu_model")
         .trim()
         .to_string();
@@ -162,6 +251,12 @@ fn detect_gpu_renderer(board: &str, soc_model: &str) -> String {
         return kgsl;
     }
 
+    // 2. ARM Mali / Immortalis 原生内核节点（覆盖 Pixel Tensor / 天玑 / Exynos）
+    if let Some(mali) = detect_mali_sysfs_gpu() {
+        return mali;
+    }
+
+    // 3. SurfaceFlinger（同时兼容传统 GLES 行与 Android 15~17 SkiaVK / Vulkan 行）
     let sf = run_cmd_stdout("dumpsys", &["SurfaceFlinger"]);
     for line in sf.lines() {
         if let Some(pos) = line.find("GLES:") {
@@ -172,12 +267,63 @@ fn detect_gpu_renderer(board: &str, soc_model: &str) -> String {
             }
         }
     }
+    for line in sf.lines() {
+        if line.contains("Vulkan")
+            || line.contains("RenderEngine")
+            || line.contains("deviceName")
+            || line.contains("GPU")
+        {
+            if let Some(found) = extract_known_gpu_from_line(line) {
+                return found;
+            }
+        }
+    }
+
+    // 4. dumpsys gpu 兜底（Android 11+）
+    let gpu_dump = run_cmd_stdout("dumpsys", &["gpu"]);
+    for line in gpu_dump.lines() {
+        if let Some(found) = extract_known_gpu_from_line(line) {
+            return found;
+        }
+    }
+
+    // 5. 常见平台明确映射（避免未知平台误落入 infer_topology 默认的 Adreno 830）
+    let sig = format!("{} {}", board, soc_model).to_ascii_lowercase();
+    if sig.contains("gs101") || sig.contains("oriole") || sig.contains("raven") || sig.contains("bluejay") {
+        return "Mali-G78".into();
+    }
+    if sig.contains("gs201") || sig.contains("panther") || sig.contains("cheetah") || sig.contains("lynx") {
+        return "Mali-G710".into();
+    }
+    if sig.contains("zuma") || sig.contains("shiba") || sig.contains("husky") || sig.contains("tokay") || sig.contains("caiman") || sig.contains("komodo") {
+        return "Mali-G715".into();
+    }
+    if sig.contains("laguna") {
+        return "PowerVR DXT-48-1536".into();
+    }
+
+    let known_inferable = sig.contains("sm8")
+        || sig.contains("sm7")
+        || sig.contains("sdm")
+        || sig.contains("sun")
+        || sig.contains("pineapple")
+        || sig.contains("kalama")
+        || sig.contains("taro")
+        || sig.contains("lahaina")
+        || sig.contains("kona")
+        || sig.contains("mt6")
+        || sig.contains("dimensity")
+        || sig.contains("exynos")
+        || sig.contains("s5e");
+    if known_inferable {
+        return infer_topology(board, soc_model).gl_renderer.to_string();
+    }
 
     let egl = first_non_empty(&["ro.hardware.vulkan", "ro.hardware.egl"]);
-    if !egl.is_empty() && egl != "adreno" && egl != "mali" {
+    if !egl.is_empty() {
         return egl;
     }
-    infer_topology(board, soc_model).gl_renderer.to_string()
+    "Unknown GPU".into()
 }
 
 fn find_exec(candidates: &[&str], cmd_name: &str) -> Option<String> {
@@ -425,7 +571,7 @@ pub fn clone_host_as_template(custom_id: Option<&str>) -> Option<DeviceTemplate>
         tpl.soc_machine = soc_machine;
     }
 
-    if !info.gpu_renderer.is_empty() {
+    if !info.gpu_renderer.is_empty() && info.gpu_renderer != "Unknown GPU" {
         tpl.gl_renderer = info.gpu_renderer.clone();
         tpl.vk_device_name = info.gpu_renderer;
     }

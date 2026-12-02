@@ -194,7 +194,7 @@ public:
             }
         }
 
-        // 3. 同步汇报 Phase 1 状态并按需通过 SCM_RIGHTS 接收独立 socketpair（绝不复用 Zygisk 原生 fd 跨阶段）
+        // 3. 同步汇报 Phase 1 状态并按需通过 SCM_RIGHTS 接收独立 socketpair
         bool will_hook_am_mem = (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0);
         bool pre_resident = needs_any_plt_hooks() || will_hook_am_mem;
         uint8_t has_pre_status = 1;
@@ -214,7 +214,6 @@ public:
         int rx_fds[4] = {-1, -1, -1, -1};
         int rx_cnt = recv_fds_over_unix(fd, &granted_mask, rx_fds, 4);
 
-        // Zygisk 原生 companion fd 任务全部完成，立刻干净关闭！
         close(fd);
 
         int idx = 0;
@@ -237,8 +236,6 @@ public:
         g_cfg.active = true;
         pending_vfs_ns_ = want_vfs_ns;
 
-        // 若需在 postAppSpecialize 执行 Phase 2 VFS MountNS，延后 PLT 扫描至 MountNS 完成后
-        // （挂载成功即彻底免挂 29 个文件 I/O PLT Hook）
         if (pending_vfs_ns_) {
             return;
         }
@@ -271,7 +268,6 @@ public:
                     status_diag_ += vfs_sum.diag;
                 }
 
-                // 将最终哨兵核验结果回传 Companion 刷新 runtime_status.json
                 uint8_t has_post_ack = 1;
                 write_full(phase2_vfs_fd_, &has_post_ack, sizeof(has_post_ack));
                 write_full(phase2_vfs_fd_, &vfs_sum.vfs_mounted, sizeof(vfs_sum.vfs_mounted));
@@ -306,6 +302,9 @@ public:
             reflect_java_build_fields(env);
             g_cfg.build.wipe_volatile_reflection_maps();
         }
+        if (g_cfg.gl.enabled) {
+            install_java_gles_hooks(api, env);
+        }
         if (will_hook_am_mem) {
             install_java_memory_info_hook(api, env);
         }
@@ -313,7 +312,9 @@ public:
             try_lazy_spoof_display_modes();
         }
 
-        if (!need_resident_hooks_ && !g_binder_mem_hooked.load(std::memory_order_acquire)) {
+        if (!need_resident_hooks_ &&
+            !g_binder_mem_hooked.load(std::memory_order_acquire) &&
+            !g_java_gles_hooked.load(std::memory_order_acquire)) {
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         }
     }
@@ -345,6 +346,7 @@ private:
             else if (k == "META:PROP_MODE")        { g_cfg.build.prop_mode = parse_prop_mode(v); has_prop_mode = true; }
             else if (k == "META:ENABLE_COW_PROP")  legacy_cow_on = (v == "1");
             else if (k == "META:ENABLE_GL")        g_cfg.gl.enabled = (v == "1");
+            else if (k == "META:GPU_MODE")         g_cfg.gl.gpu_mode = parse_gpu_mode(v);
             else if (k == "META:ENABLE_HDR")       g_cfg.gl.enable_hdr_spoof = (v == "1");
             else if (k == "META:ENABLE_VFS")       legacy_vfs_on = (v == "1");
             else if (k == "META:ENABLE_CPU")       { g_cfg.vfs.enable_cpu = (v == "1"); has_granular_vfs = true; }
@@ -794,7 +796,7 @@ static void companion_handler(int fd) {
     // 1. Phase 1：同步处理系统属性 MountNS
     (void)companion_handle_prop_mount_ns_sync(fd, app_pid);
 
-    // 2. 同步接收 Phase 1 状态并立即落盘 runtime_status.json（必成功、绝不丢失）
+    // 2. 同步接收 Phase 1 状态并立即落盘 runtime_status.json
     uint8_t has_pre_status = 0;
     if (!read_full(fd, &has_pre_status, sizeof(has_pre_status)) || has_pre_status == 0) {
         return;
