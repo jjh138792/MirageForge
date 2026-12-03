@@ -2,15 +2,15 @@
 // Copyright (c) 2025-2026 jjh138792
 // MirageForge: https://github.com/jjh138792/MirageForge
 
+use crate::daemon::get_running_daemon_pid;
 use crate::fs_atomic::{ensure_dir, is_safe_token, read_file_str, write_file_atomic};
-use crate::models::{DATA_ROOT_DIR, KNOWN_PKGS_DB, WATCHER_PID_FILE};
+use crate::models::{DATA_ROOT_DIR, KNOWN_PKGS_DB};
 use crate::store::StoreEngine;
 use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
 use std::io;
 use std::os::raw::{c_char, c_int, c_void};
-use std::process;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -38,7 +38,7 @@ extern "C" {
     fn close(fd: c_int) -> c_int;
 }
 
-// 内置安全排除名单：防止误将 Root 管理器、WebUI 宿主或终端工具加入伪装
+// 内置安全排除名单：防止误将 Root 管理器、WebUI 宿主、WebView 或终端工具加入伪装
 const BUILTIN_EXACT_EXCLUDES: &[&str] = &[
     "me.weishu.kernelsu",
     "com.rifsxd.ksunext",
@@ -52,6 +52,8 @@ const BUILTIN_EXACT_EXCLUDES: &[&str] = &[
     "org.lsposed.manager",
     "com.termux",
     "com.android.shell",
+    "com.google.android.webview",
+    "com.android.webview",
 ];
 
 const BUILTIN_KEYWORD_EXCLUDES: &[&str] = &[
@@ -65,18 +67,7 @@ const BUILTIN_KEYWORD_EXCLUDES: &[&str] = &[
 ];
 
 pub fn get_running_watcher_pid() -> Option<u32> {
-    let raw = read_file_str(WATCHER_PID_FILE);
-    let pid = raw.trim().parse::<u32>().ok()?;
-    if pid == 0 || pid == process::id() {
-        return None;
-    }
-    let cmdline = fs::read(format!("/proc/{}/cmdline", pid)).ok()?;
-    let cmd_str = String::from_utf8_lossy(&cmdline);
-    if cmd_str.contains("mirageforge_cli") && cmd_str.contains("watch-installs") {
-        Some(pid)
-    } else {
-        None
-    }
+    get_running_daemon_pid()
 }
 
 pub fn parse_installed_user_packages() -> BTreeSet<String> {
@@ -211,7 +202,7 @@ fn read_packages_mtime() -> Option<SystemTime> {
     fs::metadata(PACKAGES_LIST_PATH).ok()?.modified().ok()
 }
 
-fn run_fallback_mtime_loop() {
+fn run_fallback_mtime_loop<F: Fn()>(on_added: &F) {
     let mut last_mtime = read_packages_mtime();
     loop {
         thread::sleep(Duration::from_secs(12));
@@ -219,29 +210,25 @@ fn run_fallback_mtime_loop() {
         if cur != last_mtime {
             last_mtime = cur;
             thread::sleep(Duration::from_millis(500));
-            let _ = scan_once(false);
+            if scan_once(false) > 0 {
+                on_added();
+            }
         }
     }
 }
 
-pub fn run_watch_daemon() {
-    if get_running_watcher_pid().is_some() {
-        return;
-    }
-
-    ensure_dir(DATA_ROOT_DIR, 0o700);
-    write_file_atomic(WATCHER_PID_FILE, &format!("{}\n", process::id()), 0o600);
-
-    // 启动先确保基线快照已就绪，并补扫一次开机前可能已变化的状态
+/// 嵌入在统一守护中枢内的零耗电 inotify 监听循环：
+/// 命中新安装应用并写入 .conf 后，立即回调 on_added() 刷新守护内存热缓存
+pub fn run_watch_loop_embedded<F: Fn()>(on_added: F) {
     if load_known_packages().is_empty() {
         let _ = scan_once(true);
-    } else {
-        let _ = scan_once(false);
+    } else if scan_once(false) > 0 {
+        on_added();
     }
 
     let fd = unsafe { inotify_init1(0) };
     if fd < 0 {
-        run_fallback_mtime_loop();
+        run_fallback_mtime_loop(&on_added);
         return;
     }
 
@@ -249,7 +236,7 @@ pub fn run_watch_daemon() {
         Ok(c) => c,
         Err(_) => {
             unsafe { close(fd) };
-            run_fallback_mtime_loop();
+            run_fallback_mtime_loop(&on_added);
             return;
         }
     };
@@ -258,7 +245,7 @@ pub fn run_watch_daemon() {
     let wd = unsafe { inotify_add_watch(fd, c_dir.as_ptr(), mask) };
     if wd < 0 {
         unsafe { close(fd) };
-        run_fallback_mtime_loop();
+        run_fallback_mtime_loop(&on_added);
         return;
     }
 
@@ -309,9 +296,10 @@ pub fn run_watch_daemon() {
         }
 
         if packages_touched {
-            // 防抖：等待 PackageManagerService 完成原子写入后再扫描
             thread::sleep(Duration::from_millis(600));
-            let _ = scan_once(false);
+            if scan_once(false) > 0 {
+                on_added();
+            }
         }
     }
 }

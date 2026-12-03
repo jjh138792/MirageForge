@@ -15,10 +15,14 @@ pub const CONFIG_JSON: &str = "/data/adb/mirage_forge/config.json";
 pub const AUTO_SPOOF_JSON: &str = "/data/adb/mirage_forge/auto_spoof.json";
 pub const KNOWN_PKGS_DB: &str = "/data/adb/mirage_forge/known_pkgs.db";
 pub const WATCHER_PID_FILE: &str = "/data/adb/mirage_forge/watch_installs.pid";
+pub const DAEMON_PID_FILE: &str = "/data/adb/mirage_forge/daemon.pid";
+pub const DAEMON_LOCK_FILE: &str = "/data/adb/mirage_forge/daemon.lock";
+pub const IPC_SOCK_PATH: &str = "/data/adb/mirage_forge/.ipc.sock";
 pub const RUNTIME_STATUS_FILE: &str = "/data/adb/mirage_forge/runtime_status.json";
 pub const LAUNCH_LOG_FILE: &str = "/data/adb/mirage_forge/launch_history.log";
 pub const PROBE_LOG_FILE: &str = "/data/adb/mirage_forge/probe_events.log";
 pub const CRASH_LOG_FILE: &str = "/data/adb/mirage_forge/crash_events.log";
+pub const FLIGHT_LOG_FILE: &str = "/data/adb/mirage_forge/flight_log.jsonl";
 
 #[derive(Debug, Clone)]
 pub struct ModuleMeta {
@@ -51,7 +55,7 @@ pub fn read_module_meta() -> ModuleMeta {
         version = env!("CARGO_PKG_VERSION").to_string();
     }
     if version_code == 0 {
-        version_code = 130;
+        version_code = 140;
     }
 
     ModuleMeta {
@@ -132,6 +136,7 @@ fn default_kernel_rel() -> String { "6.6.30-android15-8-g94b8f12ab4c1".into() }
 fn default_kernel_ver() -> String { "#1 SMP PREEMPT Fri Nov 15 12:00:00 UTC 2025".into() }
 fn default_true() -> bool { true }
 fn default_prop_mode_cow() -> String { "cow".into() }
+fn default_one_u32() -> u32 { 1 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceTemplate {
@@ -180,7 +185,6 @@ pub struct DeviceTemplate {
     #[serde(rename = "FINGERPRINT", default)]
     pub fingerprint: String,
 
-    // OpenGL ES 渲染层参数
     #[serde(rename = "GL_VENDOR", default = "default_gl_vendor")]
     pub gl_vendor: String,
     #[serde(rename = "GL_RENDERER", default = "default_gl_renderer")]
@@ -188,7 +192,6 @@ pub struct DeviceTemplate {
     #[serde(rename = "GL_VERSION", default = "default_gl_version")]
     pub gl_version: String,
 
-    // Vulkan 独立渲染层参数
     #[serde(rename = "VK_DEVICE_NAME", default)]
     pub vk_device_name: String,
     #[serde(rename = "VK_VENDOR_ID", default)]
@@ -317,9 +320,6 @@ impl DeviceTemplate {
     }
 }
 
-// ============================================================================
-// 单应用专属局部覆写（无需复制整套模板即可按 App 微调内存/核数/附加属性）
-// ============================================================================
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppOverrides {
     #[serde(
@@ -352,7 +352,6 @@ impl AppOverrides {
     }
 }
 
-// 中间反序列化结构：无损兼容 1.2.x 旧版 config.json (cowProp -> propMode="cow", vfs -> cpu/mem/vfsNodes)
 #[derive(Deserialize)]
 struct AppRouteDe {
     #[serde(rename = "tplId")]
@@ -396,11 +395,11 @@ pub struct AppRoute {
     pub tpl_id: String,
     pub build: bool,
     #[serde(rename = "propMode")]
-    pub prop_mode: String, // "hook" | "cow" | "mount_ns"
+    pub prop_mode: String,
     #[serde(rename = "cowProp")]
-    pub cow_prop: bool, // 兼容只读衍生位：build && prop_mode == "cow"
+    pub cow_prop: bool,
     pub gl: bool,
-    pub vfs: bool, // 兼容聚合位：cpu || mem || vfs_nodes
+    pub vfs: bool,
     pub cpu: bool,
     pub mem: bool,
     #[serde(rename = "vfsNodes")]
@@ -492,9 +491,6 @@ pub fn sanitize_refresh_rate(hz: i32) -> i32 {
     }
 }
 
-// ============================================================================
-// 新安装应用自动加入伪装配置（由 inotify 守护进程热读取）
-// ============================================================================
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AutoSpoofConfig {
     #[serde(default)]
@@ -587,9 +583,6 @@ impl AutoSpoofConfig {
     }
 }
 
-// ============================================================================
-// Zygisk Companion 落盘的真实运行态徽章记录 (runtime_status.json)
-// ============================================================================
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeStatusEntry {
     #[serde(default)]
@@ -617,7 +610,106 @@ pub struct RuntimeStatusEntry {
 }
 
 // ============================================================================
-// 零第三方依赖的 URL-Safe Base64 编解码器（供 mf:// 分享码与局部覆写持久化共用）
+// v1.4.0 私有 UDS JSON-RPC 协议与飞行记录仪基础数据模型
+// ============================================================================
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcRequest {
+    #[serde(default = "default_one_u32")]
+    pub v: u32,
+    #[serde(default)]
+    pub id: u64,
+    pub op: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RpcResponse {
+    pub v: u32,
+    pub id: u64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub err: Option<String>,
+}
+
+impl RpcResponse {
+    pub fn ok(id: u64, data: serde_json::Value) -> Self {
+        Self {
+            v: 1,
+            id,
+            ok: true,
+            data: Some(data),
+            err: None,
+        }
+    }
+
+    pub fn err(id: u64, msg: impl Into<String>) -> Self {
+        Self {
+            v: 1,
+            id,
+            ok: false,
+            data: None,
+            err: Some(msg.into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DaemonPingInfo {
+    pub pid: u32,
+    #[serde(rename = "uptimeSec")]
+    pub uptime_sec: u64,
+    pub version: String,
+    #[serde(rename = "cachedApps")]
+    pub cached_apps: usize,
+    #[serde(rename = "runtimeStatuses")]
+    pub runtime_statuses: usize,
+    #[serde(rename = "bufferedLogs")]
+    pub buffered_logs: usize,
+    #[serde(rename = "watcherActive")]
+    pub watcher_active: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FlightLogEvent {
+    #[serde(default)]
+    pub ts: i64,
+    #[serde(default)]
+    pub dt_ms: u32,
+    #[serde(default)]
+    pub sid: String,
+    #[serde(default)]
+    pub pid: i32,
+    #[serde(default)]
+    pub pkg: String,
+    #[serde(default)]
+    pub proc: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub level: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub result: String,
+    #[serde(default)]
+    pub errno: i32,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stack: String,
+    #[serde(default = "default_one_u32")]
+    pub count: u32,
+}
+
+// ============================================================================
+// 零第三方依赖的 URL-Safe Base64 编解码器
 // ============================================================================
 const B64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 

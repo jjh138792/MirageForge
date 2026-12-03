@@ -6,10 +6,11 @@ use crate::compiler::compile_modular_conf;
 use crate::fs_atomic::{
     ensure_dir, ensure_empty_log_file, is_safe_token, read_file_str, write_file_atomic,
 };
+use crate::ipc;
 use crate::models::*;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::process::Command;
+use std::process::{self, Command};
 
 pub struct StoreEngine {
     pub meta: ModuleMeta,
@@ -26,6 +27,14 @@ impl StoreEngine {
             routes: BTreeMap::new(),
             auto_spoof: AutoSpoofConfig::default(),
         }
+    }
+
+    fn is_self_daemon_process() -> bool {
+        read_file_str(DAEMON_PID_FILE)
+            .trim()
+            .parse::<u32>()
+            .ok()
+            == Some(process::id())
     }
 
     pub fn init_storage(&mut self, seed_defaults: bool) {
@@ -171,6 +180,9 @@ impl StoreEngine {
         let payload = serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".into());
         let ok = write_file_atomic(AUTO_SPOOF_JSON, &(payload + "\n"), 0o600);
         write_file_atomic(CONFIG_JSON, &self.export_json(false), 0o600);
+        if ok && !Self::is_self_daemon_process() {
+            let _ = ipc::notify_daemon_reload();
+        }
         ok
     }
 
@@ -262,6 +274,10 @@ impl StoreEngine {
         }
         write_file_atomic(ROUTES_DB, &(r_lines.join("\n") + "\n"), 0o600);
         write_file_atomic(CONFIG_JSON, &self.export_json(false), 0o600);
+
+        if !Self::is_self_daemon_process() {
+            let _ = ipc::notify_daemon_reload();
+        }
         true
     }
 

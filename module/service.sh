@@ -21,8 +21,8 @@ done
 # 2. 清理上次开机遗留的临时挂载暂存目录
 rm -rf /data/local/tmp/.st_ns 2>/dev/null
 
-# 3. 初始化配置目录并拉起零耗电 inotify 新应用监听器（单实例自守卫）
+# 3. 初始化配置目录并拉起统一守护中枢（flock 单实例守卫 + 私有 UDS IPC + inotify 监听）
 if [ -x "$CLI" ]; then
   "$CLI" init >/dev/null 2>&1
-  nohup "$CLI" watch-installs >/dev/null 2>&1 &
+  nohup "$CLI" daemon >/dev/null 2>&1 &
 fi

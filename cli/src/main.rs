@@ -4,8 +4,10 @@
 
 mod alchemy;
 mod compiler;
+mod daemon;
 mod device_info;
 mod fs_atomic;
+mod ipc;
 mod models;
 mod probe;
 mod store;
@@ -16,6 +18,7 @@ use device_info::{clone_host_as_template, collect_host_device_info};
 use fs_atomic::{is_safe_token, read_file_str, write_file_atomic};
 use models::*;
 use probe::ProbeDoctor;
+use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, Read};
 use std::process;
@@ -48,6 +51,30 @@ fn read_stdin_all() -> String {
     buf
 }
 
+fn load_flight_logs_fallback(pkg: &str, sid: &str, limit: usize) -> Vec<FlightLogEvent> {
+    let raw = read_file_str(FLIGHT_LOG_FILE);
+    let mut rows = Vec::new();
+    for line in raw.lines().rev() {
+        let tr = line.trim();
+        if tr.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<FlightLogEvent>(tr) {
+            if !pkg.is_empty() && ev.pkg != pkg {
+                continue;
+            }
+            if !sid.is_empty() && ev.sid != sid {
+                continue;
+            }
+            rows.push(ev);
+            if rows.len() >= limit {
+                break;
+            }
+        }
+    }
+    rows
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let meta = read_module_meta();
@@ -62,6 +89,111 @@ fn main() {
 
     let cmd = args[1].as_str();
     let json_mode = has_flag(&args, "--json");
+
+    if cmd == "daemon" {
+        let sub = args.get(2).map(|s| s.as_str()).unwrap_or("start");
+        match sub {
+            "start" => {
+                daemon::run_daemon();
+            }
+            "ping" | "status" => {
+                if let Some(info) = ipc::ping_daemon() {
+                    if json_mode {
+                        println!(
+                            "{{\"ok\":true,\"running\":true,\"ipcReady\":true,\"pid\":{},\"uptimeSec\":{},\"version\":\"{}\",\"cachedApps\":{},\"runtimeStatuses\":{},\"bufferedLogs\":{},\"watcherActive\":{}}}",
+                            info.pid,
+                            info.uptime_sec,
+                            info.version,
+                            info.cached_apps,
+                            info.runtime_statuses,
+                            info.buffered_logs,
+                            info.watcher_active
+                        );
+                    } else {
+                        println!(
+                            "[MirageForge Daemon] 运行中 PID={} | Uptime={}s | 缓存应用={} | 内存日志={} | 监听={}",
+                            info.pid,
+                            info.uptime_sec,
+                            info.cached_apps,
+                            info.buffered_logs,
+                            if info.watcher_active { "开启" } else { "关闭" }
+                        );
+                    }
+                } else {
+                    let fallback_pid = daemon::get_running_daemon_pid().unwrap_or(0);
+                    if json_mode {
+                        println!(
+                            "{{\"ok\":true,\"running\":{},\"ipcReady\":false,\"pid\":{}}}",
+                            fallback_pid > 0,
+                            fallback_pid
+                        );
+                    } else {
+                        println!("[MirageForge Daemon] 未就绪 (PID={})", fallback_pid);
+                    }
+                    if sub == "ping" {
+                        process::exit(1);
+                    }
+                }
+            }
+            "reload" => {
+                let ok = ipc::notify_daemon_reload();
+                println!("{{\"ok\":{}}}", ok);
+                if !ok {
+                    process::exit(1);
+                }
+            }
+            "logs" => {
+                let pkg = get_opt(&args, "--pkg", "");
+                let sid = get_opt(&args, "--sid", "");
+                let limit = get_opt(&args, "--limit", "150")
+                    .parse::<usize>()
+                    .unwrap_or(150)
+                    .clamp(1, 1000);
+                let events = ipc::call_daemon(
+                    "log.query",
+                    serde_json::json!({ "pkg": pkg, "sid": sid, "limit": limit }),
+                    250,
+                )
+                .and_then(|r| if r.ok { r.data } else { None })
+                .and_then(|d| serde_json::from_value::<Vec<FlightLogEvent>>(d).ok())
+                .unwrap_or_else(|| load_flight_logs_fallback(pkg, sid, limit));
+
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&events).unwrap_or_else(|_| "[]".into())
+                    );
+                } else if events.is_empty() {
+                    println!("  (暂无飞行记录仪日志)");
+                } else {
+                    for ev in events {
+                        println!(
+                            "[{}][{}][{}] {} :: {} -> {} ({}) x{}",
+                            ev.level,
+                            ev.phase,
+                            ev.domain,
+                            ev.pkg,
+                            ev.target,
+                            ev.result,
+                            ev.detail,
+                            ev.count
+                        );
+                    }
+                }
+            }
+            "clear-logs" => {
+                if !ipc::call_daemon("log.clear", serde_json::json!({}), 200)
+                    .map(|r| r.ok)
+                    .unwrap_or(false)
+                {
+                    write_file_atomic(FLIGHT_LOG_FILE, "", 0o600);
+                }
+                println!("{{\"ok\":true}}");
+            }
+            _ => process::exit(1),
+        }
+        return;
+    }
 
     if cmd == "zygisk-fetch" {
         if args.len() < 3 || !is_safe_token(&args[2]) {
@@ -93,7 +225,8 @@ fn main() {
             }
             return;
         }
-        watcher::run_watch_daemon();
+        // 向下兼容：直接拉起统一守护中枢（已内嵌 inotify 监听）
+        daemon::run_daemon();
         return;
     }
 
@@ -137,18 +270,28 @@ fn main() {
 
     match cmd {
         "status" => {
-            let watcher_pid = watcher::get_running_watcher_pid();
+            let ping = ipc::ping_daemon();
+            let daemon_pid = ping
+                .as_ref()
+                .map(|p| p.pid)
+                .or_else(daemon::get_running_daemon_pid);
+            let ipc_ready = ping.is_some();
+            let buffered_logs = ping.as_ref().map(|p| p.buffered_logs).unwrap_or(0);
             let runtime_map = StoreEngine::load_runtime_status();
             if json_mode {
                 println!(
-                    "{{\"ok\":true,\"version\":\"{}\",\"versionCode\":{},\"activeApps\":{},\"templateCount\":{},\"autoSpoofEnabled\":{},\"watcherRunning\":{},\"watcherPid\":{},\"runtimeStatusCount\":{}}}",
+                    "{{\"ok\":true,\"version\":\"{}\",\"versionCode\":{},\"activeApps\":{},\"templateCount\":{},\"autoSpoofEnabled\":{},\"watcherRunning\":{},\"watcherPid\":{},\"daemonRunning\":{},\"daemonPid\":{},\"ipcReady\":{},\"bufferedLogs\":{},\"runtimeStatusCount\":{}}}",
                     store.meta.version,
                     store.meta.version_code,
                     store.routes.len(),
                     store.templates.len(),
                     store.auto_spoof.enabled,
-                    watcher_pid.is_some(),
-                    watcher_pid.unwrap_or(0),
+                    daemon_pid.is_some(),
+                    daemon_pid.unwrap_or(0),
+                    daemon_pid.is_some(),
+                    daemon_pid.unwrap_or(0),
+                    ipc_ready,
+                    buffered_logs,
                     runtime_map.len()
                 );
             } else {
@@ -158,15 +301,20 @@ fn main() {
                 println!("- 已储备全息模板数: {} 套", store.templates.len());
                 println!("- 当前生效分流应用: {} 款", store.routes.len());
                 println!(
-                    "- 新应用自动托管: {} (监听守护: {})",
+                    "- 统一守护中枢: {} (UDS IPC: {} | 内存日志: {} 条)",
+                    daemon_pid
+                        .map(|p| format!("运行中 PID {}", p))
+                        .unwrap_or_else(|| "未运行".into()),
+                    if ipc_ready { "就绪" } else { "文件回退" },
+                    buffered_logs
+                );
+                println!(
+                    "- 新应用自动托管: {}",
                     if store.auto_spoof.enabled {
                         format!("开启 -> {}", store.auto_spoof.tpl_id)
                     } else {
                         "关闭".into()
-                    },
-                    watcher_pid
-                        .map(|p| format!("运行中 PID {}", p))
-                        .unwrap_or_else(|| "未运行".into())
+                    }
                 );
                 for r in store.routes.values() {
                     let m_name = store
@@ -204,11 +352,18 @@ fn main() {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("list");
             match sub {
                 "clear" => {
-                    StoreEngine::clear_runtime_status();
+                    if !ipc::clear_daemon_runtime_status() {
+                        StoreEngine::clear_runtime_status();
+                    }
                     println!("{{\"ok\":true}}");
                 }
                 _ => {
-                    let map = StoreEngine::load_runtime_status();
+                    let map = ipc::call_daemon("status.get", serde_json::json!({}), 150)
+                        .and_then(|r| if r.ok { r.data } else { None })
+                        .and_then(|d| {
+                            serde_json::from_value::<BTreeMap<String, RuntimeStatusEntry>>(d).ok()
+                        })
+                        .unwrap_or_else(StoreEngine::load_runtime_status);
                     if json_mode {
                         println!("{}", serde_json::to_string(&map).unwrap_or_else(|_| "{}".into()));
                     } else if map.is_empty() {
@@ -244,12 +399,14 @@ fn main() {
                 }
                 "status" => {
                     let pid = watcher::get_running_watcher_pid();
+                    let ipc_ready = ipc::ping_daemon().is_some();
                     println!(
-                        "{{\"ok\":true,\"enabled\":{},\"tplId\":\"{}\",\"watcherRunning\":{},\"watcherPid\":{}}}",
+                        "{{\"ok\":true,\"enabled\":{},\"tplId\":\"{}\",\"watcherRunning\":{},\"watcherPid\":{},\"ipcReady\":{}}}",
                         store.auto_spoof.enabled,
                         store.auto_spoof.tpl_id,
                         pid.is_some(),
-                        pid.unwrap_or(0)
+                        pid.unwrap_or(0),
+                        ipc_ready
                     );
                 }
                 "set" | "set-stdin" => {
@@ -263,7 +420,6 @@ fn main() {
                             let will_enable = cfg.enabled;
                             if store.save_auto_spoof(cfg) {
                                 if will_enable {
-                                    // 首次开启时立刻刷新存量应用快照，避免误伤旧应用
                                     let _ = watcher::scan_once(true);
                                 }
                                 println!("{{\"ok\":true}}");

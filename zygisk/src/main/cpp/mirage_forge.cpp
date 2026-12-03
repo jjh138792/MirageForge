@@ -22,6 +22,7 @@
 #include "zygisk.hpp"
 #include "mirage_config.hpp"
 #include "mirage_logger.hpp"
+#include "companion_uds_client.hpp"
 #include "jvm_art_engine.hpp"
 #include "fd_cloak_tracker.hpp"
 #include "bionic_prop_engine.hpp"
@@ -466,46 +467,19 @@ private:
 };
 
 // ============================================================================
-// Root Companion 守护进程（独立 socketpair 隔离 Phase 2 VFS MountNS 与探针通道）
+// Root Companion 桥接层（优先走 Rust 守护中枢 UDS IPC，不可达时 100% 无感回退本地文件）
 // ============================================================================
 static std::mutex g_file_write_mtx;
 static std::mutex g_companion_cache_mtx;
-
-struct RuntimeStatusRecord {
-    int64_t timestamp = 0;
-    int32_t pid = 0;
-    std::string prop_req;
-    std::string prop_eff;
-    uint32_t prop_verified = 0;
-    uint32_t prop_inserted = 0;
-    uint32_t vfs_mounted = 0;
-    uint32_t vfs_requested = 0;
-    uint32_t live_nodes = 0;
-    bool zero_residence = false;
-    std::string diag;
-};
-
 static std::unordered_map<std::string, RuntimeStatusRecord> g_runtime_status_map;
 
-static std::string json_escape_str(const std::string &in) {
-    std::string out;
-    out.reserve(in.size() + 8);
-    for (unsigned char c : in) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (c >= 0x20) out.push_back(static_cast<char>(c));
-                break;
-        }
-    }
-    return out;
-}
-
 static void record_runtime_status_as_root(const std::string &pkg, const RuntimeStatusRecord &rec) {
+    // 优先通过私有 UDS 推给守护中枢统一合并并原子刷盘
+    if (uds_report_runtime_status(pkg, rec)) {
+        return;
+    }
+
+    // 兜底路径：守护未就绪时直接原子写入 runtime_status.json
     std::lock_guard<std::mutex> lock(g_file_write_mtx);
     if (g_runtime_status_map.size() >= 128 && g_runtime_status_map.find(pkg) == g_runtime_status_map.end()) {
         g_runtime_status_map.erase(g_runtime_status_map.begin());
@@ -559,6 +533,9 @@ static void append_line_as_root(const char *path, const std::string &line) {
 }
 
 static void record_launch_telemetry(const std::string &pkg, int32_t pid, const std::string &model, const std::string &gpu, int ram_gb) {
+    if (uds_push_telemetry(pkg, pid, model, gpu, ram_gb)) {
+        return;
+    }
     char buf[512];
     std::time_t now = std::time(nullptr);
     std::snprintf(buf, sizeof(buf), "%lld|%s|%d|%s|%s|%dGB",
@@ -750,7 +727,18 @@ static void companion_handler(int fd) {
 
     std::unordered_map<std::string, std::string> entries;
     std::string version_snapshot;
-    {
+    bool hit_config = false;
+
+    // 优先通过私有 UDS 从 Rust 守护中枢瞬时直拉热缓存（35ms 超时上限）
+    bool uds_ok = uds_fetch_app_config(pkg_name, &hit_config, &version_snapshot, &entries);
+    if (uds_ok) {
+        if (!hit_config || entries.empty()) {
+            uint8_t zero = 0;
+            write_full(fd, &zero, sizeof(zero));
+            return;
+        }
+    } else {
+        // 守护未启动或不可达时，100% 无感回退本地磁盘缓存
         std::lock_guard<std::mutex> lock(g_companion_cache_mtx);
         g_companion_cache.refresh_if_needed();
         auto it = g_companion_cache.pkg_configs.find(pkg_name);
@@ -796,7 +784,7 @@ static void companion_handler(int fd) {
     // 1. Phase 1：同步处理系统属性 MountNS
     (void)companion_handle_prop_mount_ns_sync(fd, app_pid);
 
-    // 2. 同步接收 Phase 1 状态并立即落盘 runtime_status.json
+    // 2. 同步接收 Phase 1 状态并上报中枢（失败自动落盘兜底）
     uint8_t has_pre_status = 0;
     if (!read_full(fd, &has_pre_status, sizeof(has_pre_status)) || has_pre_status == 0) {
         return;
@@ -835,6 +823,7 @@ static void companion_handler(int fd) {
                 " | prop=" + st.prop_eff + "(" + std::to_string(st.prop_verified) +
                 ",+" + std::to_string(st.prop_inserted) + ")" +
                 " | zero_res=" + std::string(st.zero_residence ? "1" : "0") +
+                " | ipc=" + std::string(uds_ok ? "uds" : "disk") +
                 " @@ zygisk::preAppSpecialize(pid=" + std::to_string(app_pid) + ")"
         );
     }
