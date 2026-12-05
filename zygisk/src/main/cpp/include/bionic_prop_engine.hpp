@@ -125,80 +125,35 @@ inline void init_bionic_prop_symbols() {
 }
 
 // 决定当前是否需要挂载 Bionic 属性 PLT Hook：
-// - HOOK 模式：需要 PLT Hook
+// - HOOK 模式且存在有效属性表：需要 PLT Hook
 // - 纯 COW / MountNS 模式：0 属性 PLT Hook（仅在用户主动开启「探针」时挂只读观测）
 inline bool needs_prop_plt_hooks() noexcept {
     if (g_cfg.probe.enabled) return true;
-    return g_cfg.build.enabled && (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK);
+    return g_cfg.build.enabled &&
+           (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK) &&
+           !g_cfg.build.prop_map.empty();
 }
 
 inline const char *active_native_prop_probe_domain() noexcept {
     return (g_cfg.build.effective_prop_mode == PropSpoofMode::MOUNT_NS) ? "MOUNT_NS_PROP" : "COW_PROP";
 }
 
+// 严格零静默注入：不再强塞任何未配置的 vbmeta / usb / adbd / root / gpu 属性
+// 仅保留用户显式选定高刷 (>=90Hz) 的显示刷新率属性与未开 SDK 伪装时的安全过滤
 inline void prepare_bionic_prop_map_defaults() {
     if (!g_cfg.build.enabled) return;
 
-    auto set_default_restricted = [&](const char *k, const std::string &v) {
-        if (g_cfg.build.prop_map.find(k) == g_cfg.build.prop_map.end()) {
-            g_cfg.build.prop_map[k] = v;
-        }
-    };
-
-    set_default_restricted("ro.boot.vbmeta.device_state", "locked");
-    set_default_restricted("ro.boot.vbmeta.avb_version", "1.2");
-    set_default_restricted("ro.boot.vbmeta.hash_alg", "sha256");
-    set_default_restricted("ro.boot.verifiedbootstate", "green");
-    set_default_restricted("ro.boot.veritymode", "enforcing");
-    set_default_restricted("ro.boot.flash.locked", "1");
-    set_default_restricted("ro.boot.warranty_bit", "0");
-    set_default_restricted("ro.warranty_bit", "0");
-    set_default_restricted("ro.build.selinux", "1");
-    set_default_restricted("ro.debuggable", "0");
-    set_default_restricted("ro.secure", "1");
-    set_default_restricted("ro.adb.secure", "1");
-    set_default_restricted("sys.oem_unlock_allowed", "0");
-    set_default_restricted("sys.usb.state", "none");
-    set_default_restricted("sys.usb.config", "none");
-    set_default_restricted("init.svc.adbd", "stopped");
-    set_default_restricted("ro.sys.cloud.magisk", "0");
-    set_default_restricted("persist.sys.cloud.root.global", "0");
-    set_default_restricted("ro.sys.cloud.root.global", "0");
-
-    if (g_cfg.gl.enabled) {
-        const std::string &vk_name = g_cfg.gl.effective_vk_device_name();
-        if (!vk_name.empty()) {
-            g_cfg.build.prop_map["persist.sys.cloud.gpu.vk_devicename"] = vk_name;
-        }
-        if (g_cfg.gl.vk_vendor_id != 0) {
-            g_cfg.build.prop_map["persist.sys.cloud.gpu.vk_vendorid"] = std::to_string(g_cfg.gl.vk_vendor_id);
-        }
-        if (g_cfg.gl.vk_device_id != 0) {
-            g_cfg.build.prop_map["persist.sys.cloud.gpu.vk_deviceid"] = std::to_string(g_cfg.gl.vk_device_id);
-        }
-        if (g_cfg.gl.vk_driver_version_packed != 0) {
-            g_cfg.build.prop_map["persist.sys.cloud.gpu.vk_driverversion"] = std::to_string(g_cfg.gl.vk_driver_version_packed);
-        }
-        if (!g_cfg.gl.gl_renderer.empty()) {
-            g_cfg.build.prop_map["persist.sys.cloud.gpu.gl_renderer"] = g_cfg.gl.gl_renderer;
-            g_cfg.build.prop_map["persist.sys.gpu.gl_renderer"] = g_cfg.gl.gl_renderer;
-        }
-        if (!g_cfg.gl.gl_vendor.empty()) {
-            g_cfg.build.prop_map["persist.sys.cloud.gpu.gl_vendor"] = g_cfg.gl.gl_vendor;
-            g_cfg.build.prop_map["persist.sys.gpu.gl_vendor"] = g_cfg.gl.gl_vendor;
-        }
-        if (!g_cfg.gl.gl_version.empty()) {
-            g_cfg.build.prop_map["persist.sys.cloud.gpu.gl_version"] = g_cfg.gl.gl_version;
-            g_cfg.build.prop_map["persist.sys.gpu.gl_version"] = g_cfg.gl.gl_version;
-        }
-    }
-
     if (g_cfg.gl.max_refresh_rate >= 90) {
         std::string fps_s = std::to_string(g_cfg.gl.max_refresh_rate);
-        set_default_restricted("ro.vendor.display.default_fps", fps_s);
-        set_default_restricted("persist.vendor.dfps.level", fps_s);
-        set_default_restricted("persist.sys.peak_refresh_rate", fps_s);
-        set_default_restricted("persist.sys.min_refresh_rate", fps_s);
+        auto set_if_absent = [&](const char *k) {
+            if (g_cfg.build.prop_map.find(k) == g_cfg.build.prop_map.end()) {
+                g_cfg.build.prop_map[k] = fps_s;
+            }
+        };
+        set_if_absent("ro.vendor.display.default_fps");
+        set_if_absent("persist.vendor.dfps.level");
+        set_if_absent("persist.sys.peak_refresh_rate");
+        set_if_absent("persist.sys.min_refresh_rate");
     }
 
     if (!g_cfg.build.force_spoof_sdk) {
@@ -217,9 +172,11 @@ inline void prepare_bionic_prop_map_defaults() {
     }
 }
 
-// 仅在 HOOK 模式下构建只读匿名属性区；纯 COW 与 MountNS 模式彻底零 [anon:SystemProperties] 痕迹！
+// 仅在 HOOK 模式且存在待覆写属性时构建只读匿名属性区；纯 COW 与 MountNS 模式彻底零痕迹
 inline void freeze_bionic_prop_arena() {
-    if (!g_cfg.build.enabled || g_cfg.build.effective_prop_mode != PropSpoofMode::HOOK) {
+    if (!g_cfg.build.enabled ||
+        g_cfg.build.effective_prop_mode != PropSpoofMode::HOOK ||
+        g_cfg.build.prop_map.empty()) {
         return;
     }
     for (const auto &kv : g_cfg.build.prop_map) {

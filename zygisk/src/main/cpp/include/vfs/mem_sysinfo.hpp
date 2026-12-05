@@ -18,7 +18,7 @@ inline uint64_t calc_realistic_memtotal_kb(int ram_gb) noexcept {
 }
 
 inline bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *out_content) {
-    // 1. 内存与 DDR 节点：严格由「伪装内存信息 (enable_mem)」开关门控
+    // 1. 内存与 DDR 节点：严格由「伪装内存信息 (enable_mem)」门控，未填字段透传原生
     if (g_cfg.vfs.enable_mem) {
         if (norm == "/proc/meminfo") {
             if (g_cfg.vfs.ram_gb <= 0) return false;
@@ -55,7 +55,15 @@ inline bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *ou
         }
         if (norm == "/proc/ddr_info" || norm == "/sys/devices/system/chip-info/ddr_info") {
             if (g_cfg.vfs.ram_gb <= 0) return false;
-            *out_content = std::to_string(g_cfg.vfs.ram_gb) + "GB " + g_cfg.vfs.ddr_type + " (" + g_cfg.vfs.ddr_vendor + ")\n";
+            std::string s = std::to_string(g_cfg.vfs.ram_gb) + "GB";
+            if (!g_cfg.vfs.ddr_type.empty()) {
+                s += " " + g_cfg.vfs.ddr_type;
+            }
+            if (!g_cfg.vfs.ddr_vendor.empty()) {
+                s += " (" + g_cfg.vfs.ddr_vendor + ")";
+            }
+            s.push_back('\n');
+            *out_content = std::move(s);
             return true;
         }
         if (norm == "/sys/devices/system/chip-info/ddr_type" ||
@@ -75,7 +83,12 @@ inline bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *ou
     if (g_cfg.vfs.enable_vfs_nodes) {
         if (norm == "/proc/version") {
             if (g_cfg.vfs.kernel_release.empty()) return false;
-            *out_content = "Linux version " + g_cfg.vfs.kernel_release + " (kleaf@build-host) " + g_cfg.vfs.kernel_version + "\n";
+            std::string v = "Linux version " + g_cfg.vfs.kernel_release;
+            if (!g_cfg.vfs.kernel_version.empty()) {
+                v += " " + g_cfg.vfs.kernel_version;
+            }
+            v.push_back('\n');
+            *out_content = std::move(v);
             return true;
         }
         if (norm == "/proc/sys/kernel/osrelease") {
@@ -84,8 +97,12 @@ inline bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *ou
             return true;
         }
         if (norm == "/sys/class/kgsl/kgsl-3d0/gpu_model") {
-            if (!g_cfg.gl.enabled || g_cfg.gl.effective_vk_device_name().empty()) return false;
-            *out_content = g_cfg.gl.effective_vk_device_name() + "\n";
+            if (!g_cfg.gl.enabled) return false;
+            const std::string &gpu_name = !g_cfg.gl.gl_renderer.empty()
+                                              ? g_cfg.gl.gl_renderer
+                                              : g_cfg.gl.vk_device_name;
+            if (gpu_name.empty()) return false;
+            *out_content = gpu_name + "\n";
             return true;
         }
         if (norm == "/sys/devices/soc0/soc_id") {

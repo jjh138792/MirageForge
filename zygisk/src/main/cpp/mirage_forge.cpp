@@ -54,7 +54,7 @@ static std::string compute_residence_blockers() {
         out += tag;
     };
     if (needs_prop_plt_hooks()) add("PROP_HOOK");
-    if (g_cfg.gl.enabled) add("GL_HOOK");
+    if (g_cfg.gl.has_any_graphics_spoof()) add("GL_HOOK");
     if (needs_display_lazy_hook()) add("DISPLAY_FPS_HDR");
     if (needs_vfs_syscall_plt()) add("VFS_SYSCALL");
     if (needs_legacy_vfs_file_plt()) add("VFS_FILE_PLT");
@@ -166,11 +166,13 @@ public:
         if (g_cfg.build.enabled) {
             prepare_bionic_prop_map_defaults();
         }
-        if (g_cfg.gl.enabled) {
+        if (g_cfg.gl.has_any_graphics_spoof()) {
             init_graphics_symbols();
         }
 
-        const bool want_prop_ns = (g_cfg.build.enabled && g_cfg.build.prop_mode == PropSpoofMode::MOUNT_NS);
+        const bool want_prop_ns = (g_cfg.build.enabled &&
+                                   g_cfg.build.prop_mode == PropSpoofMode::MOUNT_NS &&
+                                   !g_cfg.build.prop_map.empty());
         const bool want_vfs_ns  = (g_cfg.vfs.any_enabled() && g_cfg.vfs.enable_mount_ns);
 
         // 1. Phase 1：系统属性 MountNS（preAppSpecialize 同步挂载并立刻 MAP_SHARED 钉入地址空间）
@@ -185,7 +187,7 @@ public:
         final_prop_inserted_ = 0;
         status_diag_ = prop_ns_sum.diag;
 
-        if (g_cfg.build.enabled) {
+        if (g_cfg.build.enabled && !g_cfg.build.prop_map.empty()) {
             g_cfg.build.effective_prop_mode = g_cfg.build.prop_mode;
 
             if (g_cfg.build.effective_prop_mode == PropSpoofMode::MOUNT_NS) {
@@ -325,7 +327,7 @@ public:
             reflect_java_build_fields(env);
             g_cfg.build.wipe_volatile_reflection_maps();
         }
-        if (g_cfg.gl.enabled) {
+        if (g_cfg.gl.enabled && g_cfg.gl.has_any_gles()) {
             install_java_gles_hooks(api, env);
         }
         if (will_hook_binder) {
@@ -371,7 +373,7 @@ public:
         } else if (g_probe_log_fd >= 0) {
             emit_flight_event_pipe(
                 "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
-                "elf_boundary",
+                "elf_whitelist",
                 (plt_segs > 0 || got_libs > 0) ? "ACTIVE" : "SKIPPED",
                 0,
                 "plt_segs=" + std::to_string(plt_segs) + " got_libs=" + std::to_string(got_libs) +
@@ -469,9 +471,10 @@ private:
                     g_cfg.gl.max_refresh_rate = std::atoi(v.c_str());
                 }
                 if (!g_cfg.gl.enabled) continue;
-                if (k == "GLES:VENDOR")        g_cfg.gl.gl_vendor = v;
-                else if (k == "GLES:RENDERER") g_cfg.gl.gl_renderer = v;
-                else if (k == "GLES:VERSION")  g_cfg.gl.gl_version = v;
+                if (k == "GLES:VENDOR")             g_cfg.gl.gl_vendor = v;
+                else if (k == "GLES:RENDERER")      g_cfg.gl.gl_renderer = v;
+                else if (k == "GLES:VERSION")       g_cfg.gl.gl_version = v;
+                else if (k == "GLES:GLSL_VERSION")  g_cfg.gl.gl_glsl_version = v;
                 continue;
             }
 
@@ -518,10 +521,12 @@ private:
                 else if (k == "VFS:CPU_CORES")      g_cfg.vfs.cpu_cores = std::atoi(v.c_str());
                 else if (k == "VFS:CPU_MAX_FREQ")   g_cfg.vfs.cpu_max_freq_khz = std::atoi(v.c_str());
                 else if (k == "VFS:CPU_CLUSTERS")   g_cfg.vfs.cpu_clusters_spec = v;
+                else if (k == "VFS:CPU_MIDR_EL1")   g_cfg.vfs.cpu_midr_el1 = v;
                 else if (k == "VFS:RAM_GB")         g_cfg.vfs.ram_gb = std::atoi(v.c_str());
                 else if (k == "VFS:DDR_TYPE")       g_cfg.vfs.ddr_type = v;
                 else if (k == "VFS:DDR_VENDOR")     g_cfg.vfs.ddr_vendor = v;
                 else if (k == "VFS:SOC_ID")         g_cfg.vfs.soc_id = v;
+                else if (k == "VFS:SOC_FAMILY")     g_cfg.vfs.soc_family = v;
                 else if (k == "VFS:SOC_MACHINE")    g_cfg.vfs.soc_machine = v;
                 else if (k == "VFS:KERNEL_RELEASE") g_cfg.vfs.kernel_release = v;
                 else if (k == "VFS:KERNEL_VERSION") g_cfg.vfs.kernel_version = v;
@@ -531,12 +536,8 @@ private:
             if (!g_cfg.build.enabled) continue;
 
             if (k.rfind("BUILD:", 0) == 0) {
-                std::string b_field = k.substr(6);
-                g_cfg.build.build_map[b_field] = v;
-                if (b_field == "DEVICE") {
-                    g_cfg.build.build_map["SKU"] = v;
-                    g_cfg.build.build_map["ODM_SKU"] = v;
-                }
+                // 严格按显式配置反射，绝不静默联动覆写 SKU / ODM_SKU 等未填写字段
+                g_cfg.build.build_map[k.substr(6)] = v;
             } else if (k.rfind("VERSION:", 0) == 0) {
                 std::string v_field = k.substr(8);
                 if (!g_cfg.build.force_spoof_sdk &&
@@ -556,10 +557,6 @@ private:
                 }
                 g_cfg.build.prop_map[k] = v;
             }
-        }
-
-        if (g_cfg.gl.enabled && (!g_cfg.gl.gl_renderer.empty() || !g_cfg.gl.vk_device_name.empty())) {
-            g_cfg.gl.finalize_vulkan_defaults();
         }
     }
 };
@@ -979,7 +976,7 @@ static void *companion_post_vfs_thread(void *arg) {
         post_events.push_back(build_flight_event_json(
             ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
             "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
-            "elf_boundary",
+            "elf_whitelist",
             (plt_segs > 0 || got_libs > 0) ? "ACTIVE" : "ZERO_HOOK",
             0,
             "plt_segs=" + std::to_string(plt_segs) + " got_libs=" + std::to_string(got_libs) +
@@ -1211,7 +1208,9 @@ static void companion_handler(int fd) {
     record_runtime_status_as_root(pkg_name, st);
 
     std::string model = entries.count("BUILD:MODEL") ? entries.at("BUILD:MODEL") : "Native";
-    std::string gpu   = entries.count("GLES:RENDERER") ? entries.at("GLES:RENDERER") : "NativeGPU";
+    std::string gpu   = entries.count("GLES:RENDERER")
+                            ? entries.at("GLES:RENDERER")
+                            : (entries.count("VULKAN:DEVICE_NAME") ? entries.at("VULKAN:DEVICE_NAME") : "NativeGPU");
     bool gl_on        = flag_on("META:ENABLE_GL");
     std::string gpu_mode = entries.count("META:GPU_MODE") ? entries.at("META:GPU_MODE")
                                                           : (gl_on ? "safe" : "off");
@@ -1277,7 +1276,7 @@ static void companion_handler(int fd) {
             pre_events.push_back(build_flight_event_json(
                 now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
                 "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
-                "elf_boundary",
+                "elf_whitelist",
                 st.zero_residence ? "ZERO_HOOK" : "ACTIVE",
                 0,
                 "gpu_mode=" + gpu_mode + " ocl=" + std::string(ocl_on ? "1" : "0") +

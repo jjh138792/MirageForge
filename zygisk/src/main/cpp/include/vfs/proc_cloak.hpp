@@ -31,12 +31,10 @@ inline bool is_sensitive_proc_line(const char *line, bool is_mounts) noexcept {
         bool any_ns = g_vfs_ns_mounted.load(std::memory_order_acquire) ||
                       g_prop_ns_mounted.load(std::memory_order_acquire);
         if (any_ns) {
-            // 任何针对单个 /dev/__properties__/* 或 /__properties__/* 文件的 bind-mount 均直接清洗
             if (std::strstr(line, " /dev/__properties__/") != nullptr ||
                 std::strstr(line, " /__properties__/") != nullptr) {
                 return true;
             }
-            // 清洗挂载在 /proc/* 或 /sys/* 子节点上的 tmpfs / 已删节点 bind-mount（保留原生 /proc 与 /sys 根挂载）
             if ((std::strstr(line, " /proc/") != nullptr || std::strstr(line, " /sys/") != nullptr) &&
                 (std::strstr(line, "tmpfs") != nullptr ||
                  std::strstr(line, "//deleted") != nullptr ||
@@ -84,7 +82,7 @@ inline bool sanitize_live_proc_file(const std::string &norm_path, std::string *o
 }
 
 inline bool synthesize_build_prop_vfs_node(const std::string &norm, std::string *out_content) {
-    if (!g_cfg.build.enabled) return false;
+    if (!g_cfg.build.enabled || g_cfg.build.prop_map.empty()) return false;
     if (norm == "/system/build.prop" || norm == "/system/etc/build.prop" ||
         norm == "/vendor/build.prop" || norm == "/vendor/etc/build.prop" ||
         norm == "/product/build.prop" || norm == "/product/etc/build.prop" ||
@@ -101,7 +99,7 @@ inline bool synthesize_build_prop_vfs_node(const std::string &norm, std::string 
 
 inline FILE *hook_popen(const char *command, const char *type) {
     ScopedHookGuard guard;
-    if (guard && command && g_cfg.build.enabled) {
+    if (guard && command && g_cfg.build.enabled && !g_cfg.build.prop_map.empty()) {
         std::string cmd(command);
         size_t first = cmd.find_first_not_of(" \t");
         if (first != std::string::npos) cmd = cmd.substr(first);

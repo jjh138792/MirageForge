@@ -50,15 +50,15 @@ struct VkPhysicalDeviceProperties2Compat {
     VkPhysicalDevicePropertiesCompat properties;
 };
 
-using PFN_vkVoidFunction = void (*)(void);
-using PFN_vkGetInstanceProcAddr = PFN_vkVoidFunction (*)(void *instance, const char *pName);
-using PFN_vkGetDeviceProcAddr = PFN_vkVoidFunction (*)(void *device, const char *pName);
-using PFN_vkGetPhysicalDeviceProperties = void (*)(void *physicalDevice, VkPhysicalDevicePropertiesCompat *pProperties);
+using PFN_vkVoidFunction                 = void (*)(void);
+using PFN_vkGetInstanceProcAddr          = PFN_vkVoidFunction (*)(void *instance, const char *pName);
+using PFN_vkGetDeviceProcAddr            = PFN_vkVoidFunction (*)(void *device, const char *pName);
+using PFN_vkGetPhysicalDeviceProperties  = void (*)(void *physicalDevice, VkPhysicalDevicePropertiesCompat *pProperties);
 using PFN_vkGetPhysicalDeviceProperties2 = void (*)(void *physicalDevice, VkPhysicalDeviceProperties2Compat *pProperties);
 
-inline PFN_vkGetInstanceProcAddr orig_vkGetInstanceProcAddr = nullptr;
-inline PFN_vkGetDeviceProcAddr orig_vkGetDeviceProcAddr = nullptr;
-inline PFN_vkGetPhysicalDeviceProperties orig_vkGetPhysicalDeviceProperties = nullptr;
+inline PFN_vkGetInstanceProcAddr          orig_vkGetInstanceProcAddr          = nullptr;
+inline PFN_vkGetDeviceProcAddr            orig_vkGetDeviceProcAddr            = nullptr;
+inline PFN_vkGetPhysicalDeviceProperties  orig_vkGetPhysicalDeviceProperties  = nullptr;
 inline PFN_vkGetPhysicalDeviceProperties2 orig_vkGetPhysicalDeviceProperties2 = nullptr;
 
 inline void hook_vkGetPhysicalDeviceProperties(void *physicalDevice, VkPhysicalDevicePropertiesCompat *pProperties);
@@ -66,8 +66,8 @@ inline void hook_vkGetPhysicalDeviceProperties2(void *physicalDevice, VkPhysical
 inline PFN_vkVoidFunction hook_vkGetInstanceProcAddr(void *instance, const char *pName);
 
 inline void ensure_vulkan_symbols_loaded() {
-    auto cur_gipa = __atomic_load_n(&orig_vkGetInstanceProcAddr, __ATOMIC_ACQUIRE);
-    auto cur_gpdp = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties, __ATOMIC_ACQUIRE);
+    auto cur_gipa  = __atomic_load_n(&orig_vkGetInstanceProcAddr, __ATOMIC_ACQUIRE);
+    auto cur_gpdp  = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties, __ATOMIC_ACQUIRE);
     auto cur_gpdp2 = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties2, __ATOMIC_ACQUIRE);
 
     if (cur_gipa == hook_vkGetInstanceProcAddr) {
@@ -122,31 +122,30 @@ inline void ensure_vulkan_symbols_loaded() {
     }
 }
 
-// 保持与 graphics_vulkan_gles.hpp 接口兼容：不再触碰任何 HAL / ICD 驱动符号
 inline void init_vulkan_hal_symbols() {
+    if (!g_cfg.gl.enabled || !g_cfg.gl.has_any_vulkan()) return;
     ensure_vulkan_symbols_loaded();
 }
 
+// 未知或未配置的 vendor_id 返回 0（不覆写 driverID），绝不静默伪造高通 ID
 inline uint32_t resolve_vk_driver_id(uint32_t vendor_id) noexcept {
     switch (vendor_id) {
         case 0x5143U: return 8U;  // VK_DRIVER_ID_QUALCOMM_PROPRIETARY
         case 0x13B5U: return 9U;  // VK_DRIVER_ID_ARM_PROPRIETARY
         case 0x1010U: return 7U;  // VK_DRIVER_ID_IMAGINATION_PROPRIETARY
         case 0x144DU: return 19U; // VK_DRIVER_ID_SAMSUNG_PROPRIETARY
-        default:      return 8U;
+        default:      return 0U;
     }
 }
 
-// 应用层边界 Vulkan 属性伪装：
-// - SAFE 模式（默认）：仅覆写 deviceName，完全保留宿主机真实 apiVersion / driverVersion / vendorID / deviceID
-//   防止引擎在 Mali/PowerVR 上按虚假厂商或版本走错着色器与内存布局分支
-// - FULL 模式：同步覆写 vendorID / deviceID / driverVersion，并对 apiVersion 执行向下钳位（严禁向上虚标）
+// 应用层边界 Vulkan 属性伪装（严守「未填即 0 改动」）：
+// - SAFE 模式：仅在显式配置了 VULKAN:DEVICE_NAME 时覆写 deviceName，保留宿主机真实 ID/版本/驱动信息
+// - FULL 模式：仅覆写已显式配置的字段，apiVersion 严格向下钳位防虚标崩溃
 inline void spoof_vulkan_props_struct(VkPhysicalDevicePropertiesCompat *props) {
-    if (!props || !g_cfg.gl.enabled) return;
+    if (!props || !g_cfg.gl.enabled || !g_cfg.gl.has_any_vulkan()) return;
 
-    const std::string &dev_name = g_cfg.gl.effective_vk_device_name();
-    if (!dev_name.empty()) {
-        std::strncpy(props->deviceName, dev_name.c_str(), VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1);
+    if (!g_cfg.gl.vk_device_name.empty()) {
+        std::strncpy(props->deviceName, g_cfg.gl.vk_device_name.c_str(), VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1);
         props->deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1] = '\0';
     }
 
@@ -173,15 +172,16 @@ inline void spoof_vulkan_props_struct(VkPhysicalDevicePropertiesCompat *props) {
 }
 
 inline void spoof_vulkan_pnext_chain(void *pNext) {
-    // SAFE 模式完全跳过 VkPhysicalDeviceDriverProperties，保留宿主机真实驱动 ID / 名称 / 构建信息
     if (!pNext || !g_cfg.gl.enabled || g_cfg.gl.gpu_mode != GpuSpoofMode::FULL) return;
     auto *curr = static_cast<VkBaseOutStructureCompat *>(pNext);
     int depth = 0;
     while (curr && depth++ < 16) {
         if (curr->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) {
             auto *drv = reinterpret_cast<VkPhysicalDeviceDriverPropertiesCompat *>(curr);
-            drv->driverID = resolve_vk_driver_id(g_cfg.gl.vk_vendor_id);
-
+            uint32_t resolved_drv_id = resolve_vk_driver_id(g_cfg.gl.vk_vendor_id);
+            if (resolved_drv_id != 0) {
+                drv->driverID = resolved_drv_id;
+            }
             if (!g_cfg.gl.vk_driver_name.empty()) {
                 std::strncpy(drv->driverName, g_cfg.gl.vk_driver_name.c_str(), VK_MAX_DRIVER_NAME_SIZE - 1);
                 drv->driverName[VK_MAX_DRIVER_NAME_SIZE - 1] = '\0';
@@ -195,9 +195,6 @@ inline void spoof_vulkan_pnext_chain(void *pNext) {
     }
 }
 
-// ============================================================================
-// 应用边界 Vulkan API 拦截（仅修补 App 私有 .so / Split APK GOT，0 侵入 HWUI/驱动）
-// ============================================================================
 inline void hook_vkGetPhysicalDeviceProperties(void *physicalDevice, VkPhysicalDevicePropertiesCompat *pProperties) {
     ensure_vulkan_symbols_loaded();
     auto fn = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties, __ATOMIC_ACQUIRE);
@@ -243,7 +240,7 @@ inline PFN_vkVoidFunction hook_vkGetInstanceProcAddr(void *instance, const char 
     ensure_vulkan_symbols_loaded();
     auto gipa = __atomic_load_n(&orig_vkGetInstanceProcAddr, __ATOMIC_ACQUIRE);
     PFN_vkVoidFunction real_fn = (gipa && gipa != hook_vkGetInstanceProcAddr) ? gipa(instance, pName) : nullptr;
-    if (!pName || !g_cfg.gl.enabled) return real_fn;
+    if (!pName || !g_cfg.gl.enabled || !g_cfg.gl.has_any_vulkan()) return real_fn;
 
     if (std::strcmp(pName, "vkGetInstanceProcAddr") == 0) {
         return real_fn ? reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetInstanceProcAddr) : nullptr;

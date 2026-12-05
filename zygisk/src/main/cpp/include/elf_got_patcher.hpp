@@ -6,9 +6,7 @@
 
 #include <cstdint>
 #include <cstddef>
-#include <cstdio>
 #include <cstring>
-#include <cinttypes>
 #include <unordered_set>
 #include <mutex>
 #include <link.h>
@@ -23,6 +21,11 @@ struct GotPatchSpec {
     const char *symbol;
     void *replacement;
     void **orig_out;
+};
+
+struct ElfAddrRange {
+    uintptr_t start;
+    uintptr_t end;
 };
 
 // 直接基于内存中已有的 PT_GNU_RELRO / PT_LOAD 推算槽位原始页权限，0 文件 I/O
@@ -63,11 +66,12 @@ inline bool write_got_slot_fast(
     uintptr_t page_sz) noexcept {
     if (!slot || !replacement) return false;
 
-    void *cur = *slot;
+    void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
     if (cur == replacement) return false;
 
-    if (orig_out && *orig_out == nullptr && cur != nullptr) {
-        *orig_out = cur;
+    if (orig_out && cur != nullptr &&
+        __atomic_load_n(orig_out, __ATOMIC_ACQUIRE) == nullptr) {
+        __atomic_store_n(orig_out, cur, __ATOMIC_RELEASE);
     }
 
     uintptr_t slot_addr = reinterpret_cast<uintptr_t>(slot);
@@ -105,83 +109,43 @@ inline bool is_got_reloc_type(uint32_t r_type) noexcept {
 #endif
 }
 
-// 严格应用层边界过滤：仅修补 App 自身私有 .so 与 Split APK 内嵌库
-// 绝对跳过所有系统库、GPU 驱动、libhwui (Skia)、Flutter 与 Chromium WebView，根治图形渲染闪退
-inline bool should_direct_got_patch_phdr(const char *name) noexcept {
-    if (!name || name[0] == '\0') return false;
-
-    if (std::strstr(name, "mirage_forge") != nullptr ||
-        std::strncmp(name, "/data/adb/", 10) == 0 ||
-        std::strstr(name, "libpairipcore") != nullptr ||
-        std::strstr(name, "webviewchromium") != nullptr ||
-        std::strstr(name, "libmonochrome") != nullptr ||
-        std::strstr(name, "libtrichrome") != nullptr ||
-        std::strstr(name, "libflutter") != nullptr ||
-        std::strstr(name, "libimpeller") != nullptr ||
-        std::strstr(name, "libskia") != nullptr ||
-        std::strstr(name, "GLES_mali") != nullptr ||
-        std::strstr(name, "libllvm") != nullptr ||
-        std::strstr(name, "libadreno") != nullptr ||
-        std::strstr(name, "libVkLayer") != nullptr) {
+// ============================================================================
+// 默认全拒绝（Default-Deny）纯白名单校验：
+// 绝不信任易缺失路径的 dlpi_name，直接校验 ELF 的可执行 PT_LOAD 是否落在
+// 内核 /proc/self/maps 验证通过的当前目标包专属区间内。
+// 所有 /system、/vendor、/odm、/apex、WebView 与未知厂商驱动均天然拒绝。
+// ============================================================================
+inline bool elf_hits_app_exec_whitelist(
+    const struct dl_phdr_info *info,
+    const ElfAddrRange *ranges,
+    size_t range_count,
+    uintptr_t page_sz) noexcept {
+    if (!info || !ranges || range_count == 0 || info->dlpi_addr == 0 || !info->dlpi_phdr) {
         return false;
     }
-
-    // 所有系统/厂商绝对路径一律放行，0 侵入系统渲染器与驱动
-    if (name[0] == '/') {
-        bool is_app_path = (std::strncmp(name, "/data/", 6) == 0) ||
-                           (std::strncmp(name, "/mnt/", 5) == 0) ||
-                           (std::strstr(name, ".apk") != nullptr);
-        if (!is_app_path) {
-            return false;
+    uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const auto &ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD || (ph.p_flags & PF_X) == 0 || ph.p_memsz == 0) {
+            continue;
+        }
+        uintptr_t seg_start = (base + ph.p_vaddr) & ~(page_sz - 1);
+        uintptr_t seg_end   = base + ph.p_vaddr + ph.p_memsz;
+        for (size_t j = 0; j < range_count; ++j) {
+            if (seg_start < ranges[j].end && seg_end > ranges[j].start) {
+                return true;
+            }
         }
     }
+    return false;
+}
 
-    const char *slash = std::strrchr(name, '/');
-    const char *fname = slash ? (slash + 1) : name;
-
-    // 精确屏蔽系统图形/计算库与驱动（避免误杀 App 内嵌 libvulkan_info.so / libOpenCL_info.so）
-    static const char *const kSkipExact[] = {
-        "libvulkan.so",
-        "libOpenCL.so",
-        "libOpenCL_pixel.so",
-        "libhwui.so",
-        "libvndksupport.so",
-        "libhardware.so",
-        "libEGL.so",
-        "libGLESv1_CM.so",
-        "libGLESv2.so",
-        "libGLESv3.so",
-        "libgui.so",
-        "libmediandk.so",
-        "libflutter.so",
-    };
-    for (const char *ex : kSkipExact) {
-        if (std::strcmp(fname, ex) == 0) {
-            return false;
-        }
-    }
-
-    static const char *const kSkipPrefixes[] = {
-        "libc.", "libdl.", "libm.", "libz.", "liblog.",
-        "libart", "libdex", "linker", "libopenjdk", "libicu",
-        "libandroid", "libjavacore", "libbase", "libc++", "libutils",
-        "libbinder", "libframework", "libcrypto", "libssl", "libsqlite",
-        "libskia", "libui.", "libinput", "libmedia",
-        "libstagefright", "libaudio", "libcamera", "libhidl", "libfmq",
-        "libnativehelper", "libnativeloader", "mapper.",
-        "vulkan.", "libEGL_", "libGLES_",
-    };
-    for (const char *pfx : kSkipPrefixes) {
-        if (std::strncmp(fname, pfx, std::strlen(pfx)) == 0) {
-            return false;
-        }
-    }
-
-    if (name[0] == '/') {
-        return true;
-    }
-    // Bionic 对未解压 Split APK 内嵌 .so 在 dlpi_name 中常仅保留无 '/' 裸 SONAME
-    return std::strstr(fname, ".so") != nullptr;
+// 仅针对已打包进目标 App 自身 APK 内的极少数特殊嵌入式引擎（如 Flutter/Pairip）二次安全跳过
+inline bool is_embedded_protected_app_engine(const char *dlpi_name) noexcept {
+    if (!dlpi_name || dlpi_name[0] == '\0') return false;
+    return std::strstr(dlpi_name, "libflutter") != nullptr ||
+           std::strstr(dlpi_name, "libimpeller") != nullptr ||
+           std::strstr(dlpi_name, "libpairipcore") != nullptr;
 }
 
 inline std::mutex g_direct_got_mtx;
@@ -190,6 +154,8 @@ inline std::unordered_set<uintptr_t> g_direct_got_bases;
 struct DirectGotIterateCtx {
     const GotPatchSpec *specs;
     size_t spec_count;
+    const ElfAddrRange *app_ranges;
+    size_t app_range_count;
     uintptr_t page_sz;
     uint64_t char_mask[2]; // 128-bit ASCII 首字符快筛位图
     uint32_t patched_slots;
@@ -204,8 +170,13 @@ inline int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
     auto *ctx = static_cast<DirectGotIterateCtx *>(data);
     if (!info || !ctx || info->dlpi_addr == 0 || !info->dlpi_phdr) return 0;
 
-    const char *name = info->dlpi_name ? info->dlpi_name : "";
-    if (!should_direct_got_patch_phdr(name)) return 0;
+    // 严格白名单门槛：未命中目标 App 自身内核 maps 可执行区间一律 0 触碰
+    if (!elf_hits_app_exec_whitelist(info, ctx->app_ranges, ctx->app_range_count, ctx->page_sz)) {
+        return 0;
+    }
+    if (is_embedded_protected_app_engine(info->dlpi_name)) {
+        return 0;
+    }
 
     uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
     if (!g_direct_got_bases.insert(base).second) {
@@ -331,15 +302,25 @@ inline int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
 
 inline uint32_t apply_direct_got_patches_all(
     const GotPatchSpec *specs,
-    size_t spec_count) {
-    if (!specs || spec_count == 0) return 0;
+    size_t spec_count,
+    const ElfAddrRange *app_ranges,
+    size_t app_range_count) {
+    if (!specs || spec_count == 0 || !app_ranges || app_range_count == 0) return 0;
     ErrnoRestorer errno_guard;
     if (!g_direct_got_mtx.try_lock()) return 0;
 
     long psz = sysconf(_SC_PAGESIZE);
     if (psz <= 0) psz = 4096;
 
-    DirectGotIterateCtx ctx{specs, spec_count, static_cast<uintptr_t>(psz), {0, 0}, 0};
+    DirectGotIterateCtx ctx{
+        specs,
+        spec_count,
+        app_ranges,
+        app_range_count,
+        static_cast<uintptr_t>(psz),
+        {0, 0},
+        0,
+    };
     for (size_t i = 0; i < spec_count; ++i) {
         unsigned char c0 = static_cast<unsigned char>(specs[i].symbol[0]);
         if (c0 < 128) {

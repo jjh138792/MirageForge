@@ -88,6 +88,7 @@ inline _Unwind_Reason_Code unwind_callback(struct _Unwind_Context *context, void
     return _URC_NO_REASON;
 }
 
+// 仅在常规非信号上下文调用（emit_probe），切勿在信号处理器内使用
 inline std::string capture_caller_chain(size_t skip_frames = 2, size_t max_frames = 4) {
     ErrnoRestorer errno_guard;
     constexpr size_t kMaxCap = 12;
@@ -152,8 +153,6 @@ inline void write_direct_log_line(int prio, const std::string &line) {
     write_direct_log_raw(prio, with_nl.data(), with_nl.size(), true);
 }
 
-// 结构化飞行记录仪管道上报（零栈回溯、极低开销，由 Companion Sink 转成 JSON 批量推进守护中枢）
-// 协议格式: [FLIGHT_EV]|dt_ms|phase|level|domain|action|target|result|errno|detail|stack
 inline void emit_flight_event_pipe(
     const char *phase,
     const char *level,
@@ -201,6 +200,10 @@ inline void emit_probe(const char *domain, const std::string &key, const std::st
     write_direct_log_line(ANDROID_LOG_WARN, ss.str());
 }
 
+// ============================================================================
+// 100% 异步信号安全 (Async-Signal-Safe) Native 崩溃捕获：
+// 绝不调用 dladdr / _Unwind_Backtrace / snprintf / malloc / logcat，杜绝链接器死锁
+// ============================================================================
 inline struct sigaction g_old_sigsegv{};
 inline struct sigaction g_old_sigabrt{};
 inline struct sigaction g_old_sigbus{};
@@ -208,6 +211,7 @@ inline struct sigaction g_old_sigill{};
 inline struct sigaction g_old_sigfpe{};
 inline bool g_crash_via_sigchain = false;
 inline char g_crash_pkg_name[128] = {0};
+inline std::atomic<bool> g_in_crash_handler{false};
 
 inline struct sigaction *get_old_crash_sa(int sig) noexcept {
     switch (sig) {
@@ -230,6 +234,55 @@ inline const char *crash_sig_name(int sig) noexcept {
         default:      return "SIGNAL";
     }
 }
+
+struct AsyncSafeBuf {
+    char *data;
+    size_t cap;
+    size_t pos;
+
+    inline void put_ch(char c) noexcept {
+        if (pos + 1 < cap) data[pos++] = c;
+    }
+
+    inline void put_str(const char *s) noexcept {
+        if (!s) return;
+        while (*s && pos + 1 < cap) {
+            data[pos++] = *s++;
+        }
+    }
+
+    inline void put_dec(int v) noexcept {
+        if (v < 0) {
+            put_ch('-');
+            unsigned int uv = static_cast<unsigned int>(-(v + 1)) + 1u;
+            put_udec(uv);
+        } else {
+            put_udec(static_cast<unsigned int>(v));
+        }
+    }
+
+    inline void put_udec(unsigned int v) noexcept {
+        char tmp[16];
+        size_t n = 0;
+        do {
+            tmp[n++] = static_cast<char>('0' + (v % 10u));
+            v /= 10u;
+        } while (v > 0 && n < sizeof(tmp));
+        while (n > 0) put_ch(tmp[--n]);
+    }
+
+    inline void put_hex(uintptr_t v) noexcept {
+        static constexpr char kHex[] = "0123456789abcdef";
+        put_str("0x");
+        char tmp[20];
+        size_t n = 0;
+        do {
+            tmp[n++] = kHex[v & 0xFu];
+            v >>= 4;
+        } while (v > 0 && n < sizeof(tmp));
+        while (n > 0) put_ch(tmp[--n]);
+    }
+};
 
 inline void forward_crash_signal(int sig, siginfo_t *info, void *ucontext, struct sigaction *prev) noexcept {
     if (prev && (prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
@@ -254,79 +307,59 @@ inline void mirage_crash_signal_handler(int sig, siginfo_t *info, void *ucontext
         return;
     }
 
-    char reg_buf[256];
-    reg_buf[0] = '\0';
+    // 防止重入死循环：二次异常直接交回系统默认处理
+    if (g_in_crash_handler.exchange(true, std::memory_order_acq_rel)) {
+        signal(sig, SIG_DFL);
+        raise(sig);
+        return;
+    }
+
+    char crash_buf[512];
+    AsyncSafeBuf b{crash_buf, sizeof(crash_buf), 0};
+
+    b.put_str("[PENDING_CRASH][");
+    b.put_str(g_crash_pkg_name);
+    b.put_str("][");
+    b.put_str(crash_sig_name(sig));
+    b.put_str("] code=");
+    b.put_dec(info ? info->si_code : 0);
+    b.put_str(" fault_addr=");
+    b.put_hex(fault_addr);
+
 #if defined(__aarch64__)
     if (ucontext) {
         auto *uc = static_cast<ucontext_t *>(ucontext);
-        uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
-        uintptr_t sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
-        uintptr_t lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
-        Dl_info pc_dli{};
-        if (dladdr(reinterpret_cast<void *>(pc), &pc_dli) && pc_dli.dli_fname) {
-            const char *sl = std::strrchr(pc_dli.dli_fname, '/');
-            const char *pc_lib = sl ? (sl + 1) : pc_dli.dli_fname;
-            uintptr_t pc_off = pc - reinterpret_cast<uintptr_t>(pc_dli.dli_fbase);
-            std::snprintf(reg_buf, sizeof(reg_buf), "pc=%s+0x%zx sp=0x%zx lr=0x%zx",
-                          pc_lib, static_cast<size_t>(pc_off),
-                          static_cast<size_t>(sp), static_cast<size_t>(lr));
-        } else {
-            std::snprintf(reg_buf, sizeof(reg_buf), "pc=0x%zx sp=0x%zx lr=0x%zx",
-                          static_cast<size_t>(pc), static_cast<size_t>(sp),
-                          static_cast<size_t>(lr));
-        }
+        b.put_str(" pc=");
+        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.pc));
+        b.put_str(" sp=");
+        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.sp));
+        b.put_str(" lr=");
+        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
+    }
+#elif defined(__arm__)
+    if (ucontext) {
+        auto *uc = static_cast<ucontext_t *>(ucontext);
+        b.put_str(" pc=");
+        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.arm_pc));
+        b.put_str(" sp=");
+        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.arm_sp));
+        b.put_str(" lr=");
+        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.arm_lr));
     }
 #endif
 
-    void *frames[10];
-    BacktraceState state{frames, frames + 10};
-    _Unwind_Backtrace(unwind_callback, &state);
-    size_t count = static_cast<size_t>(state.current - frames);
+    b.put_str(" | Stack: raw_regs(async_safe)\n");
 
-    char stack_buf[512];
-    size_t s_pos = 0;
-    stack_buf[0] = '\0';
-
-    for (size_t i = 1; i < count && s_pos + 64 < sizeof(stack_buf); ++i) {
-        Dl_info dli{};
-        uintptr_t addr = reinterpret_cast<uintptr_t>(frames[i]);
-        if (dladdr(frames[i], &dli) && dli.dli_fname) {
-            const char *slash = std::strrchr(dli.dli_fname, '/');
-            const char *lib_name = slash ? (slash + 1) : dli.dli_fname;
-            uintptr_t rel_pc = addr - reinterpret_cast<uintptr_t>(dli.dli_fbase);
-
-            if (s_pos > 0) {
-                int w = std::snprintf(stack_buf + s_pos, sizeof(stack_buf) - s_pos, " <- ");
-                if (w > 0) s_pos += static_cast<size_t>(w);
-            }
-            int w = 0;
-            if (dli.dli_sname) {
-                uintptr_t sym_off = addr - reinterpret_cast<uintptr_t>(dli.dli_saddr);
-                w = std::snprintf(stack_buf + s_pos, sizeof(stack_buf) - s_pos,
-                                  "%s!%s+0x%zx", lib_name, dli.dli_sname, static_cast<size_t>(sym_off));
-            } else {
-                w = std::snprintf(stack_buf + s_pos, sizeof(stack_buf) - s_pos,
-                                  "%s+0x%zx", lib_name, static_cast<size_t>(rel_pc));
-            }
-            if (w > 0) s_pos += static_cast<size_t>(w);
+    int sock = g_probe_log_fd;
+    if (sock >= 0 && b.pos > 0) {
+        ssize_t sent = send(sock, crash_buf, b.pos, MSG_DONTWAIT | MSG_NOSIGNAL);
+        if (sent < 0 && (errno == ENOTSOCK || errno == EBADF)) {
+            ssize_t unused = write(sock, crash_buf, b.pos);
+            (void)unused;
         }
     }
 
-    char crash_buf[960];
-    int total_len = std::snprintf(
-        crash_buf, sizeof(crash_buf),
-        "[PENDING_CRASH][%s][%s] code=%d fault_addr=%p %s | Stack: %s\n",
-        g_crash_pkg_name, crash_sig_name(sig),
-        info ? info->si_code : 0,
-        info ? info->si_addr : nullptr,
-        reg_buf,
-        s_pos > 0 ? stack_buf : "unknown"
-    );
-    if (total_len > 0) {
-        size_t safe_len = std::min(static_cast<size_t>(total_len), sizeof(crash_buf) - 1);
-        write_direct_log_raw(ANDROID_LOG_DEBUG, crash_buf, safe_len, false);
-    }
-
+    g_in_crash_handler.store(false, std::memory_order_release);
     errno = saved_errno;
     forward_crash_signal(sig, info, ucontext, prev);
 }

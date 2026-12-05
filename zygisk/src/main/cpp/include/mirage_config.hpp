@@ -159,8 +159,8 @@ inline PropSpoofMode parse_prop_mode(const std::string &s) noexcept {
 }
 
 // ============================================================================
-// GPU 伪装模式：SAFE（默认安全兼容，不改 PCI ID 防引擎走错厂商分支）/ FULL（全量标识）
-// 两种模式均严格遵守「应用层边界隔离」，0 侵入 HWUI / WebView / Flutter / GPU 驱动
+// GPU 伪装模式：SAFE（默认安全兼容，不改 PCI ID / 驱动版本）/ FULL（全量标识）
+// 两种模式均严格遵守「应用层纯白名单边界」，0 侵入 HWUI / WebView / Flutter / GPU 驱动
 // ============================================================================
 enum class GpuSpoofMode : uint8_t {
     SAFE = 0,
@@ -205,7 +205,8 @@ struct BuildModuleConfig {
 };
 
 // ============================================================================
-// 微模块 2：OpenGL ES / Vulkan / OpenCL 独立应用边界层 / MediaDrm / 高刷 / HDR
+// 微模块 2：OpenGL ES / Vulkan / OpenCL 独立应用边界层 / 屏幕高刷 / HDR
+// 严格零侵入原则：所有字段默认空 / 0，绝不静默脑补或跨后端借值
 // ============================================================================
 struct GraphicsModuleConfig {
     bool enabled = false;
@@ -213,13 +214,13 @@ struct GraphicsModuleConfig {
     int max_refresh_rate = 0;
     bool enable_hdr_spoof = false;
 
-    // OpenGL ES
+    // OpenGL ES（全空时不挂载 GLES 钩子）
     std::string gl_vendor;
     std::string gl_renderer;
     std::string gl_version;
-    std::string gl_glsl_version = "OpenGL ES GLSL ES 3.20";
+    std::string gl_glsl_version;
 
-    // Vulkan
+    // Vulkan（全空/0 时不挂载 Vulkan 钩子，绝不从 GLES 借值）
     std::string vk_device_name;
     uint32_t vk_vendor_id = 0;
     uint32_t vk_device_id = 0;
@@ -230,7 +231,7 @@ struct GraphicsModuleConfig {
     std::string vk_driver_name;
     std::string vk_driver_info;
 
-    // OpenCL（完全独立建段：全部默认留空/0，绝不向 GLES/Vulkan 借值；全空时不挂钩）
+    // OpenCL（全空/0 时不挂载 OpenCL 钩子，绝不从 GLES/Vulkan 借值）
     std::string ocl_device_name;
     std::string ocl_vendor;
     std::string ocl_platform_name;
@@ -240,83 +241,52 @@ struct GraphicsModuleConfig {
     uint32_t ocl_compute_units = 0;
     uint32_t ocl_max_clock_mhz = 0;
 
+    inline bool has_any_gles() const noexcept {
+        return !gl_vendor.empty() ||
+               !gl_renderer.empty() ||
+               !gl_version.empty() ||
+               !gl_glsl_version.empty();
+    }
+
+    inline bool has_any_vulkan() const noexcept {
+        if (!vk_device_name.empty()) return true;
+        if (gpu_mode != GpuSpoofMode::FULL) return false;
+        return vk_vendor_id != 0 ||
+               vk_device_id != 0 ||
+               vk_api_version_packed != 0 ||
+               vk_driver_version_packed != 0 ||
+               !vk_driver_name.empty() ||
+               !vk_driver_info.empty();
+    }
+
     inline bool has_any_opencl() const noexcept {
-        return !ocl_device_name.empty() ||
-               !ocl_vendor.empty() ||
-               !ocl_platform_name.empty() ||
-               !ocl_version.empty() ||
+        if (!ocl_device_name.empty() || !ocl_vendor.empty() || !ocl_platform_name.empty()) {
+            return true;
+        }
+        if (gpu_mode != GpuSpoofMode::FULL) return false;
+        return !ocl_version.empty() ||
                !ocl_driver_version.empty() ||
                ocl_vendor_id != 0 ||
                ocl_compute_units != 0 ||
                ocl_max_clock_mhz != 0;
     }
 
-    inline const std::string &effective_vk_device_name() const noexcept {
-        return !vk_device_name.empty() ? vk_device_name : gl_renderer;
-    }
-
-    inline void finalize_vulkan_defaults() {
-        if (vk_device_name.empty()) {
-            vk_device_name = gl_renderer;
-        }
-        bool is_arm = (vk_vendor_id == 0x13B5U) ||
-                      (vk_vendor_id == 0 && (gl_vendor.find("ARM") != std::string::npos ||
-                                             gl_vendor.find("Arm") != std::string::npos ||
-                                             gl_renderer.find("Mali") != std::string::npos ||
-                                             gl_renderer.find("Immortalis") != std::string::npos));
-        bool is_samsung = (vk_vendor_id == 0x144DU) ||
-                          (vk_vendor_id == 0 && gl_renderer.find("Xclipse") != std::string::npos);
-
-        if (vk_vendor_id == 0) {
-            vk_vendor_id = is_arm ? 0x13B5U : (is_samsung ? 0x144DU : 0x5143U);
-        }
-        if (vk_device_id == 0) {
-            if (is_arm) {
-                vk_device_id = (vk_device_name.find("G925") != std::string::npos) ? 0x12870000U : 0x10860000U;
-            } else if (is_samsung) {
-                vk_device_id = 0x73A00000U;
-            } else {
-                vk_device_id = (vk_device_name.find("830") != std::string::npos) ? 0x43050A01U : 0x43050000U;
-            }
-        }
-        if (vk_api_version_packed == 0) {
-            vk_api_version_packed = pack_vk_version_str(vk_api_version.empty() ? "1.3.295" : vk_api_version);
-        }
-        if (vk_driver_version_packed == 0) {
-            std::string def_drv_ver = is_arm ? "49.0.0" : "512.800.0";
-            vk_driver_version_packed = pack_vk_version_str(vk_driver_version.empty() ? def_drv_ver : vk_driver_version);
-        }
-        if (vk_driver_name.empty()) {
-            if (is_arm) {
-                vk_driver_name = "ARM";
-            } else if (is_samsung) {
-                vk_driver_name = "Samsung Electronics";
-            } else {
-                vk_driver_name = "Qualcomm Technologies Inc. Adreno Vulkan Driver";
-            }
-        }
-        if (vk_driver_info.empty()) {
-            if (is_arm) {
-                vk_driver_info = "r49p0-01eac0";
-            } else if (is_samsung) {
-                vk_driver_info = "Xclipse Vulkan Driver 1.3";
-            } else {
-                vk_driver_info = "Driver Build: 0800.0";
-            }
-        }
+    inline bool has_any_graphics_spoof() const noexcept {
+        return enabled && (has_any_gles() || has_any_vulkan() || has_any_opencl());
     }
 };
 
 // ============================================================================
 // 微模块 3：细粒度硬件与文件节点伪装配置 (CPU / 内存 / CPU&GPU节点 / MountNS)
+// 严格零假值原则：所有硬件字段默认空 / 0，仅在用户显式配置后生效
 // ============================================================================
 struct CpuClusterSpec {
     int first_core = 0;
-    int last_core = 5;
-    int min_freq_khz = 614400;
-    int max_freq_khz = 3532800;
-    uint32_t cpu_part = 0xd85;
-    int capacity = 768;
+    int last_core = 0;
+    int min_freq_khz = 0;
+    int max_freq_khz = 0;
+    uint32_t cpu_part = 0;
+    int capacity = 0;
     std::vector<int> opp_freqs_khz;
 };
 
@@ -328,14 +298,14 @@ struct VfsModuleConfig {
     bool enable_mount_ns = false;
 
     std::string cpu_hardware;
-    std::string cpu_arch = "aarch64";
+    std::string cpu_arch;
     std::string soc_id;
-    std::string soc_family = "Snapdragon";
+    std::string soc_family;
     std::string soc_machine;
-    std::string cpu_midr_el1 = "0x00000000511f8000";
+    std::string cpu_midr_el1;
     std::string cpu_clusters_spec;
     int cpu_cores = 0;
-    int cpu_max_freq_khz = 4320000;
+    int cpu_max_freq_khz = 0;
     int ram_gb = 0;
     std::string ddr_type;
     std::string ddr_vendor;
