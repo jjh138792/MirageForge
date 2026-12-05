@@ -138,9 +138,9 @@ inline uint32_t resolve_vk_driver_id(uint32_t vendor_id) noexcept {
 }
 
 // 应用层边界 Vulkan 属性伪装：
-// - SAFE 模式（默认）：只改 deviceName + 向下钳位 apiVersion，保留真实 vendorID/deviceID/driverVersion
-//   防止游戏引擎在 Mali/PowerVR 上误启用 Adreno 专属着色器与内存布局路径导致闪退
-// - FULL 模式：额外覆写 vendorID/deviceID/driverVersion，但依然严禁向上虚标 apiVersion
+// - SAFE 模式（默认）：仅覆写 deviceName，完全保留宿主机真实 apiVersion / driverVersion / vendorID / deviceID
+//   防止引擎在 Mali/PowerVR 上按虚假厂商或版本走错着色器与内存布局分支
+// - FULL 模式：同步覆写 vendorID / deviceID / driverVersion，并对 apiVersion 执行向下钳位（严禁向上虚标）
 inline void spoof_vulkan_props_struct(VkPhysicalDevicePropertiesCompat *props) {
     if (!props || !g_cfg.gl.enabled) return;
 
@@ -150,12 +150,10 @@ inline void spoof_vulkan_props_struct(VkPhysicalDevicePropertiesCompat *props) {
         props->deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE - 1] = '\0';
     }
 
-    // 严格向下钳位 apiVersion：绝不向引擎虚报驱动不支持的高阶 Vulkan 版本
-    if (props->apiVersion != 0 && g_cfg.gl.vk_api_version_packed != 0) {
-        props->apiVersion = std::min(props->apiVersion, g_cfg.gl.vk_api_version_packed);
-    }
-
     if (g_cfg.gl.gpu_mode == GpuSpoofMode::FULL) {
+        if (props->apiVersion != 0 && g_cfg.gl.vk_api_version_packed != 0) {
+            props->apiVersion = std::min(props->apiVersion, g_cfg.gl.vk_api_version_packed);
+        }
         if (g_cfg.gl.vk_vendor_id != 0) {
             props->vendorID = g_cfg.gl.vk_vendor_id;
         }
@@ -175,15 +173,15 @@ inline void spoof_vulkan_props_struct(VkPhysicalDevicePropertiesCompat *props) {
 }
 
 inline void spoof_vulkan_pnext_chain(void *pNext) {
-    if (!pNext || !g_cfg.gl.enabled) return;
+    // SAFE 模式完全跳过 VkPhysicalDeviceDriverProperties，保留宿主机真实驱动 ID / 名称 / 构建信息
+    if (!pNext || !g_cfg.gl.enabled || g_cfg.gl.gpu_mode != GpuSpoofMode::FULL) return;
     auto *curr = static_cast<VkBaseOutStructureCompat *>(pNext);
     int depth = 0;
     while (curr && depth++ < 16) {
         if (curr->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES) {
             auto *drv = reinterpret_cast<VkPhysicalDeviceDriverPropertiesCompat *>(curr);
-            if (g_cfg.gl.gpu_mode == GpuSpoofMode::FULL) {
-                drv->driverID = resolve_vk_driver_id(g_cfg.gl.vk_vendor_id);
-            }
+            drv->driverID = resolve_vk_driver_id(g_cfg.gl.vk_vendor_id);
+
             if (!g_cfg.gl.vk_driver_name.empty()) {
                 std::strncpy(drv->driverName, g_cfg.gl.vk_driver_name.c_str(), VK_MAX_DRIVER_NAME_SIZE - 1);
                 drv->driverName[VK_MAX_DRIVER_NAME_SIZE - 1] = '\0';
