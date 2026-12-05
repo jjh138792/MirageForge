@@ -21,7 +21,7 @@ import {
 import { triggerHaptic, showToast } from '../bridge/ksu-io';
 import {
   mirageStore,
-  normalizeTemplateVulkanFields,
+  normalizeTemplateFields,
   saveTemplateViaCli,
   type DeviceTemplate,
 } from '../store/mirageStore';
@@ -51,7 +51,7 @@ watch(
   () => props.template,
   (tpl) => {
     if (tpl) {
-      form.value = normalizeTemplateVulkanFields({ ...tpl });
+      form.value = normalizeTemplateFields({ ...tpl });
       activeCategory.value = null;
       flipPhase.value = 'from';
       contentVisible.value = false;
@@ -69,6 +69,19 @@ const boundAppCount = computed(() => {
   return Object.values(mirageStore.appRoutes).filter((r) => r.tplId === form.value!.id).length;
 });
 
+function hasOpenClConfigured(f: DeviceTemplate): boolean {
+  return Boolean(
+    f.OCL_DEVICE_NAME ||
+      f.OCL_VENDOR ||
+      f.OCL_PLATFORM_NAME ||
+      f.OCL_VERSION ||
+      f.OCL_DRIVER_VERSION ||
+      f.OCL_VENDOR_ID ||
+      Number(f.OCL_COMPUTE_UNITS) > 0 ||
+      Number(f.OCL_MAX_CLOCK_MHZ) > 0
+  );
+}
+
 const categoryCards = computed(() => {
   const f = form.value;
   if (!f) return [];
@@ -77,39 +90,65 @@ const categoryCards = computed(() => {
     .map((s) => s.trim())
     .filter((s) => s && !s.startsWith('#')).length;
 
+  const sysParts = [
+    f.BRAND,
+    f.MODEL,
+    f.RELEASE ? `Android ${f.RELEASE}${f.SDK_INT ? ` (SDK ${f.SDK_INT})` : ''}` : '',
+  ].filter(Boolean);
+
+  const cpuParts = [
+    f.SOC_MODEL || f.BOARD,
+    Number(f.CPU_CORES) > 0 ? `${f.CPU_CORES} 核` : '',
+    Number(f.CPU_MAX_FREQ) > 0 ? `${(Number(f.CPU_MAX_FREQ) / 1e6).toFixed(2)} GHz` : '',
+  ].filter(Boolean);
+
+  const gpuParts = [
+    f.GL_RENDERER ? `GL: ${f.GL_RENDERER}` : '',
+    f.VK_DEVICE_NAME ? `VK: ${f.VK_DEVICE_NAME}` : '',
+    hasOpenClConfigured(f) ? `OCL: ${f.OCL_DEVICE_NAME || '已配'}` : '',
+    Number(f.MAX_REFRESH_RATE) >= 90 ? `${f.MAX_REFRESH_RATE}Hz` : '',
+  ].filter(Boolean);
+
+  const memParts = [
+    Number(f.RAM_GB) > 0 ? `${f.RAM_GB}GB` : '',
+    f.DDR_TYPE,
+    f.DDR_VENDOR ? `(${f.DDR_VENDOR})` : '',
+    f.KERNEL_RELEASE ? f.KERNEL_RELEASE.split('-')[0] : '',
+  ].filter(Boolean);
+
   return [
     {
       key: 'system' as CategoryKey,
       title: '系统属性与 Build',
-      summary: `${f.BRAND || '-'} · ${f.MODEL || '-'} · Android ${f.RELEASE} (SDK ${f.SDK_INT})`,
+      summary: sysParts.length > 0 ? sysParts.join(' · ') : '全部留空（保持原生 0 改动）',
       icon: Smartphone,
       accent: 'violet',
     },
     {
       key: 'cpu' as CategoryKey,
       title: 'CPU 拓扑与频率',
-      summary: `${f.SOC_MODEL || f.BOARD || '-'} · ${f.CPU_CORES} 核 · 最高 ${(f.CPU_MAX_FREQ / 1e6).toFixed(2)} GHz`,
+      summary: cpuParts.length > 0 ? cpuParts.join(' · ') : '全部留空（保持原生 0 改动）',
       icon: Cpu,
       accent: 'cyan',
     },
     {
       key: 'gpu' as CategoryKey,
-      title: 'GPU 与 Vulkan 驱动',
-      summary: `${f.VK_DEVICE_NAME || f.GL_RENDERER} · VK ${f.VK_API_VERSION} · ${f.MAX_REFRESH_RATE || 120}Hz`,
+      title: 'GPU · Vulkan · OpenCL',
+      summary: gpuParts.length > 0 ? gpuParts.join(' · ') : '全部留空（保持原生 0 改动）',
       icon: Gauge,
       accent: 'emerald',
     },
     {
       key: 'memory' as CategoryKey,
       title: '内存与内核信息',
-      summary: `${f.RAM_GB}GB ${f.DDR_TYPE} (${f.DDR_VENDOR}) · ${f.KERNEL_RELEASE.split('-')[0] || 'Linux'}`,
+      summary: memParts.length > 0 ? memParts.join(' ') : '全部留空（保持原生 0 改动）',
       icon: HardDrive,
       accent: 'amber',
     },
     {
       key: 'custom' as CategoryKey,
       title: '自定义属性池',
-      summary: customLines > 0 ? `已配置 ${customLines} 条附加 OEM / 受限属性` : '点击追加跨品牌属性 (KEY=VALUE)',
+      summary: customLines > 0 ? `已配置 ${customLines} 条自定义属性（原样保留）` : '点击追加 OEM / 安全 / 硬件属性 (KEY=VALUE)',
       icon: Code2,
       accent: 'rose',
     },
@@ -258,6 +297,19 @@ function applyVulkanPreset(kind: 'adreno830' | 'adreno750' | 'g925' | 'xclipse94
   }
 }
 
+function clearOpenClFields() {
+  if (!form.value) return;
+  triggerHaptic('light');
+  form.value.OCL_DEVICE_NAME = '';
+  form.value.OCL_VENDOR = '';
+  form.value.OCL_PLATFORM_NAME = '';
+  form.value.OCL_VERSION = '';
+  form.value.OCL_DRIVER_VERSION = '';
+  form.value.OCL_VENDOR_ID = '';
+  form.value.OCL_COMPUTE_UNITS = 0;
+  form.value.OCL_MAX_CLOCK_MHZ = 0;
+}
+
 function applyClusterPreset(
   clusters: string,
   maxFreq: number,
@@ -276,11 +328,17 @@ function applyClusterPreset(
 
 async function handleSaveTemplate() {
   if (!form.value) return;
-  if (!form.value.name.trim() || !form.value.MODEL.trim()) {
-    showToast('请先填写模板名称与手机型号 (MODEL)');
+  const id = form.value.id.trim();
+  if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
+    showToast('模板 ID 不能为空且仅支持字母、数字、点、下划线和短横线');
     return;
   }
-  await saveTemplateViaCli(form.value);
+  if (!form.value.name.trim()) {
+    showToast('请先填写模板显示名称');
+    return;
+  }
+  const clean = normalizeTemplateFields({ ...form.value, id });
+  await saveTemplateViaCli(clean);
   emit('close');
 }
 </script>
@@ -297,7 +355,7 @@ async function handleSaveTemplate() {
 
           <div class="topbar-title-box">
             <h2>{{ isNew ? '新建硬件模板' : '编辑硬件模板' }}</h2>
-            <span class="topbar-sub">点击下方分类展开全屏精细编辑</span>
+            <span class="topbar-sub">所有表单字段均遵循「留空 / 0 即原生 0 改动」</span>
           </div>
 
           <button class="btn-liquid tactile-press" @click="handleSaveTemplate">
@@ -314,17 +372,17 @@ async function handleSaveTemplate() {
               <input
                 v-model="form.name"
                 class="liquid-input"
-                placeholder="例如：Xiaomi 15 Pro (骁龙8至尊版 / 16GB)"
+                placeholder="例如：Xiaomi 15 Pro 或 仅 GPU 精简模板"
               />
             </label>
             <div class="quick-id-row">
               <label>
-                <span>模板 ID</span>
+                <span>模板 ID *</span>
                 <input v-model="form.id" class="liquid-input" :disabled="!isNew" />
               </label>
               <label>
-                <span>MODEL (型号) *</span>
-                <input v-model="form.MODEL" class="liquid-input" placeholder="2410DPN6CC" />
+                <span>MODEL (可选 · 留空原生)</span>
+                <input v-model="form.MODEL" class="liquid-input" placeholder="留空不伪装型号" />
               </label>
             </div>
           </div>
@@ -402,86 +460,89 @@ async function handleSaveTemplate() {
             </header>
 
             <div class="flip-form-scroll">
+              <!-- 系统属性与 Build -->
               <div v-if="activeCategory === 'system'" class="form-card liquid-glass">
+                <p class="zero-hint">未填写的字段编译时不会输出，目标应用直接读回宿主机原生值。</p>
                 <div class="form-grid">
                   <label>
-                    <span>MODEL (手机型号) *</span>
-                    <input v-model="form.MODEL" class="liquid-input" placeholder="2410DPN6CC" />
+                    <span>MODEL (手机型号)</span>
+                    <input v-model="form.MODEL" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>BRAND (品牌)</span>
-                    <input v-model="form.BRAND" class="liquid-input" placeholder="Xiaomi" />
+                    <input v-model="form.BRAND" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>MANUFACTURER (制造商)</span>
-                    <input v-model="form.MANUFACTURER" class="liquid-input" placeholder="Xiaomi" />
+                    <input v-model="form.MANUFACTURER" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
-                    <span>DEVICE (设备代号 / SKU)</span>
-                    <input v-model="form.DEVICE" class="liquid-input" placeholder="haotian" />
+                    <span>DEVICE (设备代号)</span>
+                    <input v-model="form.DEVICE" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>PRODUCT (产品名)</span>
-                    <input v-model="form.PRODUCT" class="liquid-input" placeholder="haotian" />
+                    <input v-model="form.PRODUCT" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>Build.BOARD (主板代号)</span>
-                    <input v-model="form.BOARD" class="liquid-input" placeholder="sun" />
+                    <input v-model="form.BOARD" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>HARDWARE (硬件平台)</span>
-                    <input v-model="form.HARDWARE" class="liquid-input" placeholder="qcom" />
+                    <input v-model="form.HARDWARE" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>BOOTLOADER</span>
-                    <input v-model="form.BOOTLOADER" class="liquid-input" placeholder="unknown" />
+                    <input v-model="form.BOOTLOADER" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>BUILD_ID (构建号)</span>
-                    <input v-model="form.BUILD_ID" class="liquid-input" placeholder="AP3A.240905.015.A2" />
+                    <input v-model="form.BUILD_ID" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>SECURITY_PATCH (安全补丁)</span>
-                    <input v-model="form.SECURITY_PATCH" class="liquid-input" placeholder="2025-02-01" />
+                    <input v-model="form.SECURITY_PATCH" class="liquid-input" placeholder="如 2025-02-01" />
                   </label>
                   <label>
                     <span>DISPLAY_ID (显示版本)</span>
-                    <input v-model="form.DISPLAY_ID" class="liquid-input" />
+                    <input v-model="form.DISPLAY_ID" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>INCREMENTAL (增量版本)</span>
-                    <input v-model="form.INCREMENTAL" class="liquid-input" />
+                    <input v-model="form.INCREMENTAL" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>BUILD_HOST (编译主机)</span>
-                    <input v-model="form.BUILD_HOST" class="liquid-input" />
+                    <input v-model="form.BUILD_HOST" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>BUILD_USER (编译用户)</span>
-                    <input v-model="form.BUILD_USER" class="liquid-input" />
+                    <input v-model="form.BUILD_USER" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
-                    <span>RELEASE (Android 版本)</span>
-                    <input v-model="form.RELEASE" class="liquid-input" placeholder="15" />
+                    <span>RELEASE (Android 版本 · 需开 SDK)</span>
+                    <input v-model="form.RELEASE" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
-                    <span>SDK_INT (API 级别)</span>
-                    <input v-model="form.SDK_INT" class="liquid-input" placeholder="35" />
+                    <span>SDK_INT (API 级别 · 需开 SDK)</span>
+                    <input v-model="form.SDK_INT" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label class="span-2">
                     <span>SUPPORTED_ABIS (指令集架构)</span>
-                    <input v-model="form.SUPPORTED_ABIS" class="liquid-input" />
+                    <input v-model="form.SUPPORTED_ABIS" class="liquid-input" placeholder="如 arm64-v8a,armeabi-v7a,armeabi" />
                   </label>
                   <label class="span-2">
                     <span>FINGERPRINT (完整设备指纹)</span>
-                    <input v-model="form.FINGERPRINT" class="liquid-input" />
+                    <input v-model="form.FINGERPRINT" class="liquid-input" placeholder="留空原生" />
                   </label>
                 </div>
               </div>
 
+              <!-- CPU 拓扑与频率 -->
               <div v-else-if="activeCategory === 'cpu'" class="form-card liquid-glass">
                 <div class="preset-box">
-                  <div class="preset-title">一键套用旗舰 SoC 分簇与 GPU 联动配置</div>
+                  <div class="preset-title">可选快捷填充：套用旗舰 SoC 分簇与 GL/Vulkan 配置（不修改 OpenCL）</div>
                   <div class="preset-pills">
                     <button
                       type="button"
@@ -510,42 +571,43 @@ async function handleSaveTemplate() {
                 <div class="form-grid">
                   <label>
                     <span>SOC_MANUFACTURER (SoC 厂商)</span>
-                    <input v-model="form.SOC_MANUFACTURER" class="liquid-input" placeholder="Qualcomm" />
+                    <input v-model="form.SOC_MANUFACTURER" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>SOC_MODEL (Build.SOC_MODEL)</span>
-                    <input v-model="form.SOC_MODEL" class="liquid-input" placeholder="SM8750-AB" />
+                    <input v-model="form.SOC_MODEL" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>SOC_MACHINE (/sys/soc0/machine)</span>
-                    <input v-model="form.SOC_MACHINE" class="liquid-input" placeholder="SM8750" />
+                    <input v-model="form.SOC_MACHINE" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>SOC_ID (/sys/soc0/soc_id)</span>
-                    <input v-model="form.SOC_ID" class="liquid-input" placeholder="618" />
+                    <input v-model="form.SOC_ID" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label class="span-2">
                     <span>CPU_HARDWARE (/proc/cpuinfo Hardware)</span>
-                    <input v-model="form.CPU_HARDWARE" class="liquid-input" />
+                    <input v-model="form.CPU_HARDWARE" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
-                    <span>CPU_CORES (物理核心数)</span>
-                    <input v-model.number="form.CPU_CORES" type="number" class="liquid-input" />
+                    <span>CPU_CORES (物理核心数 · 0 不改)</span>
+                    <input v-model.number="form.CPU_CORES" type="number" min="0" max="32" class="liquid-input" />
                   </label>
                   <label>
-                    <span>CPU_MAX_FREQ (峰值主频 kHz)</span>
-                    <input v-model.number="form.CPU_MAX_FREQ" type="number" class="liquid-input" />
+                    <span>CPU_MAX_FREQ (峰值主频 kHz · 0 不改)</span>
+                    <input v-model.number="form.CPU_MAX_FREQ" type="number" min="0" class="liquid-input" />
                   </label>
                   <label class="span-2">
                     <span>CPU_CLUSTERS (异构分簇：起始-结束:最小kHz:最大kHz)</span>
-                    <input v-model="form.CPU_CLUSTERS" class="liquid-input" />
+                    <input v-model="form.CPU_CLUSTERS" class="liquid-input" placeholder="留空不伪装频点集群" />
                   </label>
                 </div>
               </div>
 
+              <!-- GPU / Vulkan / OpenCL 三大独立区 -->
               <div v-else-if="activeCategory === 'gpu'" class="form-card liquid-glass">
                 <div class="preset-box">
-                  <div class="preset-title">一键填充旗舰 OpenGL ES + Vulkan 独立驱动配置</div>
+                  <div class="preset-title">可选快捷填充：OpenGL ES + Vulkan 驱动参数（OpenCL 独立保持原状）</div>
                   <div class="preset-pills">
                     <button type="button" class="preset-pill tactile-press" @click="applyVulkanPreset('adreno830')">
                       Adreno 830
@@ -562,87 +624,144 @@ async function handleSaveTemplate() {
                   </div>
                 </div>
 
+                <!-- 1. OpenGL ES -->
+                <div class="sub-section-head">OpenGL ES 渲染层（全空则不挂载 GLES 钩子）</div>
                 <div class="form-grid">
                   <label>
                     <span>GL_VENDOR (OpenGL 厂商)</span>
-                    <input v-model="form.GL_VENDOR" class="liquid-input" />
+                    <input v-model="form.GL_VENDOR" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>GL_RENDERER (OpenGL 渲染器)</span>
-                    <input v-model="form.GL_RENDERER" class="liquid-input" />
+                    <input v-model="form.GL_RENDERER" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
                     <span>GL_VERSION (OpenGL 版本)</span>
-                    <input v-model="form.GL_VERSION" class="liquid-input" />
+                    <input v-model="form.GL_VERSION" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
-                    <span>MAX_REFRESH_RATE (屏幕默认高刷 Hz)</span>
-                    <input v-model.number="form.MAX_REFRESH_RATE" type="number" class="liquid-input" />
+                    <span>MAX_REFRESH_RATE (默认高刷 Hz · 0 不改)</span>
+                    <input v-model.number="form.MAX_REFRESH_RATE" type="number" min="0" max="240" class="liquid-input" />
                   </label>
+                </div>
+
+                <!-- 2. Vulkan -->
+                <div class="sub-section-head">Vulkan 独立驱动层（绝不向 GLES 借值；SAFE 仅改设备名）</div>
+                <div class="form-grid">
                   <label>
                     <span>VK_DEVICE_NAME (Vulkan 设备名)</span>
-                    <input v-model="form.VK_DEVICE_NAME" class="liquid-input" />
+                    <input v-model="form.VK_DEVICE_NAME" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label>
-                    <span>VK_API_VERSION (Vulkan API)</span>
-                    <input v-model="form.VK_API_VERSION" class="liquid-input" />
+                    <span>VK_API_VERSION (FULL 向下钳位)</span>
+                    <input v-model="form.VK_API_VERSION" class="liquid-input" placeholder="如 1.3.295" />
                   </label>
                   <label>
-                    <span>VK_VENDOR_ID (16 进制)</span>
-                    <input v-model="form.VK_VENDOR_ID" class="liquid-input" />
+                    <span>VK_VENDOR_ID (FULL · 16 进制)</span>
+                    <input v-model="form.VK_VENDOR_ID" class="liquid-input" placeholder="如 0x5143" />
                   </label>
                   <label>
-                    <span>VK_DEVICE_ID (16 进制)</span>
-                    <input v-model="form.VK_DEVICE_ID" class="liquid-input" />
+                    <span>VK_DEVICE_ID (FULL · 16 进制)</span>
+                    <input v-model="form.VK_DEVICE_ID" class="liquid-input" placeholder="如 0x43050A01" />
                   </label>
                   <label>
-                    <span>VK_DRIVER_VERSION (驱动版本)</span>
-                    <input v-model="form.VK_DRIVER_VERSION" class="liquid-input" />
+                    <span>VK_DRIVER_VERSION (FULL)</span>
+                    <input v-model="form.VK_DRIVER_VERSION" class="liquid-input" placeholder="如 512.800.0" />
                   </label>
                   <label>
-                    <span>VK_DRIVER_INFO (构建信息)</span>
-                    <input v-model="form.VK_DRIVER_INFO" class="liquid-input" />
+                    <span>VK_DRIVER_INFO (FULL)</span>
+                    <input v-model="form.VK_DRIVER_INFO" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label class="span-2">
-                    <span>VK_DRIVER_NAME (Vulkan 驱动全名)</span>
-                    <input v-model="form.VK_DRIVER_NAME" class="liquid-input" />
+                    <span>VK_DRIVER_NAME (FULL · Vulkan 驱动全名)</span>
+                    <input v-model="form.VK_DRIVER_NAME" class="liquid-input" placeholder="留空原生" />
+                  </label>
+                </div>
+
+                <!-- 3. OpenCL 独立计算层 -->
+                <div class="sub-section-row">
+                  <span class="sub-section-head no-mt">OpenCL 独立计算层（全空 / 0 即不挂钩，绝不借用 GL/VK）</span>
+                  <button
+                    v-if="hasOpenClConfigured(form)"
+                    type="button"
+                    class="mini-clear-btn tactile-press"
+                    @click="clearOpenClFields"
+                  >
+                    清空 OpenCL
+                  </button>
+                </div>
+                <div class="form-grid">
+                  <label>
+                    <span>OCL_DEVICE_NAME (CL_DEVICE_NAME)</span>
+                    <input v-model="form.OCL_DEVICE_NAME" class="liquid-input" placeholder="如 QUALCOMM Adreno(TM) 830" />
+                  </label>
+                  <label>
+                    <span>OCL_VENDOR (CL_DEVICE/PLATFORM_VENDOR)</span>
+                    <input v-model="form.OCL_VENDOR" class="liquid-input" placeholder="如 QUALCOMM" />
+                  </label>
+                  <label>
+                    <span>OCL_PLATFORM_NAME (CL_PLATFORM_NAME)</span>
+                    <input v-model="form.OCL_PLATFORM_NAME" class="liquid-input" placeholder="如 QUALCOMM Snapdragon(TM)" />
+                  </label>
+                  <label>
+                    <span>OCL_VENDOR_ID (FULL · 16 进制)</span>
+                    <input v-model="form.OCL_VENDOR_ID" class="liquid-input" placeholder="如 0x5143" />
+                  </label>
+                  <label>
+                    <span>OCL_VERSION (FULL · CL_DEVICE_VERSION)</span>
+                    <input v-model="form.OCL_VERSION" class="liquid-input" placeholder="如 OpenCL 3.0 Adreno(TM) 830" />
+                  </label>
+                  <label>
+                    <span>OCL_DRIVER_VERSION (FULL)</span>
+                    <input v-model="form.OCL_DRIVER_VERSION" class="liquid-input" placeholder="留空原生" />
+                  </label>
+                  <label>
+                    <span>OCL_COMPUTE_UNITS (FULL · CU 核数 · 0 不改)</span>
+                    <input v-model.number="form.OCL_COMPUTE_UNITS" type="number" min="0" max="512" class="liquid-input" />
+                  </label>
+                  <label>
+                    <span>OCL_MAX_CLOCK_MHZ (FULL · 主频 MHz · 0 不改)</span>
+                    <input v-model.number="form.OCL_MAX_CLOCK_MHZ" type="number" min="0" max="5000" class="liquid-input" />
                   </label>
                 </div>
               </div>
 
+              <!-- 内存与内核信息 -->
               <div v-else-if="activeCategory === 'memory'" class="form-card liquid-glass">
+                <p class="zero-hint">RAM 为 0 或字段留空时保持宿主机原生值，不会自动回填 16GB / LPDDR5X。</p>
                 <div class="form-grid">
                   <label>
-                    <span>RAM_GB (对称物理内存 GB)</span>
-                    <input v-model.number="form.RAM_GB" type="number" class="liquid-input" />
+                    <span>RAM_GB (对称物理内存 GB · 0 不改)</span>
+                    <input v-model.number="form.RAM_GB" type="number" min="0" max="128" class="liquid-input" />
                   </label>
                   <label>
                     <span>DDR_TYPE (内存规格)</span>
-                    <input v-model="form.DDR_TYPE" class="liquid-input" placeholder="LPDDR5X / LPDDR5T" />
+                    <input v-model="form.DDR_TYPE" class="liquid-input" placeholder="留空原生 (如 LPDDR5X)" />
                   </label>
                   <label class="span-2">
                     <span>DDR_VENDOR (颗粒厂商)</span>
-                    <input v-model="form.DDR_VENDOR" class="liquid-input" placeholder="SKhynix / Samsung / Micron" />
+                    <input v-model="form.DDR_VENDOR" class="liquid-input" placeholder="留空原生 (如 SKhynix / Samsung)" />
                   </label>
                   <label class="span-2">
                     <span>KERNEL_RELEASE (uname -r / /proc/version)</span>
-                    <input v-model="form.KERNEL_RELEASE" class="liquid-input" />
+                    <input v-model="form.KERNEL_RELEASE" class="liquid-input" placeholder="留空原生" />
                   </label>
                   <label class="span-2">
                     <span>KERNEL_VERSION (uname -v 编译签名)</span>
-                    <input v-model="form.KERNEL_VERSION" class="liquid-input" />
+                    <input v-model="form.KERNEL_VERSION" class="liquid-input" placeholder="留空原生" />
                   </label>
                 </div>
               </div>
 
+              <!-- 自定义属性池 -->
               <div v-else-if="activeCategory === 'custom'" class="form-card liquid-glass">
                 <label class="custom-area-label">
-                  <span>附加 OEM / 受限属性池 (每行一条 KEY=VALUE，支持 # 注释)</span>
+                  <span>自定义属性池 (每行一条 KEY=VALUE，含 =0 均 100% 原样保留，支持 # 注释)</span>
                   <textarea
                     v-model="form.CUSTOM_PROPS"
-                    rows="13"
+                    rows="14"
                     class="liquid-textarea mono-area"
-                    placeholder="ro.product.marketname=Xiaomi 15 Pro&#10;ro.miui.ui.version.name=V816"
+                    placeholder="ro.product.marketname=Xiaomi 15 Pro&#10;ro.miui.ui.version.name=V816&#10;ro.debuggable=0"
                   ></textarea>
                 </label>
               </div>
@@ -918,7 +1037,49 @@ async function handleSaveTemplate() {
   padding: 15px;
   display: flex;
   flex-direction: column;
-  gap: 13px;
+  gap: 12px;
+}
+
+.zero-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.sub-section-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--glass-border);
+}
+
+.sub-section-head {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--accent-secondary);
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--glass-border);
+}
+
+.sub-section-head.no-mt {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+}
+
+.mini-clear-btn {
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #f43f5e;
+  background: rgba(244, 63, 94, 0.12);
+  border: 1px solid rgba(244, 63, 94, 0.3);
+  white-space: nowrap;
 }
 
 .preset-box {

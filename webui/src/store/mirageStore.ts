@@ -17,9 +17,11 @@ import {
 } from '../bridge/ksu-io';
 import {
   compileModularConfInTs,
+  encodeBase64Std,
   encodeBase64Url,
   isRouteAnyEnabled,
   normalizeAppRoute,
+  normalizeTemplateFields,
   normalizeTemplateVulkanFields,
 } from './confCompiler';
 import {
@@ -46,7 +48,9 @@ import {
   sanitizePropMode,
   sanitizeRefreshRate,
   type AppRoute,
+  type AuditReport,
   type AutoSpoofConfig,
+  type BackupImportReport,
   type CrashEvent,
   type DeviceTemplate,
   type HubSyncStatus,
@@ -65,7 +69,9 @@ import {
 
 export * from './types';
 export {
+  encodeBase64Std,
   encodeBase64Url,
+  normalizeTemplateFields,
   normalizeTemplateVulkanFields,
   normalizeAppRoute,
   isRouteAnyEnabled,
@@ -108,8 +114,12 @@ export const ONLINE_HUB_URL =
 export const ONLINE_HUB_CDN_URL =
   'https://cdn.jsdelivr.net/gh/jjh138792/MirageForge@main/templates-hub.json';
 
+function isSafeToken(s: string): boolean {
+  return s.length > 0 && s.length <= 128 && /^[a-zA-Z0-9._-]+$/.test(s);
+}
+
 export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
-  normalizeTemplateVulkanFields({
+  normalizeTemplateFields({
     id: 'oneplus_13',
     name: 'OnePlus 13 (骁龙8至尊版 / 24GB LPDDR5X / 120Hz)',
     MODEL: 'PJZ110',
@@ -136,6 +146,13 @@ export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
     GL_VENDOR: 'Qualcomm',
     GL_RENDERER: 'Adreno (TM) 830',
     GL_VERSION: 'OpenGL ES 3.2 V@0800.0',
+    VK_DEVICE_NAME: 'Adreno (TM) 830',
+    VK_VENDOR_ID: '0x5143',
+    VK_DEVICE_ID: '0x43050A01',
+    VK_API_VERSION: '1.3.295',
+    VK_DRIVER_VERSION: '512.800.0',
+    VK_DRIVER_NAME: 'Qualcomm Technologies Inc. Adreno Vulkan Driver',
+    VK_DRIVER_INFO: 'Driver Build: 0800.0',
     MAX_REFRESH_RATE: 120,
     CPU_HARDWARE: 'Qualcomm Technologies, Inc SM8750',
     CPU_CORES: 8,
@@ -150,7 +167,7 @@ export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
     KERNEL_VERSION: '#1 SMP PREEMPT Mon Jan 6 14:20:00 CST 2025',
     CUSTOM_PROPS: 'ro.vendor.oplus.market.name=一加 13\nro.build.version.oplusrom=V15.0.0',
   }),
-  normalizeTemplateVulkanFields({
+  normalizeTemplateFields({
     id: 'legion_y700_gen3',
     name: '联想拯救者平板 Y700 三代 (骁龙8 Gen3 / 16GB / 165Hz)',
     MODEL: 'Lenovo TB321FU',
@@ -177,6 +194,13 @@ export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
     GL_VENDOR: 'Qualcomm',
     GL_RENDERER: 'Adreno (TM) 750',
     GL_VERSION: 'OpenGL ES 3.2 V@0762.0',
+    VK_DEVICE_NAME: 'Adreno (TM) 750',
+    VK_VENDOR_ID: '0x5143',
+    VK_DEVICE_ID: '0x43050000',
+    VK_API_VERSION: '1.3.279',
+    VK_DRIVER_VERSION: '512.762.0',
+    VK_DRIVER_NAME: 'Qualcomm Technologies Inc. Adreno Vulkan Driver',
+    VK_DRIVER_INFO: 'Driver Build: 0762.0',
     MAX_REFRESH_RATE: 165,
     CPU_HARDWARE: 'Qualcomm Technologies, Inc SM8650',
     CPU_CORES: 8,
@@ -791,7 +815,7 @@ export async function rebootDeviceNow() {
 }
 
 export function encodeTemplateShareCode(tpl: DeviceTemplate): string {
-  const normalized = normalizeTemplateVulkanFields(tpl);
+  const normalized = normalizeTemplateFields(tpl);
   const json = JSON.stringify(normalized);
   return `mf://${encodeBase64Url(json)}`;
 }
@@ -802,16 +826,23 @@ export function decodeTemplateShareCode(rawCode: string): DeviceTemplate | null 
     if (!trimmed) return null;
     if (trimmed.startsWith('{')) {
       const obj = JSON.parse(trimmed);
-      return obj && obj.MODEL ? normalizeTemplateVulkanFields(obj) : null;
+      if (obj && typeof obj === 'object') {
+        if (!obj.id) obj.id = `tpl_${Date.now()}`;
+        return normalizeTemplateFields(obj);
+      }
+      return null;
     }
     const payload = trimmed.replace(/^mf:\/\//i, '').replace(/-/g, '+').replace(/_/g, '/');
     const padLen = (4 - (payload.length % 4)) % 4;
     const padded = payload + '='.repeat(padLen);
-    const json = decodeURIComponent(escape(atob(padded)));
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const json = new TextDecoder().decode(bytes);
     const parsed = JSON.parse(json);
-    if (parsed && parsed.MODEL) {
+    if (parsed && typeof parsed === 'object') {
       if (!parsed.id) parsed.id = `tpl_${Date.now()}`;
-      return normalizeTemplateVulkanFields(parsed);
+      return normalizeTemplateFields(parsed);
     }
   } catch (_) {}
   return null;
@@ -845,12 +876,12 @@ export async function fetchOnlineTemplateHub(forceToast = false) {
       if (list && list.length > 0) {
         const mergedMap = new Map<string, DeviceTemplate>();
         for (const item of BUILTIN_HUB_TEMPLATES) {
-          mergedMap.set(item.id, normalizeTemplateVulkanFields(item));
+          mergedMap.set(item.id, normalizeTemplateFields(item));
         }
         let validRemote = 0;
         for (const item of list) {
-          if (item && item.id && item.MODEL) {
-            mergedMap.set(item.id, normalizeTemplateVulkanFields(item));
+          if (item && item.id) {
+            mergedMap.set(item.id, normalizeTemplateFields(item));
             validRemote++;
           }
         }
@@ -874,7 +905,7 @@ export async function fetchOnlineTemplateHub(forceToast = false) {
     }
   }
 
-  mirageStore.hubTemplates = BUILTIN_HUB_TEMPLATES.map((t) => normalizeTemplateVulkanFields(t));
+  mirageStore.hubTemplates = BUILTIN_HUB_TEMPLATES.map((t) => normalizeTemplateFields(t));
   mirageStore.hubStatus.state = 'offline';
   mirageStore.hubStatus.source = '本地离线精选库';
   mirageStore.hubStatus.remoteCount = 0;
@@ -914,50 +945,12 @@ function normalizeAutoSpoofConfig(raw?: Partial<AutoSpoofConfig> | null): AutoSp
   };
 }
 
-async function flushStateZeroFork() {
-  const rLines = [`# MirageForge v${mirageStore.version} Routes Table (v4 19-col)`];
-  for (const [pkg, rawR] of Object.entries(mirageStore.appRoutes)) {
-    const r = normalizeAppRoute(rawR);
-    const tpl = mirageStore.templates[r.tplId];
-    if (!tpl || !isRouteAnyEnabled(r)) {
-      await removeFileZeroFork(`${APPS_DIR_PATH}/${pkg}.conf`);
-      delete mirageStore.appRoutes[pkg];
-      continue;
-    }
-    mirageStore.appRoutes[pkg] = r;
-    const confText = compileModularConfInTs(tpl, r);
-    await writeFileZeroFork(`${APPS_DIR_PATH}/${pkg}.conf`, confText);
-    const ovrB64 = !isAppOverridesEmpty(r.overrides)
-      ? encodeBase64Url(JSON.stringify(r.overrides))
-      : '';
-    const rulesB64 = r.processRules ? encodeBase64Url(r.processRules) : '';
-    rLines.push(
-      `${pkg}|${r.tplId}|${r.build ? 1 : 0}|${r.gl ? 1 : 0}|${r.vfs ? 1 : 0}|${r.probe ? 1 : 0}|${r.sdkSpoof ? 1 : 0}|${r.refreshRate}|${r.mountNs ? 1 : 0}|${r.cowProp ? 1 : 0}|${r.cpu ? 1 : 0}|${r.mem ? 1 : 0}|${r.vfsNodes ? 1 : 0}|${r.propMode}|${r.hdrSpoof ? 1 : 0}|${ovrB64}|${r.gpuMode}|${r.processScope}|${rulesB64}`
-    );
-  }
-  await writeFileZeroFork(ROUTES_DB_FILE, rLines.join('\n') + '\n');
-  await writeFileZeroFork(
-    CONFIG_JSON_FILE,
-    JSON.stringify(
-      {
-        version: mirageStore.version,
-        versionCode: mirageStore.versionCode,
-        activeCount: Object.keys(mirageStore.appRoutes).length,
-        templateCount: Object.keys(mirageStore.templates).length,
-        templates: mirageStore.templates,
-        appRoutes: mirageStore.appRoutes,
-        autoSpoof: mirageStore.autoSpoof,
-      },
-      null,
-      2
-    )
-  );
-}
-
 function normalizeLoadedTemplates(rawMap: Record<string, any>): Record<string, DeviceTemplate> {
   const out: Record<string, DeviceTemplate> = {};
   for (const [id, tpl] of Object.entries(rawMap || {})) {
-    if (tpl && tpl.MODEL) out[id] = normalizeTemplateVulkanFields({ ...tpl, id });
+    if (tpl && typeof tpl === 'object') {
+      out[id] = normalizeTemplateFields({ ...tpl, id });
+    }
   }
   return out;
 }
@@ -970,6 +963,37 @@ function normalizeLoadedRoutes(rawRoutes: Record<string, any>): Record<string, A
     if (isRouteAnyEnabled(nr)) out[pkg] = nr;
   }
   return out;
+}
+
+function buildRouteSetCliCmd(pkg: string, rawRoute: AppRoute, restart: boolean): string {
+  const nr = normalizeAppRoute(rawRoute);
+  const ovrB64 = !isAppOverridesEmpty(nr.overrides)
+    ? encodeBase64Url(JSON.stringify(nr.overrides))
+    : '';
+  const rulesB64 = nr.processRules ? encodeBase64Url(nr.processRules) : '';
+  return [
+    `"${CLI_BIN}" route set "${pkg}" "${nr.tplId}"`,
+    `--build ${nr.build ? 1 : 0}`,
+    `--prop-mode ${nr.propMode}`,
+    `--cow-prop ${nr.cowProp ? 1 : 0}`,
+    `--gl ${nr.gl ? 1 : 0}`,
+    `--gpu-mode ${nr.gpuMode}`,
+    `--hdr ${nr.hdrSpoof ? 1 : 0}`,
+    `--vfs ${nr.vfs ? 1 : 0}`,
+    `--cpu ${nr.cpu ? 1 : 0}`,
+    `--mem ${nr.mem ? 1 : 0}`,
+    `--vfs-nodes ${nr.vfsNodes ? 1 : 0}`,
+    `--probe ${nr.probe ? 1 : 0}`,
+    `--sdk ${nr.sdkSpoof ? 1 : 0}`,
+    `--fps ${nr.refreshRate}`,
+    `--mount-ns ${nr.mountNs ? 1 : 0}`,
+    `--process-scope ${nr.processScope}`,
+    rulesB64 ? `--process-rules-b64 "${rulesB64}"` : '',
+    ovrB64 ? `--overrides-b64 "${ovrB64}"` : '',
+    restart ? '--restart' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 }
 
 export function parseClusterBars(clustersStr: string) {
@@ -1059,11 +1083,8 @@ export async function saveAutoSpoofViaCli(rawCfg: AutoSpoofConfig, silent = fals
     return;
   }
 
-  const b64 = btoa(unescape(encodeURIComponent(payload)));
-  const res = await execRootShell(`echo "${b64}" | base64 -d | "${CLI_BIN}" auto-spoof set-stdin`);
-  if (res.errno !== 0 && hasZeroForkIo()) {
-    await writeFileZeroFork(AUTO_SPOOF_JSON_FILE, JSON.stringify(cfg, null, 2) + '\n');
-  }
+  const b64 = encodeBase64Std(payload);
+  await execRootShell(`printf '%s' "${b64}" | base64 -d | "${CLI_BIN}" auto-spoof set-stdin`);
   if (cfg.enabled) {
     await ensureWatcherRunningViaCli();
   } else {
@@ -1078,6 +1099,7 @@ export async function saveAutoSpoofViaCli(rawCfg: AutoSpoofConfig, silent = fals
 export async function syncStateFromRustCli() {
   await loadVersionFromModuleProp();
 
+  // 只读快路径：Rust CLI 原子落盘 config.json 后可零 Fork 瞬时读取
   if (hasZeroForkIo()) {
     const rawJson = await readFileZeroFork(CONFIG_JSON_FILE);
     if (rawJson.trim()) {
@@ -1140,51 +1162,60 @@ export async function reloadAppList() {
   mirageStore.loading = false;
 }
 
+// 统一写路径：所有模板与路由变更均经 Rust CLI 单真理源原子落盘 + 通知守护中枢热重载
 export async function saveTemplateViaCli(rawTpl: DeviceTemplate) {
-  const tpl = normalizeTemplateVulkanFields(rawTpl);
-  if (hasZeroForkIo()) {
-    mirageStore.templates[tpl.id] = { ...tpl };
-    await writeFileZeroFork(`${TPL_DIR_PATH}/${tpl.id}.tpl`, JSON.stringify(tpl, null, 2));
-    await flushStateZeroFork();
-  } else {
-    const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(tpl))));
-    await execRootShell(`echo "${b64}" | base64 -d | "${CLI_BIN}" template set-stdin`);
-    await syncStateFromRustCli();
+  const tpl = normalizeTemplateFields(rawTpl);
+  if (!isSafeToken(tpl.id)) {
+    showToast('模板 ID 仅允许字母、数字、点、下划线与短横线');
+    return;
   }
+
+  if (detectRuntimeEnv() === 'BrowserMock') {
+    mirageStore.templates[tpl.id] = { ...tpl };
+    triggerHaptic('success');
+    showToast(`已保存并编译模板: ${tpl.name || tpl.id}`);
+    return;
+  }
+
+  const b64 = encodeBase64Std(JSON.stringify(tpl));
+  const res = await execRootShell(`printf '%s' "${b64}" | base64 -d | "${CLI_BIN}" template set-stdin`);
+  if (res.errno !== 0) {
+    showToast('保存模板失败，请检查模板 ID 是否合法');
+    return;
+  }
+  await syncStateFromRustCli();
   triggerHaptic('success');
-  showToast(`已保存并编译模板: ${tpl.name}`);
+  showToast(`已保存并编译模板: ${tpl.name || tpl.id}`);
 }
 
 export async function deleteTemplateViaCli(id: string) {
-  if (hasZeroForkIo()) {
+  if (!isSafeToken(id)) return;
+
+  if (detectRuntimeEnv() === 'BrowserMock') {
     delete mirageStore.templates[id];
-    await removeFileZeroFork(`${TPL_DIR_PATH}/${id}.tpl`);
-    if (mirageStore.autoSpoof.tplId === id) {
-      mirageStore.autoSpoof.enabled = false;
-      mirageStore.autoSpoof.tplId = '';
-      await writeFileZeroFork(
-        AUTO_SPOOF_JSON_FILE,
-        JSON.stringify(mirageStore.autoSpoof, null, 2) + '\n'
-      );
+    for (const [pkg, r] of Object.entries(mirageStore.appRoutes)) {
+      if (r.tplId === id) delete mirageStore.appRoutes[pkg];
     }
-    await flushStateZeroFork();
-  } else {
-    await execRootShell(`"${CLI_BIN}" template delete "${id}" --json`);
-    await syncStateFromRustCli();
+    triggerHaptic('medium');
+    showToast('已删除模板');
+    return;
   }
+
+  await execRootShell(`"${CLI_BIN}" template delete "${id}" --json`);
+  await syncStateFromRustCli();
   triggerHaptic('medium');
   showToast('已删除模板');
 }
 
 export async function parsePropTextViaCli(rawText: string): Promise<DeviceTemplate | null> {
-  const b64 = btoa(unescape(encodeURIComponent(rawText)));
-  const res = await execRootShell(`echo "${b64}" | base64 -d | "${CLI_BIN}" parse-prop -`);
+  const b64 = encodeBase64Std(rawText);
+  const res = await execRootShell(`printf '%s' "${b64}" | base64 -d | "${CLI_BIN}" parse-prop -`);
   if (res.errno === 0 && res.stdout.trim()) {
     try {
       const parsed = JSON.parse(res.stdout);
-      if (parsed && parsed.MODEL) {
+      if (parsed && (parsed.MODEL || parsed.BRAND || parsed.FINGERPRINT)) {
         triggerHaptic('success');
-        return normalizeTemplateVulkanFields(parsed);
+        return normalizeTemplateFields(parsed);
       }
     } catch (_) {}
   }
@@ -1197,89 +1228,112 @@ export async function updateAppRouteViaCli(
   route: AppRoute | null,
   restart = false
 ) {
+  if (!isSafeToken(pkg)) return;
   const shouldRestart = restart || settingsStore.autoRestartOnSave;
 
-  if (hasZeroForkIo()) {
+  if (detectRuntimeEnv() === 'BrowserMock') {
     if (!route || !route.tplId) {
       delete mirageStore.appRoutes[pkg];
-      await removeFileZeroFork(`${APPS_DIR_PATH}/${pkg}.conf`);
     } else {
       const nr = normalizeAppRoute(route);
-      if (!isRouteAnyEnabled(nr)) {
-        delete mirageStore.appRoutes[pkg];
-        await removeFileZeroFork(`${APPS_DIR_PATH}/${pkg}.conf`);
-      } else {
-        mirageStore.appRoutes[pkg] = nr;
-      }
+      if (isRouteAnyEnabled(nr)) mirageStore.appRoutes[pkg] = nr;
+      else delete mirageStore.appRoutes[pkg];
     }
-    await flushStateZeroFork();
-    if (shouldRestart) await execRootShell(`am force-stop "${pkg}"`);
     return;
   }
 
-  if (!route || !route.tplId) {
+  if (!route || !route.tplId || !isRouteAnyEnabled(normalizeAppRoute(route))) {
     await execRootShell(`"${CLI_BIN}" route remove "${pkg}" ${shouldRestart ? '--restart' : ''}`);
   } else {
-    const nr = normalizeAppRoute(route);
-    const ovrB64 = !isAppOverridesEmpty(nr.overrides)
-      ? encodeBase64Url(JSON.stringify(nr.overrides))
-      : '';
-    const rulesB64 = nr.processRules ? encodeBase64Url(nr.processRules) : '';
-    const cmd = [
-      `"${CLI_BIN}" route set "${pkg}" "${nr.tplId}"`,
-      `--build ${nr.build ? 1 : 0}`,
-      `--prop-mode ${nr.propMode}`,
-      `--cow-prop ${nr.cowProp ? 1 : 0}`,
-      `--gl ${nr.gl ? 1 : 0}`,
-      `--gpu-mode ${nr.gpuMode}`,
-      `--hdr ${nr.hdrSpoof ? 1 : 0}`,
-      `--vfs ${nr.vfs ? 1 : 0}`,
-      `--cpu ${nr.cpu ? 1 : 0}`,
-      `--mem ${nr.mem ? 1 : 0}`,
-      `--vfs-nodes ${nr.vfsNodes ? 1 : 0}`,
-      `--probe ${nr.probe ? 1 : 0}`,
-      `--sdk ${nr.sdkSpoof ? 1 : 0}`,
-      `--fps ${nr.refreshRate}`,
-      `--mount-ns ${nr.mountNs ? 1 : 0}`,
-      `--process-scope ${nr.processScope}`,
-      rulesB64 ? `--process-rules-b64 "${rulesB64}"` : '',
-      ovrB64 ? `--overrides-b64 "${ovrB64}"` : '',
-      shouldRestart ? '--restart' : '',
-    ]
-      .filter(Boolean)
-      .join(' ');
+    const cmd = buildRouteSetCliCmd(pkg, route, shouldRestart);
     await execRootShell(cmd);
   }
   await syncStateFromRustCli();
 }
 
+export async function batchUpdateRoutesViaCli(
+  pkgs: string[],
+  buildNextRoute: (pkg: string, existing?: AppRoute) => AppRoute | null,
+  restart = false
+): Promise<number> {
+  const safePkgs = pkgs.filter(isSafeToken);
+  if (safePkgs.length === 0) return 0;
+
+  if (detectRuntimeEnv() === 'BrowserMock') {
+    let changed = 0;
+    for (const pkg of safePkgs) {
+      const next = buildNextRoute(pkg, mirageStore.appRoutes[pkg]);
+      if (!next) continue;
+      const nr = normalizeAppRoute(next);
+      if (isRouteAnyEnabled(nr)) mirageStore.appRoutes[pkg] = nr;
+      else delete mirageStore.appRoutes[pkg];
+      changed++;
+    }
+    return changed;
+  }
+
+  const cmds: string[] = [];
+  for (const pkg of safePkgs) {
+    const next = buildNextRoute(pkg, mirageStore.appRoutes[pkg]);
+    if (!next) continue;
+    const nr = normalizeAppRoute(next);
+    if (!isRouteAnyEnabled(nr)) {
+      cmds.push(`"${CLI_BIN}" route remove "${pkg}" ${restart ? '--restart' : ''}`);
+    } else {
+      cmds.push(buildRouteSetCliCmd(pkg, nr, restart));
+    }
+  }
+  if (cmds.length === 0) return 0;
+
+  await execRootShell(cmds.join('\n'));
+  await syncStateFromRustCli();
+  return cmds.length;
+}
+
+export async function batchRemoveRoutesViaCli(pkgs: string[], restart = false): Promise<number> {
+  const safePkgs = pkgs.filter((p) => isSafeToken(p) && Boolean(mirageStore.appRoutes[p]));
+  if (safePkgs.length === 0) return 0;
+
+  if (detectRuntimeEnv() === 'BrowserMock') {
+    for (const pkg of safePkgs) delete mirageStore.appRoutes[pkg];
+    return safePkgs.length;
+  }
+
+  const cmds = safePkgs.map(
+    (pkg) => `"${CLI_BIN}" route remove "${pkg}" ${restart ? '--restart' : ''}`
+  );
+  await execRootShell(cmds.join('\n'));
+  await syncStateFromRustCli();
+  return safePkgs.length;
+}
+
+export async function batchRestartAppsViaCli(pkgs: string[]): Promise<number> {
+  const safePkgs = pkgs.filter(isSafeToken);
+  if (safePkgs.length === 0) return 0;
+
+  if (detectRuntimeEnv() !== 'BrowserMock') {
+    const cmds = safePkgs.map((pkg) => `am force-stop "${pkg}"`);
+    await execRootShell(cmds.join('\n'));
+  }
+  triggerHaptic('medium');
+  showToast(`已重启 ${safePkgs.length} 款应用`);
+  return safePkgs.length;
+}
+
 export async function applyGlobalPropModeToAllRoutes(mode: PropSpoofMode) {
   const clean = sanitizePropMode(mode);
-  const entries = Object.entries(mirageStore.appRoutes);
-  if (entries.length === 0) {
-    showToast('当前没有已配置的应用');
-    return;
-  }
-  let changed = 0;
-  for (const [pkg, r] of entries) {
-    if (!r.build) continue;
-    mirageStore.appRoutes[pkg] = normalizeAppRoute({
-      ...r,
-      propMode: clean,
-    });
-    changed++;
-  }
-  if (changed === 0) {
+  const targets = Object.entries(mirageStore.appRoutes)
+    .filter(([, r]) => r.build)
+    .map(([pkg]) => pkg);
+  if (targets.length === 0) {
     showToast('当前没有开启「伪装系统属性」的应用');
     return;
   }
-  if (hasZeroForkIo()) {
-    await flushStateZeroFork();
-  } else {
-    for (const [pkg, r] of Object.entries(mirageStore.appRoutes)) {
-      if (r.build) await updateAppRouteViaCli(pkg, r, false);
-    }
-  }
+  const changed = await batchUpdateRoutesViaCli(
+    targets,
+    (_pkg, existing) => (existing ? { ...existing, propMode: clean } : null),
+    false
+  );
   const label = clean === 'mount_ns' ? 'MountNS' : clean === 'cow' ? '纯 COW' : '传统 Hook';
   triggerHaptic('success');
   showToast(`已将系统属性引擎 (${label}) 同步至 ${changed} 款应用`);
@@ -1293,27 +1347,160 @@ export async function applyGlobalEngineFlagToAllRoutes(
     await applyGlobalPropModeToAllRoutes(enabled ? 'cow' : 'hook');
     return;
   }
-  const entries = Object.entries(mirageStore.appRoutes);
-  if (entries.length === 0) {
+  const targets = Object.keys(mirageStore.appRoutes);
+  if (targets.length === 0) {
     showToast('当前没有已配置的应用');
     return;
   }
-  for (const [pkg, r] of entries) {
-    const next = normalizeAppRoute({
-      ...r,
-      mountNs: enabled && r.vfs,
-    });
-    mirageStore.appRoutes[pkg] = next;
+  const changed = await batchUpdateRoutesViaCli(
+    targets,
+    (_pkg, existing) => (existing ? { ...existing, mountNs: enabled && existing.vfs } : null),
+    false
+  );
+  triggerHaptic('success');
+  showToast(`已将 MountNS 策略同步至 ${changed} 款应用`);
+}
+
+export async function runRedTeamAuditViaCli(pkg: string): Promise<AuditReport | null> {
+  if (!isSafeToken(pkg)) return null;
+
+  if (detectRuntimeEnv() === 'BrowserMock') {
+    const route = mirageStore.appRoutes[pkg];
+    return {
+      pkg,
+      timestamp: Math.floor(Date.now() / 1000),
+      configured: Boolean(route),
+      tplId: route?.tplId || '',
+      propMode: route?.build ? route.propMode : 'off',
+      gpuMode: route?.gl ? route.gpuMode : 'off',
+      mountNs: Boolean(route?.mountNs),
+      processScope: route?.processScope || 'smart',
+      probe: Boolean(route?.probe),
+      running: true,
+      overall: 'PASS',
+      processes: [
+        {
+          pid: 19204,
+          uid: 10338,
+          proc: pkg,
+          isMain: true,
+          isIsolated: false,
+          soMapsCount: 0,
+          anonPropCount: 0,
+          propVmaTotal: 13,
+          propVmaShared: 13,
+          propVmaPrivate: 0,
+          propDirtyKb: 0,
+          procMounts: 2,
+          sysMounts: 66,
+          propMounts: 13,
+        },
+      ],
+      hostLeakedMounts: 0,
+      stageDirResidue: 0,
+      checks: [
+        { id: 'process_matrix', title: '进程存活与子进程隔离', status: 'pass', summary: '共 1 个进程（隔离/沙盒 0 个）', detail: '主进程与隔离/沙盒进程边界清晰' },
+        { id: 'maps_residence', title: '内存映射与零驻留 (maps)', status: 'pass', summary: 'DLCLOSE 零驻留达成', detail: 'PID 19204 的 /proc/maps 中 0 条 mirage_forge 痕迹' },
+        { id: 'smaps_dirty', title: '属性区脏页审计 (smaps)', status: 'pass', summary: '0 KB 脏页 (13 r--s / 0 r--p)', detail: '共扫描 13 个属性区 VMA，保持原生只读零脏页特征' },
+        { id: 'mountinfo_ns', title: '私有命名空间挂载 (mountinfo)', status: 'pass', summary: '私有挂载生效：/proc 2 · /sys 66 · 属性 13', detail: '隔离命名空间挂载正常' },
+        { id: 'host_isolation', title: '宿主机全局 0 污染', status: 'pass', summary: '宿主机 0 挂载泄漏 · 0 暂存残留', detail: '已核验 /proc/1/mountinfo 与 /data/local/tmp/.st_ns' },
+        { id: 'verdict', title: '综合红队隐匿评级', status: 'pass', summary: '总体结论: PASS', detail: '全部内核硬指标核验通过，无已知暴露点' },
+      ],
+      suggestions: [],
+    };
   }
-  if (hasZeroForkIo()) {
-    await flushStateZeroFork();
-  } else {
-    for (const [pkg, r] of Object.entries(mirageStore.appRoutes)) {
-      await updateAppRouteViaCli(pkg, r, false);
+
+  const res = await execRootShell(`"${CLI_BIN}" audit "${pkg}" --json`);
+  if (res.errno === 0 && res.stdout.trim()) {
+    try {
+      return JSON.parse(res.stdout) as AuditReport;
+    } catch (_) {}
+  }
+  return null;
+}
+
+export async function launchAppViaCli(pkg: string) {
+  if (!isSafeToken(pkg)) return;
+  if (detectRuntimeEnv() === 'BrowserMock') return;
+  await execRootShell(`monkey -p "${pkg}" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`);
+}
+
+export async function exportBackupViaCli(): Promise<string | null> {
+  triggerHaptic('medium');
+  const outPath = `/sdcard/Download/MirageForge_Backup_${Date.now()}.json`;
+
+  if (detectRuntimeEnv() === 'BrowserMock') {
+    showToast(`模拟导出备份至 ${outPath}`);
+    return outPath;
+  }
+
+  const res = await execRootShell(`"${CLI_BIN}" backup export "${outPath}"`);
+  if (res.errno === 0 && res.stdout.includes('"ok":true')) {
+    triggerHaptic('success');
+    showToast(`完整备份已导出至 ${outPath}`);
+    return outPath;
+  }
+  showToast('导出备份失败');
+  return null;
+}
+
+export async function importBackupViaCli(
+  rawJson: string,
+  mode: 'merge' | 'replace'
+): Promise<BackupImportReport | null> {
+  const clean = rawJson.trim();
+  if (!clean) {
+    showToast('备份内容为空');
+    return null;
+  }
+
+  if (detectRuntimeEnv() === 'BrowserMock') {
+    try {
+      const parsed = JSON.parse(clean);
+      const tpls = normalizeLoadedTemplates(parsed.templates || {});
+      const routes = normalizeLoadedRoutes(parsed.appRoutes || {});
+      if (mode === 'replace') {
+        mirageStore.templates = tpls;
+        mirageStore.appRoutes = routes;
+      } else {
+        Object.assign(mirageStore.templates, tpls);
+        Object.assign(mirageStore.appRoutes, routes);
+      }
+      return {
+        ok: true,
+        mode,
+        templatesImported: Object.keys(tpls).length,
+        routesImported: Object.keys(routes).length,
+        autoSpoofImported: Boolean(parsed.autoSpoof),
+        totalTemplates: Object.keys(mirageStore.templates).length,
+        totalRoutes: Object.keys(mirageStore.appRoutes).length,
+      };
+    } catch (_) {
+      showToast('备份 JSON 格式无效');
+      return null;
     }
   }
-  triggerHaptic('success');
-  showToast(`已将 MountNS 策略同步至 ${entries.length} 款应用`);
+
+  const b64 = encodeBase64Std(clean);
+  const res = await execRootShell(
+    `printf '%s' "${b64}" | base64 -d | "${CLI_BIN}" backup import - --mode ${mode}`
+  );
+  try {
+    const rep = JSON.parse(res.stdout || '{}') as BackupImportReport;
+    if (rep.ok) {
+      await syncStateFromRustCli();
+      triggerHaptic('success');
+      showToast(
+        `还原成功：导入 ${rep.templatesImported} 套模板、${rep.routesImported} 款应用路由`
+      );
+      return rep;
+    }
+    showToast(`导入失败: ${rep.error || '格式无效'}`);
+    return rep;
+  } catch (_) {
+    showToast('导入备份失败，请确认文件为有效 MirageForge 备份 JSON');
+    return null;
+  }
 }
 
 export async function exportDiagnosticBundleViaCli() {
@@ -1330,7 +1517,9 @@ export async function exportDiagnosticBundleViaCli() {
 
 export async function forceStopApp(pkg: string, label: string) {
   triggerHaptic('medium');
-  await execRootShell(`am force-stop "${pkg}"`);
+  if (isSafeToken(pkg)) {
+    await execRootShell(`am force-stop "${pkg}"`);
+  }
   showToast(`已重启 ${label}`);
 }
 
@@ -1350,6 +1539,7 @@ export async function refreshAllProbeData(filterQuery = '', unmappedOnly = false
 }
 
 export async function captureUnmappedPropViaCli(pkg: string, key: string, val: string) {
+  if (!isSafeToken(pkg)) return;
   const safeVal = val.trim().replace(/"/g, '');
   await execRootShell(`"${CLI_BIN}" probe capture "${pkg}" "${key}" "${safeVal}"`);
   await syncStateFromRustCli();

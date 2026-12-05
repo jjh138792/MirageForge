@@ -14,14 +14,30 @@ import {
   ShieldCheck,
   Sparkles,
   Activity,
+  Check,
+  Layers,
+  Sliders,
+  Zap,
+  Trash2,
+  X,
 } from 'lucide-vue-next';
 import AppDetailEditor from '../components/AppDetailEditor.vue';
+import RedTeamAuditModal from '../components/RedTeamAuditModal.vue';
 import { useI18n } from '../i18n';
-import { triggerHaptic, type InstalledAppInfo } from '../bridge/ksu-io';
+import { showToast, triggerHaptic, type InstalledAppInfo } from '../bridge/ksu-io';
 import {
   mirageStore,
+  settingsStore,
   reloadAppList,
   isAppOverridesEmpty,
+  normalizeAppRoute,
+  batchUpdateRoutesViaCli,
+  batchRemoveRoutesViaCli,
+  batchRestartAppsViaCli,
+  type AppRoute,
+  type GpuSpoofMode,
+  type ProcessScope,
+  type PropSpoofMode,
   type RuntimeStatusEntry,
 } from '../store/mirageStore';
 
@@ -30,7 +46,29 @@ const searchQuery = ref('');
 const filterMode = ref<'all' | 'configured'>('all');
 const selectedApp = ref<InstalledAppInfo | null>(null);
 
+// 红队自检弹窗状态
+const auditModalOpen = ref(false);
+const auditInitialPkg = ref('');
+
+// 批量管理状态
+const batchMode = ref(false);
+const batchSelection = ref<Record<string, boolean>>({});
+const batchBusy = ref(false);
+
+// 批量绑模板弹窗
+const showBatchTplModal = ref(false);
+const batchTplId = ref('');
+const batchRestartAfter = ref(false);
+
+// 批量改策略弹窗
+const showBatchPolicyModal = ref(false);
+const batchPropMode = ref<'keep' | PropSpoofMode>('keep');
+const batchGpuMode = ref<'keep' | GpuSpoofMode>('keep');
+const batchMountNs = ref<'keep' | 'on' | 'off'>('keep');
+const batchProcessScope = ref<'keep' | ProcessScope>('keep');
+
 const activeCount = computed(() => Object.keys(mirageStore.appRoutes).length);
+const templateList = computed(() => Object.values(mirageStore.templates));
 
 const filteredApps = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
@@ -47,6 +85,12 @@ const filteredApps = computed(() => {
   });
 });
 
+const selectedPkgs = computed(() =>
+  Object.entries(batchSelection.value)
+    .filter(([, checked]) => checked)
+    .map(([pkg]) => pkg)
+);
+
 function getSpoofedTemplateName(pkg: string): string {
   const r = mirageStore.appRoutes[pkg];
   if (!r) return '';
@@ -62,11 +106,14 @@ function getRouteSummaryBadges(pkg: string): string[] {
     tags.push(`属性·${modeTxt}`);
   }
   if (r.cpu) tags.push('CPU');
-  if (r.gl) tags.push('GPU');
+  if (r.gl) tags.push(r.gpuMode === 'full' ? 'GPU·全量' : 'GPU·安全');
   if (r.mem) tags.push('内存');
   if (r.vfsNodes) tags.push(r.mountNs ? 'MountNS节点' : '节点');
   if (r.hdrSpoof) tags.push('HDR');
   if (r.refreshRate >= 90) tags.push(`${r.refreshRate}Hz`);
+  if (r.processScope === 'main_only') tags.push('仅主进程');
+  else if (r.processScope === 'all') tags.push('全进程');
+  else if (r.processScope === 'custom') tags.push('自定义进程');
   if (!isAppOverridesEmpty(r.overrides)) tags.push('局部覆写');
   if (r.probe) tags.push('Trace');
   return tags;
@@ -96,9 +143,181 @@ function getRuntimeSummary(pkg: string): { text: string; zeroRes: boolean; degra
   };
 }
 
-function openAppEditor(app: InstalledAppInfo) {
+function toggleBatchMode() {
   triggerHaptic('light');
+  batchMode.value = !batchMode.value;
+  if (!batchMode.value) {
+    batchSelection.value = {};
+  }
+}
+
+function selectAllFiltered() {
+  triggerHaptic('light');
+  const allChecked =
+    filteredApps.value.length > 0 &&
+    filteredApps.value.every((a) => Boolean(batchSelection.value[a.packageName]));
+  const next = { ...batchSelection.value };
+  for (const app of filteredApps.value) {
+    next[app.packageName] = !allChecked;
+  }
+  batchSelection.value = next;
+}
+
+function clearBatchSelection() {
+  triggerHaptic('light');
+  batchSelection.value = {};
+}
+
+function handleAppClick(app: InstalledAppInfo) {
+  triggerHaptic('light');
+  if (batchMode.value) {
+    batchSelection.value = {
+      ...batchSelection.value,
+      [app.packageName]: !batchSelection.value[app.packageName],
+    };
+    return;
+  }
   selectedApp.value = app;
+}
+
+function openAuditForPkg(pkg = '') {
+  triggerHaptic('light');
+  auditInitialPkg.value = pkg;
+  auditModalOpen.value = true;
+}
+
+function openBatchBindModal() {
+  if (selectedPkgs.value.length === 0) {
+    showToast('请先勾选至少一款应用');
+    return;
+  }
+  if (templateList.value.length === 0) {
+    showToast('请先在「模板」页保留至少 1 套模板');
+    return;
+  }
+  batchTplId.value = templateList.value[0].id;
+  batchRestartAfter.value = settingsStore.autoRestartOnSave;
+  showBatchTplModal.value = true;
+}
+
+async function confirmBatchBindTemplate() {
+  if (!batchTplId.value || selectedPkgs.value.length === 0) return;
+  batchBusy.value = true;
+  const cnt = await batchUpdateRoutesViaCli(
+    selectedPkgs.value,
+    (_pkg, existing): AppRoute =>
+      existing
+        ? normalizeAppRoute({ ...existing, tplId: batchTplId.value })
+        : normalizeAppRoute({
+            tplId: batchTplId.value,
+            build: true,
+            propMode: settingsStore.defaultPropMode,
+            gl: true,
+            gpuMode: 'safe',
+            vfs: true,
+            cpu: true,
+            mem: true,
+            vfsNodes: true,
+            probe: false,
+            sdkSpoof: false,
+            hdrSpoof: false,
+            refreshRate: 0,
+            mountNs: settingsStore.defaultMountNs,
+            processScope: 'smart',
+          }),
+    batchRestartAfter.value
+  );
+  batchBusy.value = false;
+  showBatchTplModal.value = false;
+  triggerHaptic('success');
+  showToast(`已为 ${cnt} 款应用批量绑定模板`);
+}
+
+function openBatchPolicyModal() {
+  if (selectedPkgs.value.length === 0) {
+    showToast('请先勾选至少一款已配置伪装的应用');
+    return;
+  }
+  const configuredCount = selectedPkgs.value.filter((p) => Boolean(mirageStore.appRoutes[p])).length;
+  if (configuredCount === 0) {
+    showToast('选中的应用尚未绑定模板，请先执行「绑模板」');
+    return;
+  }
+  batchPropMode.value = 'keep';
+  batchGpuMode.value = 'keep';
+  batchMountNs.value = 'keep';
+  batchProcessScope.value = 'keep';
+  batchRestartAfter.value = settingsStore.autoRestartOnSave;
+  showBatchPolicyModal.value = true;
+}
+
+async function confirmBatchPolicy() {
+  const targets = selectedPkgs.value.filter((p) => Boolean(mirageStore.appRoutes[p]));
+  if (targets.length === 0) return;
+  if (
+    batchPropMode.value === 'keep' &&
+    batchGpuMode.value === 'keep' &&
+    batchMountNs.value === 'keep' &&
+    batchProcessScope.value === 'keep'
+  ) {
+    showToast('请至少修改 1 项底层策略');
+    return;
+  }
+
+  batchBusy.value = true;
+  const cnt = await batchUpdateRoutesViaCli(
+    targets,
+    (_pkg, existing) => {
+      if (!existing) return null;
+      const next: AppRoute = { ...existing };
+      if (batchPropMode.value !== 'keep') {
+        next.build = true;
+        next.propMode = batchPropMode.value;
+      }
+      if (batchGpuMode.value !== 'keep') {
+        next.gl = true;
+        next.gpuMode = batchGpuMode.value;
+      }
+      if (batchMountNs.value === 'on') {
+        if (!next.cpu && !next.mem && !next.vfsNodes) next.vfsNodes = true;
+        next.mountNs = true;
+      } else if (batchMountNs.value === 'off') {
+        next.mountNs = false;
+      }
+      if (batchProcessScope.value !== 'keep') {
+        next.processScope = batchProcessScope.value;
+      }
+      return normalizeAppRoute(next);
+    },
+    batchRestartAfter.value
+  );
+  batchBusy.value = false;
+  showBatchPolicyModal.value = false;
+  triggerHaptic('success');
+  showToast(`已将底层策略批量同步至 ${cnt} 款应用`);
+}
+
+async function handleBatchRestart() {
+  if (selectedPkgs.value.length === 0) {
+    showToast('请先勾选至少一款应用');
+    return;
+  }
+  batchBusy.value = true;
+  await batchRestartAppsViaCli(selectedPkgs.value);
+  batchBusy.value = false;
+}
+
+async function handleBatchRestoreNative() {
+  const targets = selectedPkgs.value.filter((p) => Boolean(mirageStore.appRoutes[p]));
+  if (targets.length === 0) {
+    showToast('选中的应用均已处于原生模式');
+    return;
+  }
+  batchBusy.value = true;
+  const cnt = await batchRemoveRoutesViaCli(targets, settingsStore.autoRestartOnSave);
+  batchBusy.value = false;
+  triggerHaptic('medium');
+  showToast(`已恢复 ${cnt} 款应用为原生 0 改动`);
 }
 
 async function toggleSystemApps() {
@@ -109,16 +328,21 @@ async function toggleSystemApps() {
 </script>
 
 <template>
-  <section class="apps-view">
-    <!-- 1. 顶部大标题：应用 -->
+  <section class="apps-view" :class="{ 'batch-pad': batchMode }">
+    <!-- 1. 顶部大标题 + 生效数 + 红队自检快捷按钮 -->
     <div class="page-large-header">
       <div>
         <h1 class="page-large-title">{{ t('nav.apps') }}</h1>
       </div>
-      <span class="active-badge">
-        <ShieldCheck :size="13" />
-        <span>{{ t('app.activeBadge', { count: activeCount }) }}</span>
-      </span>
+      <div class="header-right-pills">
+        <button class="audit-entry-btn tactile-press" @click="openAuditForPkg('')">
+          <ShieldCheck :size="13" />
+          <span>红队体检</span>
+        </button>
+        <span class="active-badge">
+          <span>{{ t('app.activeBadge', { count: activeCount }) }}</span>
+        </span>
+      </div>
     </div>
 
     <!-- 2. 搜索与过滤控制卡片 -->
@@ -155,23 +379,51 @@ async function toggleSystemApps() {
         >
           {{ t('apps.sysApps') }}: {{ mirageStore.includeSystemApps ? 'ON' : 'OFF' }}
         </button>
+        <button
+          class="filter-chip tactile-press"
+          :class="{ active: batchMode }"
+          @click="toggleBatchMode"
+        >
+          <Layers :size="12" />
+          <span>{{ batchMode ? '退出批量' : '批量管理' }}</span>
+        </button>
         <button class="filter-chip tactile-press" @click="reloadAppList()">
           <RefreshCw :size="12" :class="{ spinning: mirageStore.loading }" />
           <span>{{ t('apps.refreshBtn') }}</span>
         </button>
       </div>
+
+      <!-- 批量模式顶部选择状态栏 -->
+      <div v-if="batchMode" class="batch-subbar">
+        <span class="batch-count-txt">已选择 <b>{{ selectedPkgs.length }}</b> 款应用</span>
+        <div class="batch-sub-btns">
+          <button class="sub-link tactile-press" @click="selectAllFiltered">全选当前</button>
+          <button class="sub-link tactile-press" @click="clearBatchSelection">清空</button>
+        </div>
+      </div>
     </div>
 
-    <!-- 3. 整齐应用长条列表 -->
+    <!-- 3. 应用长条列表 -->
     <div class="app-list">
-      <button
+      <div
         v-for="app in filteredApps"
         :key="app.packageName"
         class="app-strip liquid-glass tactile-press"
-        :class="{ spoofed: Boolean(mirageStore.appRoutes[app.packageName]) }"
+        :class="{
+          spoofed: Boolean(mirageStore.appRoutes[app.packageName]),
+          selected: batchMode && Boolean(batchSelection[app.packageName]),
+        }"
         v-touch-glass
-        @click="openAppEditor(app)"
+        @click="handleAppClick(app)"
       >
+        <div
+          v-if="batchMode"
+          class="batch-check"
+          :class="{ on: Boolean(batchSelection[app.packageName]) }"
+        >
+          <Check v-if="batchSelection[app.packageName]" :size="13" />
+        </div>
+
         <div class="icon-shell">
           <span class="icon-fallback">{{ (app.appLabel || app.packageName).slice(0, 1).toUpperCase() }}</span>
           <img
@@ -207,7 +459,6 @@ async function toggleSystemApps() {
                 </span>
               </div>
 
-              <!-- 实时生效态徽章（Companion 核验落盘） -->
               <div v-if="getRuntimeSummary(app.packageName)" class="runtime-strip">
                 <span
                   class="rt-badge"
@@ -228,18 +479,175 @@ async function toggleSystemApps() {
           </div>
         </div>
 
-        <ChevronRight :size="17" class="strip-arrow" />
-      </button>
+        <div v-if="!batchMode" class="strip-right-actions">
+          <button
+            v-if="mirageStore.appRoutes[app.packageName]"
+            class="mini-audit-btn tactile-press"
+            title="内核红队体检"
+            @click.stop="openAuditForPkg(app.packageName)"
+          >
+            <ShieldCheck :size="14" />
+          </button>
+          <ChevronRight :size="17" class="strip-arrow" />
+        </div>
+      </div>
 
       <div v-if="!mirageStore.loading && filteredApps.length === 0" class="empty-box liquid-glass">
         未找到匹配的应用，可尝试清空搜索词或开启「系统应用」。
       </div>
     </div>
 
-    <!-- 4. 独立应用配置全屏页 -->
+    <!-- 4. 批量管理悬浮操作栏 -->
+    <Teleport to="body">
+      <Transition name="view-morph">
+        <div v-if="batchMode" class="batch-float-dock liquid-glass liquid-glass-elevated">
+          <button
+            class="batch-act primary tactile-press"
+            :disabled="batchBusy || selectedPkgs.length === 0"
+            @click="openBatchBindModal"
+          >
+            <Layers :size="14" />
+            <span>绑模板</span>
+          </button>
+          <button
+            class="batch-act tactile-press"
+            :disabled="batchBusy || selectedPkgs.length === 0"
+            @click="openBatchPolicyModal"
+          >
+            <Sliders :size="14" />
+            <span>改策略</span>
+          </button>
+          <button
+            class="batch-act tactile-press"
+            :disabled="batchBusy || selectedPkgs.length === 0"
+            @click="handleBatchRestart"
+          >
+            <Zap :size="14" />
+            <span>重启</span>
+          </button>
+          <button
+            class="batch-act danger tactile-press"
+            :disabled="batchBusy || selectedPkgs.length === 0"
+            @click="handleBatchRestoreNative"
+          >
+            <Trash2 :size="14" />
+            <span>恢复原生</span>
+          </button>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- 5. 批量绑定模板弹窗 -->
+    <Teleport to="body">
+      <Transition name="view-morph">
+        <div v-if="showBatchTplModal" class="modal-overlay" @click.self="showBatchTplModal = false">
+          <div class="batch-dialog liquid-glass liquid-glass-elevated">
+            <div class="dlg-head">
+              <h3>批量绑定硬件模板 ({{ selectedPkgs.length }} 款)</h3>
+              <button class="icon-close tactile-press" @click="showBatchTplModal = false">
+                <X :size="16" />
+              </button>
+            </div>
+            <p class="dlg-sub">已配置应用将仅切换模板并保留原有开关；原生应用将按默认引擎策略启用伪装。</p>
+            <select v-model="batchTplId" class="liquid-select">
+              <option v-for="tpl in templateList" :key="tpl.id" :value="tpl.id">
+                {{ tpl.name || tpl.id }}
+              </option>
+            </select>
+            <label class="dlg-check">
+              <input v-model="batchRestartAfter" type="checkbox" />
+              <span>应用后立即 force-stop 重启选中应用</span>
+            </label>
+            <div class="dlg-actions">
+              <button class="btn-liquid-ghost tactile-press" @click="showBatchTplModal = false">取消</button>
+              <button class="btn-liquid tactile-press" :disabled="batchBusy" @click="confirmBatchBindTemplate">
+                {{ batchBusy ? '执行中...' : '确认绑定' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- 6. 批量修改底层策略弹窗 -->
+    <Teleport to="body">
+      <Transition name="view-morph">
+        <div v-if="showBatchPolicyModal" class="modal-overlay" @click.self="showBatchPolicyModal = false">
+          <div class="batch-dialog liquid-glass liquid-glass-elevated">
+            <div class="dlg-head">
+              <h3>批量修改底层策略</h3>
+              <button class="icon-close tactile-press" @click="showBatchPolicyModal = false">
+                <X :size="16" />
+              </button>
+            </div>
+            <p class="dlg-sub">选为「保持不变」的项将沿用各应用原有配置，仅作用于已绑定模板的选中应用。</p>
+
+            <div class="policy-grid">
+              <label class="policy-field">
+                <span>系统属性引擎 (propMode)</span>
+                <select v-model="batchPropMode" class="liquid-select">
+                  <option value="keep">保持不变</option>
+                  <option value="mount_ns">MountNS（r--s 零脏页）</option>
+                  <option value="cow">纯 COW（0 属性 Hook）</option>
+                  <option value="hook">传统 Hook（通用兜底）</option>
+                </select>
+              </label>
+
+              <label class="policy-field">
+                <span>GPU 伪装模式 (gpuMode)</span>
+                <select v-model="batchGpuMode" class="liquid-select">
+                  <option value="keep">保持不变</option>
+                  <option value="safe">安全兼容（防闪退）</option>
+                  <option value="full">全量标识（完整 PCI ID）</option>
+                </select>
+              </label>
+
+              <label class="policy-field">
+                <span>VFS 命名空间挂载 (MountNS)</span>
+                <select v-model="batchMountNs" class="liquid-select">
+                  <option value="keep">保持不变</option>
+                  <option value="on">开启 MountNS</option>
+                  <option value="off">关闭（回退 PLT）</option>
+                </select>
+              </label>
+
+              <label class="policy-field">
+                <span>进程作用范围 (Per-Process)</span>
+                <select v-model="batchProcessScope" class="liquid-select">
+                  <option value="keep">保持不变</option>
+                  <option value="smart">智能隔离（推荐）</option>
+                  <option value="main_only">仅主进程</option>
+                  <option value="all">全进程</option>
+                </select>
+              </label>
+            </div>
+
+            <label class="dlg-check">
+              <input v-model="batchRestartAfter" type="checkbox" />
+              <span>应用后立即 force-stop 重启选中应用</span>
+            </label>
+            <div class="dlg-actions">
+              <button class="btn-liquid-ghost tactile-press" @click="showBatchPolicyModal = false">取消</button>
+              <button class="btn-liquid tactile-press" :disabled="batchBusy" @click="confirmBatchPolicy">
+                {{ batchBusy ? '执行中...' : '批量应用' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- 7. 独立应用配置全屏页 -->
     <AppDetailEditor
       :app="selectedApp"
       @close="selectedApp = null"
+    />
+
+    <!-- 8. 内核红队自检台 -->
+    <RedTeamAuditModal
+      :open="auditModalOpen"
+      :initial-pkg="auditInitialPkg"
+      @close="auditModalOpen = false"
     />
   </section>
 </template>
@@ -249,6 +657,29 @@ async function toggleSystemApps() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.apps-view.batch-pad {
+  padding-bottom: 84px;
+}
+
+.header-right-pills {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.audit-entry-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5.5px 10px;
+  border-radius: 12px;
+  font-size: 11.5px;
+  font-weight: 700;
+  background: rgba(var(--accent-secondary-rgb), 0.16);
+  color: var(--accent-secondary);
+  border: 1px solid rgba(var(--accent-secondary-rgb), 0.36);
 }
 
 .active-badge {
@@ -310,6 +741,34 @@ async function toggleSystemApps() {
   border-color: var(--accent-primary);
 }
 
+.batch-subbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--glass-border);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.batch-count-txt b {
+  color: var(--accent-primary);
+}
+
+.batch-sub-btns {
+  display: flex;
+  gap: 10px;
+}
+
+.sub-link {
+  background: transparent;
+  border: none;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--accent-secondary);
+}
+
 .app-list {
   display: flex;
   flex-direction: column;
@@ -325,10 +784,34 @@ async function toggleSystemApps() {
   gap: 12px;
   text-align: left;
   color: var(--text-primary);
+  cursor: pointer;
 }
 
 .app-strip.spoofed {
   border-color: rgba(var(--accent-primary-rgb), 0.4);
+}
+
+.app-strip.selected {
+  border-color: var(--accent-secondary);
+  background: rgba(var(--accent-secondary-rgb), 0.12);
+}
+
+.batch-check {
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  border: 1.5px solid var(--glass-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background: var(--subcard-bg);
+}
+
+.batch-check.on {
+  background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
+  border-color: transparent;
+  color: #fff;
 }
 
 .icon-shell {
@@ -488,9 +971,156 @@ async function toggleSystemApps() {
   color: var(--text-muted);
 }
 
+.strip-right-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.mini-audit-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #10b981;
+  background: rgba(16, 185, 129, 0.14);
+  border: 1px solid rgba(16, 185, 129, 0.32);
+}
+
 .strip-arrow {
   color: var(--text-muted);
   flex-shrink: 0;
+}
+
+.batch-float-dock {
+  position: fixed;
+  left: 14px;
+  right: 14px;
+  bottom: calc(var(--inset-bottom) + 14px);
+  max-width: 520px;
+  margin: 0 auto;
+  z-index: 175;
+  padding: 8px;
+  border-radius: 22px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.batch-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 10px 4px;
+  border-radius: 14px;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+  background: var(--subcard-bg);
+  border: 1px solid var(--glass-border);
+  white-space: nowrap;
+}
+
+.batch-act.primary {
+  color: #fff;
+  background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
+  border-color: rgba(255, 255, 255, 0.28);
+}
+
+.batch-act.danger {
+  color: #f43f5e;
+  background: rgba(244, 63, 94, 0.14);
+  border-color: rgba(244, 63, 94, 0.35);
+}
+
+.batch-act:disabled {
+  opacity: 0.45;
+}
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 5, 12, 0.68);
+  backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 205;
+}
+
+.batch-dialog {
+  width: 100%;
+  max-width: 440px;
+  padding: 18px;
+  border-radius: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.dlg-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.dlg-head h3 {
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.icon-close {
+  background: var(--subcard-bg);
+  border: 1px solid var(--glass-border);
+  color: var(--text-primary);
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.dlg-sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.policy-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.policy-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.dlg-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.dlg-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 .empty-box {

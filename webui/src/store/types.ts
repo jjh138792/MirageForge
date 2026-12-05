@@ -57,9 +57,13 @@ export interface DeviceTemplate {
   SDK_INT: string;
   SECURITY_PATCH: string;
   FINGERPRINT: string;
+
+  // OpenGL ES 独立渲染层
   GL_VENDOR: string;
   GL_RENDERER: string;
   GL_VERSION: string;
+
+  // Vulkan 独立渲染层
   VK_DEVICE_NAME: string;
   VK_VENDOR_ID: string;
   VK_DEVICE_ID: string;
@@ -67,6 +71,17 @@ export interface DeviceTemplate {
   VK_DRIVER_VERSION: string;
   VK_DRIVER_NAME: string;
   VK_DRIVER_INFO: string;
+
+  // OpenCL 独立计算层（全部可选，留空 / 0 即透传原生且不挂钩）
+  OCL_DEVICE_NAME: string;
+  OCL_VENDOR: string;
+  OCL_PLATFORM_NAME: string;
+  OCL_VERSION: string;
+  OCL_DRIVER_VERSION: string;
+  OCL_VENDOR_ID: string;
+  OCL_COMPUTE_UNITS: number;
+  OCL_MAX_CLOCK_MHZ: number;
+
   MAX_REFRESH_RATE: number;
   CPU_HARDWARE: string;
   CPU_CORES: number;
@@ -139,6 +154,61 @@ export interface RuntimeStatusEntry {
   liveNodes: number;
   zeroResidence: boolean;
   diag: string;
+}
+
+export interface AuditProcessEntry {
+  pid: number;
+  uid: number;
+  proc: string;
+  isMain: boolean;
+  isIsolated: boolean;
+  soMapsCount: number;
+  anonPropCount: number;
+  propVmaTotal: number;
+  propVmaShared: number;
+  propVmaPrivate: number;
+  propDirtyKb: number;
+  procMounts: number;
+  sysMounts: number;
+  propMounts: number;
+}
+
+export interface AuditCheckItem {
+  id: string;
+  title: string;
+  status: 'pass' | 'warn' | 'fail' | 'info' | string;
+  summary: string;
+  detail: string;
+}
+
+export interface AuditReport {
+  pkg: string;
+  timestamp: number;
+  configured: boolean;
+  tplId: string;
+  propMode: string;
+  gpuMode: string;
+  mountNs: boolean;
+  processScope: string;
+  probe: boolean;
+  running: boolean;
+  overall: 'PASS' | 'WARN' | 'FAIL' | string;
+  processes: AuditProcessEntry[];
+  hostLeakedMounts: number;
+  stageDirResidue: number;
+  checks: AuditCheckItem[];
+  suggestions: string[];
+}
+
+export interface BackupImportReport {
+  ok: boolean;
+  mode: 'merge' | 'replace' | string;
+  templatesImported: number;
+  routesImported: number;
+  autoSpoofImported: boolean;
+  totalTemplates: number;
+  totalRoutes: number;
+  error?: string;
 }
 
 export interface WatcherRuntimeState {

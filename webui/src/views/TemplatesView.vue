@@ -29,9 +29,8 @@ import {
 import TemplateCategoryEditor from '../components/TemplateCategoryEditor.vue';
 import TemplateActiveAppsSheet from '../components/TemplateActiveAppsSheet.vue';
 import { useI18n } from '../i18n';
-import { execRootShell, showToast, triggerHaptic } from '../bridge/ksu-io';
+import { showToast, triggerHaptic } from '../bridge/ksu-io';
 import {
-  CLI_BIN,
   mirageStore,
   parseClusterBars,
   saveTemplateViaCli,
@@ -42,7 +41,8 @@ import {
   saveCustomHubUrl,
   parsePropTextViaCli,
   cloneHostDeviceViaCli,
-  normalizeTemplateVulkanFields,
+  exportBackupViaCli,
+  normalizeTemplateFields,
   type DeviceTemplate,
 } from '../store/mirageStore';
 
@@ -66,52 +66,45 @@ const rawPropText = ref('');
 const propFileInputRef = ref<HTMLInputElement | null>(null);
 const cloningHost = ref(false);
 
+// 严格零侵入：新建空白模板全字段为空 / 0，绝不预填任何假机型参数
 function createEmptyTemplate(): DeviceTemplate {
-  return normalizeTemplateVulkanFields({
+  return normalizeTemplateFields({
     id: `tpl_${Date.now()}`,
-    name: '',
-    MODEL: '',
-    BRAND: 'Xiaomi',
-    MANUFACTURER: 'Xiaomi',
-    DEVICE: '',
-    PRODUCT: '',
-    BOARD: 'sun',
-    HARDWARE: 'qcom',
-    BOOTLOADER: 'unknown',
-    SOC_MANUFACTURER: 'Qualcomm',
-    SOC_MODEL: 'SM8750-AB',
-    SUPPORTED_ABIS: 'arm64-v8a,armeabi-v7a,armeabi',
-    BUILD_ID: 'AP3A.240905.015.A2',
-    DISPLAY_ID: 'AP3A.240905.015.A2 release-keys',
-    INCREMENTAL: 'OS2.0.102.0.VOBCNXM',
-    BUILD_HOST: 'pangu-build-component-system',
-    BUILD_USER: 'builder',
-    BUILD_TIME: '1736899200000',
-    RELEASE: '15',
-    SDK_INT: '35',
-    SECURITY_PATCH: '2025-02-01',
-    FINGERPRINT: '',
-    GL_VENDOR: 'Qualcomm',
-    GL_RENDERER: 'Adreno (TM) 830',
-    GL_VERSION: 'OpenGL ES 3.2 V@0800.0',
-    MAX_REFRESH_RATE: 120,
-    CPU_HARDWARE: 'Qualcomm Technologies, Inc SM8750',
-    CPU_CORES: 8,
-    CPU_MAX_FREQ: 4320000,
-    CPU_CLUSTERS: '0-5:614400:3532800;6-7:806400:4320000',
-    RAM_GB: 16,
-    DDR_TYPE: 'LPDDR5X',
-    DDR_VENDOR: 'SKhynix',
-    SOC_ID: '618',
-    SOC_MACHINE: 'SM8750',
-    KERNEL_RELEASE: '6.6.30-android15-8-g94b8f12ab4c1',
-    KERNEL_VERSION: '#1 SMP PREEMPT Fri Nov 15 12:00:00 UTC 2025',
-    CUSTOM_PROPS: '',
   });
 }
 
 function getBoundAppCount(tplId: string): number {
   return Object.values(mirageStore.appRoutes).filter((r) => r.tplId === tplId).length;
+}
+
+function getTplSubtitle(tpl: DeviceTemplate): string {
+  const head = [tpl.BRAND, tpl.MODEL].filter(Boolean).join(' · ');
+  const soc = [tpl.BOARD, tpl.SOC_MODEL].filter(Boolean).join(' / ');
+  if (head && soc) return `${head} (${soc})`;
+  return head || soc || '精简局部模板（未填项保持原生）';
+}
+
+function getGpuPillText(tpl: DeviceTemplate): string {
+  return tpl.VK_DEVICE_NAME || tpl.GL_RENDERER || tpl.OCL_DEVICE_NAME || 'GPU 原生';
+}
+
+function getCpuSpecText(tpl: DeviceTemplate): string {
+  const parts: string[] = [];
+  if (tpl.VK_API_VERSION) parts.push(`VK ${tpl.VK_API_VERSION}`);
+  if (tpl.CPU_CORES > 0) parts.push(`${tpl.CPU_CORES} 核`);
+  if (tpl.OCL_DEVICE_NAME || tpl.OCL_COMPUTE_UNITS > 0) parts.push('OpenCL');
+  return parts.length > 0 ? parts.join(' · ') : 'CPU / VK 原生';
+}
+
+function getMemSpecText(tpl: DeviceTemplate): string {
+  const parts: string[] = [];
+  if (tpl.RAM_GB > 0) {
+    parts.push(`${tpl.RAM_GB}GB${tpl.DDR_TYPE ? ` ${tpl.DDR_TYPE}` : ''}`);
+  } else if (tpl.DDR_TYPE) {
+    parts.push(tpl.DDR_TYPE);
+  }
+  if (tpl.MAX_REFRESH_RATE >= 90) parts.push(`${tpl.MAX_REFRESH_RATE}Hz`);
+  return parts.length > 0 ? parts.join(' · ') : '内存 / 刷新率原生';
 }
 
 function openNewTemplate() {
@@ -123,7 +116,7 @@ function openNewTemplate() {
 function openEditTemplate(tpl: DeviceTemplate) {
   triggerHaptic('light');
   editingIsNew.value = false;
-  editingTemplate.value = normalizeTemplateVulkanFields({ ...tpl });
+  editingTemplate.value = normalizeTemplateFields({ ...tpl });
 }
 
 function openActiveApps(tpl: DeviceTemplate) {
@@ -178,13 +171,13 @@ function openTransferCenter() {
 function handleConfirmShareImport() {
   const decoded = decodeTemplateShareCode(shareCodeInput.value);
   if (!decoded) {
-    showToast('分享口令格式无效，请检查是否以 mf:// 开头');
+    showToast('分享口令格式无效，请检查是否以 mf:// 开头或为有效 JSON');
     return;
   }
   showTransferModal.value = false;
   shareCodeInput.value = '';
   editingIsNew.value = true;
-  editingTemplate.value = normalizeTemplateVulkanFields({ ...createEmptyTemplate(), ...decoded });
+  editingTemplate.value = normalizeTemplateFields(decoded);
 }
 
 function handlePropFileChange(e: Event) {
@@ -221,15 +214,12 @@ async function handleCloneHostDevice() {
     showTransferModal.value = false;
     editingIsNew.value = true;
     editingTemplate.value = tpl;
-    showToast('已提取本机全部硬件拓扑，请确认后保存');
+    showToast('已提取本机真实硬件参数，请确认后保存');
   }
 }
 
 async function handleExportBackup() {
-  triggerHaptic('medium');
-  const outPath = `/sdcard/Download/MirageForge_v${mirageStore.version}_Backup.json`;
-  await execRootShell(`"${CLI_BIN}" export "${outPath}"`);
-  showToast(`已导出完整备份至 ${outPath}`);
+  await exportBackupViaCli();
 }
 </script>
 
@@ -263,22 +253,20 @@ async function handleExportBackup() {
       >
         <div class="tpl-card-top">
           <div class="tpl-title-wrap">
-            <h3 class="tpl-name">{{ tpl.name }}</h3>
-            <span class="tpl-sub">
-              {{ tpl.BRAND }} · {{ tpl.MODEL }} ({{ tpl.BOARD }} / {{ tpl.SOC_MODEL }})
-            </span>
+            <h3 class="tpl-name">{{ tpl.name || tpl.id }}</h3>
+            <span class="tpl-sub">{{ getTplSubtitle(tpl) }}</span>
           </div>
-          <span class="gpu-pill">{{ tpl.VK_DEVICE_NAME || tpl.GL_RENDERER }}</span>
+          <span class="gpu-pill">{{ getGpuPillText(tpl) }}</span>
         </div>
 
         <div class="spec-chips">
           <div class="spec-item">
             <Cpu :size="13" class="spec-icon" />
-            <span>VK {{ tpl.VK_API_VERSION || '1.3.295' }} · {{ tpl.CPU_CORES }} 核</span>
+            <span>{{ getCpuSpecText(tpl) }}</span>
           </div>
           <div class="spec-item">
             <HardDrive :size="13" class="spec-icon" />
-            <span>{{ tpl.RAM_GB }}GB {{ tpl.DDR_TYPE || 'LPDDR5X' }} · {{ tpl.MAX_REFRESH_RATE || 120 }}Hz</span>
+            <span>{{ getMemSpecText(tpl) }}</span>
           </div>
         </div>
 
@@ -410,7 +398,7 @@ async function handleExportBackup() {
                   v-model="rawPropText"
                   rows="6"
                   class="liquid-textarea mono-area"
-                  placeholder="或直接粘贴 ro.product.model=... / ro.soc.model=... 属性内容"
+                  placeholder="或直接粘贴 ro.product.model=... / ro.soc.model=... 属性内容（只写入实采字段）"
                 ></textarea>
                 <button class="btn-liquid tactile-press full-w" @click="runPropAlchemy">
                   <Sparkles :size="15" />
@@ -423,7 +411,7 @@ async function handleExportBackup() {
                   <div class="tool-copy">
                     <div class="tool-title">一键克隆当前真机为模板</div>
                     <div class="tool-desc">
-                      直接采集本机真实 getprop、每簇 cpufreq 频点表、内存规格与 GPU 渲染器，一键铸造完整模板并生成分享码。
+                      如实采集本机 getprop、每簇 cpufreq 频点表、内存规格与 GLES 三元组，绝不脑补缺失字段。
                     </div>
                   </div>
                   <button
@@ -438,14 +426,14 @@ async function handleExportBackup() {
 
                 <div class="tool-card">
                   <div class="tool-copy">
-                    <div class="tool-title">导出全部模板与路由备份</div>
+                    <div class="tool-title">导出全部模板、路由与自动托管备份</div>
                     <div class="tool-desc">
-                      导出完整 JSON 配置至 /sdcard/Download 目录，便于刷机换机后快速恢复。
+                      导出标准 JSON 备份至 /sdcard/Download，可在「设置 → 数据备份与还原」一键合并或覆盖还原。
                     </div>
                   </div>
                   <button class="btn-liquid-ghost tactile-press" @click="handleExportBackup">
                     <Download :size="15" />
-                    <span>导出 JSON</span>
+                    <span>导出备份</span>
                   </button>
                 </div>
               </div>
@@ -507,7 +495,7 @@ async function handleExportBackup() {
                 <div class="hub-info">
                   <div class="hub-name">{{ item.name }}</div>
                   <div class="hub-meta">
-                    {{ item.BRAND }} {{ item.MODEL }} · {{ item.VK_DEVICE_NAME || item.GL_RENDERER }} · {{ item.RAM_GB }}GB {{ item.DDR_TYPE }} · {{ item.MAX_REFRESH_RATE || 120 }}Hz
+                    {{ [item.BRAND, item.MODEL, item.VK_DEVICE_NAME || item.GL_RENDERER, item.RAM_GB > 0 ? `${item.RAM_GB}GB ${item.DDR_TYPE}`.trim() : '', item.MAX_REFRESH_RATE >= 90 ? `${item.MAX_REFRESH_RATE}Hz` : ''].filter(Boolean).join(' · ') }}
                   </div>
                 </div>
                 <button class="btn-liquid tactile-press" @click="importFromHub(item)">

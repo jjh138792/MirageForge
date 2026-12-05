@@ -23,9 +23,15 @@ import {
   Bot,
   Plus,
   X,
+  ShieldCheck,
+  Database,
+  Download,
+  Upload,
+  FileUp,
 } from 'lucide-vue-next';
+import RedTeamAuditModal from '../components/RedTeamAuditModal.vue';
 import { useI18n, type LocaleCode } from '../i18n';
-import { triggerHaptic } from '../bridge/ksu-io';
+import { showToast, triggerHaptic } from '../bridge/ksu-io';
 import {
   mirageStore,
   settingsStore,
@@ -41,8 +47,12 @@ import {
   refreshWatcherStatus,
   ensureWatcherRunningViaCli,
   exportDiagnosticBundleViaCli,
+  exportBackupViaCli,
+  importBackupViaCli,
   type AccentTheme,
   type AutoSpoofConfig,
+  type GpuSpoofMode,
+  type ProcessScope,
   type ThemeMode,
   type DockStyle,
   type PropSpoofMode,
@@ -56,6 +66,14 @@ const emit = defineEmits<{
 
 const { locale, t, setLocale } = useI18n();
 const excludeInput = ref('');
+const auditModalOpen = ref(false);
+
+// 全量备份与一键还原状态
+const showRestoreModal = ref(false);
+const restoreJsonText = ref('');
+const restoreMode = ref<'merge' | 'replace'>('merge');
+const restoreBusy = ref(false);
+const backupFileInputRef = ref<HTMLInputElement | null>(null);
 
 const templateList = computed(() => Object.values(mirageStore.templates));
 
@@ -88,6 +106,17 @@ const propModeOptions: Array<{ key: PropSpoofMode; label: string }> = [
   { key: 'hook', label: '传统 Hook' },
   { key: 'cow', label: '纯 COW' },
   { key: 'mount_ns', label: 'MountNS' },
+];
+
+const gpuModeOptions: Array<{ key: GpuSpoofMode; label: string }> = [
+  { key: 'safe', label: '安全兼容' },
+  { key: 'full', label: '全量标识' },
+];
+
+const autoScopeOptions: Array<{ key: ProcessScope; label: string }> = [
+  { key: 'smart', label: '智能隔离' },
+  { key: 'main_only', label: '仅主进程' },
+  { key: 'all', label: '全进程' },
 ];
 
 const localeOptions: Array<{ key: LocaleCode; label: string }> = [
@@ -163,6 +192,39 @@ async function removeExcludePackage(pkg: string) {
   const next = cloneAutoSpoof();
   next.excludePackages = next.excludePackages.filter((item) => item !== pkg);
   await saveAutoSpoofViaCli(next, true);
+}
+
+function openRestoreDialog() {
+  triggerHaptic('light');
+  restoreMode.value = 'merge';
+  showRestoreModal.value = true;
+}
+
+function handleBackupFileSelect(e: Event) {
+  const target = e.target as HTMLInputElement;
+  const file = target.files?.[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    restoreJsonText.value = String(ev.target?.result || '');
+    showToast(`已载入备份文件: ${file.name}`);
+  };
+  reader.readAsText(file);
+  target.value = '';
+}
+
+async function confirmBackupRestore() {
+  if (!restoreJsonText.value.trim()) {
+    showToast('请先选择备份文件或粘贴备份 JSON 内容');
+    return;
+  }
+  restoreBusy.value = true;
+  const rep = await importBackupViaCli(restoreJsonText.value, restoreMode.value);
+  restoreBusy.value = false;
+  if (rep?.ok) {
+    restoreJsonText.value = '';
+    showRestoreModal.value = false;
+  }
 }
 
 function openRepo() {
@@ -280,7 +342,6 @@ onMounted(() => {
         <span>{{ t('settings.secEngine') }}</span>
       </div>
 
-      <!-- 默认系统属性三引擎选择 -->
       <div class="switch-card">
         <div class="switch-copy">
           <div class="switch-title">{{ t('settings.propModeDefaultTitle') }}</div>
@@ -401,7 +462,7 @@ onMounted(() => {
             @change="(e) => patchAutoSpoof({ tplId: (e.target as HTMLSelectElement).value }, true)"
           >
             <option v-for="tpl in templateList" :key="tpl.id" :value="tpl.id">
-              {{ tpl.name }}
+              {{ tpl.name || tpl.id }}
             </option>
           </select>
         </div>
@@ -415,6 +476,36 @@ onMounted(() => {
               class="seg-btn tactile-press"
               :class="{ active: mirageStore.autoSpoof.propMode === opt.key }"
               @click="patchAutoSpoof({ build: true, propMode: opt.key }, true)"
+            >
+              <span>{{ opt.label }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="setting-block">
+          <div class="setting-label">自动托管 GPU 模式</div>
+          <div class="segmented-row two-col">
+            <button
+              v-for="opt in gpuModeOptions"
+              :key="opt.key"
+              class="seg-btn tactile-press"
+              :class="{ active: mirageStore.autoSpoof.gpuMode === opt.key }"
+              @click="patchAutoSpoof({ gl: true, gpuMode: opt.key }, true)"
+            >
+              <span>{{ opt.label }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="setting-block">
+          <div class="setting-label">自动托管进程隔离策略</div>
+          <div class="segmented-row">
+            <button
+              v-for="opt in autoScopeOptions"
+              :key="opt.key"
+              class="seg-btn tactile-press"
+              :class="{ active: mirageStore.autoSpoof.processScope === opt.key }"
+              @click="patchAutoSpoof({ processScope: opt.key }, true)"
             >
               <span>{{ opt.label }}</span>
             </button>
@@ -470,12 +561,53 @@ onMounted(() => {
       </template>
     </div>
 
-    <!-- 4. 诊断与关于 -->
+    <!-- 4. 数据备份与一键还原 -->
+    <div class="settings-group liquid-glass" v-touch-glass>
+      <div class="group-title">
+        <Database :size="15" />
+        <span>数据备份与还原</span>
+      </div>
+
+      <div class="backup-grid">
+        <button class="backup-card tactile-press" @click="exportBackupViaCli()">
+          <div class="row-ico repo">
+            <Download :size="16" />
+          </div>
+          <div class="row-copy">
+            <div class="row-title">导出全量备份</div>
+            <div class="row-desc">含全部模板、v4 路由与自动托管策略，保存至 Download</div>
+          </div>
+        </button>
+
+        <button class="backup-card tactile-press" @click="openRestoreDialog">
+          <div class="row-ico bundle">
+            <Upload :size="16" />
+          </div>
+          <div class="row-copy">
+            <div class="row-title">导入 / 一键还原</div>
+            <div class="row-desc">支持合并导入或覆盖还原，自动编译并热重载守护中枢</div>
+          </div>
+        </button>
+      </div>
+    </div>
+
+    <!-- 5. 诊断、红队自检与关于 -->
     <div class="settings-group liquid-glass" v-touch-glass>
       <div class="group-title">
         <Radar :size="15" />
         <span>{{ t('settings.secTools') }}</span>
       </div>
+
+      <button class="action-row tactile-press" @click="auditModalOpen = true; triggerHaptic('light')">
+        <div class="row-ico audit">
+          <ShieldCheck :size="16" />
+        </div>
+        <div class="row-copy">
+          <div class="row-title">内核红队自检台</div>
+          <div class="row-desc">实时核验目标进程 maps 零驻留、smaps 属性脏页、mountinfo 与宿主 0 污染</div>
+        </div>
+        <ChevronRight :size="16" class="row-arrow" />
+      </button>
 
       <button class="action-row tactile-press" @click="emit('open-probe')">
         <div class="row-ico probe">
@@ -528,6 +660,83 @@ onMounted(() => {
         <ChevronRight :size="16" class="row-arrow" />
       </button>
     </div>
+
+    <!-- 备份还原弹窗 -->
+    <Teleport to="body">
+      <Transition name="view-morph">
+        <div v-if="showRestoreModal" class="modal-overlay" @click.self="showRestoreModal = false">
+          <div class="restore-dialog liquid-glass liquid-glass-elevated">
+            <div class="dlg-head">
+              <h3>导入 / 一键还原配置</h3>
+              <button class="icon-close tactile-press" @click="showRestoreModal = false">
+                <X :size="16" />
+              </button>
+            </div>
+
+            <div class="segmented-row two-col">
+              <button
+                class="seg-btn tactile-press"
+                :class="{ active: restoreMode === 'merge' }"
+                @click="restoreMode = 'merge'"
+              >
+                合并导入 (推荐)
+              </button>
+              <button
+                class="seg-btn tactile-press"
+                :class="{ active: restoreMode === 'replace' }"
+                @click="restoreMode = 'replace'"
+              >
+                覆盖还原 (清空重建)
+              </button>
+            </div>
+
+            <p class="restore-hint">
+              {{
+                restoreMode === 'merge'
+                  ? '保留现有未冲突的模板与应用路由，仅新增或更新备份包中的项。'
+                  : '清空当前全部模板与路由后完整恢复为备份包状态，请谨慎操作。'
+              }}
+            </p>
+
+            <input
+              ref="backupFileInputRef"
+              type="file"
+              accept=".json,application/json,*/*"
+              hidden
+              @change="handleBackupFileSelect"
+            />
+            <button class="drop-btn tactile-press" @click="backupFileInputRef?.click()">
+              <FileUp :size="16" />
+              <span>从本地选择 MirageForge_Backup_*.json 文件</span>
+            </button>
+
+            <textarea
+              v-model="restoreJsonText"
+              rows="6"
+              class="liquid-textarea mono-area"
+              placeholder="或直接粘贴备份 JSON 内容..."
+            ></textarea>
+
+            <div class="dlg-actions">
+              <button class="btn-liquid-ghost tactile-press" @click="showRestoreModal = false">取消</button>
+              <button
+                class="btn-liquid tactile-press"
+                :disabled="restoreBusy"
+                @click="confirmBackupRestore"
+              >
+                {{ restoreBusy ? '正在还原...' : restoreMode === 'replace' ? '确认覆盖还原' : '确认合并导入' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
+
+    <!-- 内核红队自检台 -->
+    <RedTeamAuditModal
+      :open="auditModalOpen"
+      @close="auditModalOpen = false"
+    />
   </section>
 </template>
 
@@ -781,6 +990,30 @@ onMounted(() => {
   line-height: 1.45;
 }
 
+.backup-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+
+@media (max-width: 460px) {
+  .backup-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.backup-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 12px;
+  border-radius: 16px;
+  background: var(--subcard-bg);
+  border: 1px solid var(--glass-border);
+  text-align: left;
+  color: var(--text-primary);
+}
+
 .action-row {
   display: flex;
   align-items: center;
@@ -802,6 +1035,12 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.row-ico.audit {
+  background: rgba(16, 185, 129, 0.16);
+  color: #10b981;
+  border: 1px solid rgba(16, 185, 129, 0.36);
 }
 
 .row-ico.probe {
@@ -846,6 +1085,7 @@ onMounted(() => {
   font-size: 11px;
   color: var(--text-secondary);
   margin-top: 2px;
+  line-height: 1.4;
 }
 
 .new-dot {
@@ -861,6 +1101,84 @@ onMounted(() => {
 .row-arrow {
   color: var(--text-muted);
   flex-shrink: 0;
+}
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(3, 5, 12, 0.68);
+  backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 205;
+}
+
+.restore-dialog {
+  width: 100%;
+  max-width: 460px;
+  padding: 18px;
+  border-radius: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.dlg-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.dlg-head h3 {
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.icon-close {
+  background: var(--subcard-bg);
+  border: 1px solid var(--glass-border);
+  color: var(--text-primary);
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.restore-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.drop-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 11px;
+  border-radius: 13px;
+  border: 1.5px dashed rgba(var(--accent-primary-rgb), 0.5);
+  background: rgba(var(--accent-primary-rgb), 0.08);
+  color: var(--accent-primary);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.mono-area {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
+.dlg-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
 }
 
 @media (max-width: 360px) {
