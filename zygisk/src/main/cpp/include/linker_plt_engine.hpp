@@ -221,7 +221,7 @@ inline void *hook_dlsym_all(void *handle, const char *symbol) {
         return real_sym;
     }
 
-    // dlsym 仅注册在 App 私有 ELF 上，此处绝不会波及 libhwui / libvulkan / 厂商驱动
+    // dlsym 仅注册在 App 私有 ELF 上，此处绝不会波及 libhwui / libvulkan / libOpenCL / 厂商驱动
     if (g_cfg.gl.enabled) {
         if (std::strcmp(symbol, "vkGetInstanceProcAddr") == 0) {
             auto fn = reinterpret_cast<PFN_vkGetInstanceProcAddr>(real_sym);
@@ -263,6 +263,22 @@ inline void *hook_dlsym_all(void *handle, const char *symbol) {
             auto fn = reinterpret_cast<decltype(orig_AMediaDrm_getPropertyString)>(real_sym);
             if (fn != hook_AMediaDrm_getPropertyString) orig_AMediaDrm_getPropertyString = fn;
             return reinterpret_cast<void *>(hook_AMediaDrm_getPropertyString);
+        }
+        if (g_cfg.gl.has_any_opencl()) {
+            if (std::strcmp(symbol, "clGetPlatformInfo") == 0) {
+                auto fn = reinterpret_cast<PFN_clGetPlatformInfo>(real_sym);
+                if (fn != hook_clGetPlatformInfo) {
+                    __atomic_store_n(&orig_clGetPlatformInfo, fn, __ATOMIC_RELEASE);
+                }
+                return reinterpret_cast<void *>(hook_clGetPlatformInfo);
+            }
+            if (std::strcmp(symbol, "clGetDeviceInfo") == 0) {
+                auto fn = reinterpret_cast<PFN_clGetDeviceInfo>(real_sym);
+                if (fn != hook_clGetDeviceInfo) {
+                    __atomic_store_n(&orig_clGetDeviceInfo, fn, __ATOMIC_RELEASE);
+                }
+                return reinterpret_cast<void *>(hook_clGetDeviceInfo);
+            }
         }
     }
 
@@ -335,7 +351,7 @@ inline void run_direct_got_patches() {
     }
 
     std::vector<GotPatchSpec> specs;
-    specs.reserve(20);
+    specs.reserve(24);
 
     if (g_cfg.gl.enabled) {
         specs.push_back({"dlsym", reinterpret_cast<void *>(hook_dlsym_all), reinterpret_cast<void **>(&orig_dlsym)});
@@ -346,6 +362,10 @@ inline void run_direct_got_patches() {
         specs.push_back({"vkGetPhysicalDeviceProperties2", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2)});
         specs.push_back({"vkGetPhysicalDeviceProperties2KHR", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2)});
         specs.push_back({"AMediaDrm_getPropertyString", reinterpret_cast<void *>(hook_AMediaDrm_getPropertyString), reinterpret_cast<void **>(&orig_AMediaDrm_getPropertyString)});
+        if (g_cfg.gl.has_any_opencl()) {
+            specs.push_back({"clGetPlatformInfo", reinterpret_cast<void *>(hook_clGetPlatformInfo), reinterpret_cast<void **>(&orig_clGetPlatformInfo)});
+            specs.push_back({"clGetDeviceInfo", reinterpret_cast<void *>(hook_clGetDeviceInfo), reinterpret_cast<void **>(&orig_clGetDeviceInfo)});
+        }
     }
 
     if (use_file_plt) {
@@ -378,6 +398,7 @@ inline void scan_and_commit_plt_hooks() {
     const bool use_prop_plt   = needs_prop_plt_hooks();
     const bool use_popen_plt  = g_cfg.build.enabled && (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK);
     const bool use_loader_plt = needs_dynamic_loader_hooks();
+    const bool use_opencl_plt = g_cfg.gl.enabled && g_cfg.gl.has_any_opencl();
 
     // key: (dev, inode), val: is_app_elf（严格隔离系统库与 App 边界）
     std::map<std::pair<dev_t, ino_t>, bool> batch_to_hook;
@@ -504,7 +525,7 @@ inline void scan_and_commit_plt_hooks() {
             reg("uname", reinterpret_cast<void *>(hook_uname), reinterpret_cast<void **>(&orig_uname));
         }
 
-        // 图形 API 仅对 App 私有 ELF 注册（Java OpenGL ES 由 install_java_gles_hooks 独立接管）
+        // 图形与 OpenCL API 仅对 App 私有 ELF 注册（Java OpenGL ES 由 install_java_gles_hooks 独立接管）
         if (g_cfg.gl.enabled && is_app) {
             reg("glGetString", reinterpret_cast<void *>(hook_glGetString), reinterpret_cast<void **>(&orig_glGetString));
             reg("eglGetProcAddress", reinterpret_cast<void *>(hook_eglGetProcAddress), reinterpret_cast<void **>(&orig_eglGetProcAddress));
@@ -513,6 +534,10 @@ inline void scan_and_commit_plt_hooks() {
             reg("vkGetPhysicalDeviceProperties2", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2));
             reg("vkGetPhysicalDeviceProperties2KHR", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2));
             reg("AMediaDrm_getPropertyString", reinterpret_cast<void *>(hook_AMediaDrm_getPropertyString), reinterpret_cast<void **>(&orig_AMediaDrm_getPropertyString));
+            if (use_opencl_plt) {
+                reg("clGetPlatformInfo", reinterpret_cast<void *>(hook_clGetPlatformInfo), reinterpret_cast<void **>(&orig_clGetPlatformInfo));
+                reg("clGetDeviceInfo", reinterpret_cast<void *>(hook_clGetDeviceInfo), reinterpret_cast<void **>(&orig_clGetDeviceInfo));
+            }
         }
     }
 

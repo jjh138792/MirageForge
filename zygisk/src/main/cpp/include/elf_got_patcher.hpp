@@ -139,9 +139,11 @@ inline bool should_direct_got_patch_phdr(const char *name) noexcept {
     const char *slash = std::strrchr(name, '/');
     const char *fname = slash ? (slash + 1) : name;
 
-    // 精确屏蔽系统图形库与驱动（注意精确匹配 libvulkan.so，避免误杀 App 内嵌 libvulkan_info.so）
+    // 精确屏蔽系统图形/计算库与驱动（避免误杀 App 内嵌 libvulkan_info.so / libOpenCL_info.so）
     static const char *const kSkipExact[] = {
         "libvulkan.so",
+        "libOpenCL.so",
+        "libOpenCL_pixel.so",
         "libhwui.so",
         "libvndksupport.so",
         "libhardware.so",
@@ -166,7 +168,7 @@ inline bool should_direct_got_patch_phdr(const char *name) noexcept {
         "libbinder", "libframework", "libcrypto", "libssl", "libsqlite",
         "libskia", "libui.", "libinput", "libmedia",
         "libstagefright", "libaudio", "libcamera", "libhidl", "libfmq",
-        "libnativehelper", "libnativeloader", "mapper.", "libOpenCL",
+        "libnativehelper", "libnativeloader", "mapper.",
         "vulkan.", "libEGL_", "libGLES_",
     };
     for (const char *pfx : kSkipPrefixes) {
@@ -178,7 +180,7 @@ inline bool should_direct_got_patch_phdr(const char *name) noexcept {
     if (name[0] == '/') {
         return true;
     }
-    // Bionic 对未解压 Split APK 内嵌 .so 在 dlpi_name 中常仅保留无 '/' 裸 SONAME（如 libvulkan_info.so）
+    // Bionic 对未解压 Split APK 内嵌 .so 在 dlpi_name 中常仅保留无 '/' 裸 SONAME
     return std::strstr(fname, ".so") != nullptr;
 }
 

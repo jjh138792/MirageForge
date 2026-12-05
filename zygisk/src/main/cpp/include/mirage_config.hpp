@@ -205,7 +205,7 @@ struct BuildModuleConfig {
 };
 
 // ============================================================================
-// 微模块 2：OpenGL ES / Vulkan 应用边界层 / MediaDrm / 屏幕高刷 / HDR 配置
+// 微模块 2：OpenGL ES / Vulkan / OpenCL 独立应用边界层 / MediaDrm / 高刷 / HDR
 // ============================================================================
 struct GraphicsModuleConfig {
     bool enabled = false;
@@ -213,11 +213,13 @@ struct GraphicsModuleConfig {
     int max_refresh_rate = 0;
     bool enable_hdr_spoof = false;
 
+    // OpenGL ES
     std::string gl_vendor;
     std::string gl_renderer;
     std::string gl_version;
     std::string gl_glsl_version = "OpenGL ES GLSL ES 3.20";
 
+    // Vulkan
     std::string vk_device_name;
     uint32_t vk_vendor_id = 0;
     uint32_t vk_device_id = 0;
@@ -227,6 +229,27 @@ struct GraphicsModuleConfig {
     uint32_t vk_driver_version_packed = 0;
     std::string vk_driver_name;
     std::string vk_driver_info;
+
+    // OpenCL（完全独立建段：全部默认留空/0，绝不向 GLES/Vulkan 借值；全空时不挂钩）
+    std::string ocl_device_name;
+    std::string ocl_vendor;
+    std::string ocl_platform_name;
+    std::string ocl_version;
+    std::string ocl_driver_version;
+    uint32_t ocl_vendor_id = 0;
+    uint32_t ocl_compute_units = 0;
+    uint32_t ocl_max_clock_mhz = 0;
+
+    inline bool has_any_opencl() const noexcept {
+        return !ocl_device_name.empty() ||
+               !ocl_vendor.empty() ||
+               !ocl_platform_name.empty() ||
+               !ocl_version.empty() ||
+               !ocl_driver_version.empty() ||
+               ocl_vendor_id != 0 ||
+               ocl_compute_units != 0 ||
+               ocl_max_clock_mhz != 0;
+    }
 
     inline const std::string &effective_vk_device_name() const noexcept {
         return !vk_device_name.empty() ? vk_device_name : gl_renderer;
@@ -314,8 +337,8 @@ struct VfsModuleConfig {
     int cpu_cores = 0;
     int cpu_max_freq_khz = 4320000;
     int ram_gb = 0;
-    std::string ddr_type = "LPDDR5X";
-    std::string ddr_vendor = "SKhynix";
+    std::string ddr_type;
+    std::string ddr_vendor;
     std::string kernel_release;
     std::string kernel_version;
     std::vector<CpuClusterSpec> clusters;

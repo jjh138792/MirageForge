@@ -45,6 +45,7 @@ static constexpr uint8_t kChanBitLog = 1u << 1;
 static constexpr uint8_t kJavaBitGles    = 1u << 0;
 static constexpr uint8_t kJavaBitMem     = 1u << 1;
 static constexpr uint8_t kJavaBitDisplay = 1u << 2;
+static constexpr uint8_t kJavaBitPmFeat  = 1u << 3;
 
 static std::string compute_residence_blockers() {
     std::string out;
@@ -57,7 +58,8 @@ static std::string compute_residence_blockers() {
     if (needs_display_lazy_hook()) add("DISPLAY_FPS_HDR");
     if (needs_vfs_syscall_plt()) add("VFS_SYSCALL");
     if (needs_legacy_vfs_file_plt()) add("VFS_FILE_PLT");
-    if (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0) add("BINDER_MEM");
+    if (needs_am_mem_binder_route()) add("BINDER_MEM");
+    if (needs_pm_feature_binder_route()) add("BINDER_PM");
     if (g_cfg.probe.enabled) add("PROBE");
     return out.empty() ? "NONE" : out;
 }
@@ -225,8 +227,8 @@ public:
         }
 
         // 3. 同步汇报 Phase 1 状态并按需通过 SCM_RIGHTS 接收独立 socketpair
-        bool will_hook_am_mem = (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0);
-        bool pre_resident = needs_any_plt_hooks() || will_hook_am_mem;
+        bool will_hook_binder = needs_binder_tx_router();
+        bool pre_resident = needs_any_plt_hooks() || will_hook_binder;
         uint8_t has_pre_status = 1;
         uint8_t req_chan_mask = (want_vfs_ns ? kChanBitVfs : 0u) | (g_cfg.probe.enabled ? kChanBitLog : 0u);
         uint8_t pre_zero_res = pre_resident ? 0 : 1;
@@ -287,7 +289,7 @@ public:
         if (!g_cfg.active) return;
         g_post_specialized.store(true, std::memory_order_release);
 
-        bool will_hook_am_mem = (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0);
+        bool will_hook_binder = needs_binder_tx_router();
         MountNsExecSummary vfs_sum{};
         bool did_phase2_vfs = false;
 
@@ -306,7 +308,7 @@ public:
                 status_diag_ += vfs_sum.diag;
             }
 
-            need_resident_hooks_ = needs_any_plt_hooks() || will_hook_am_mem;
+            need_resident_hooks_ = needs_any_plt_hooks() || will_hook_binder;
             pending_vfs_ns_ = false;
 
             if (need_resident_hooks_) {
@@ -315,7 +317,7 @@ public:
             }
         }
 
-        // 2. Java 层 Build 反射 / GLES JNI / Binder 内存 / DisplayInfo 刷新率与 HDR
+        // 2. Java 层 Build 反射 / GLES JNI / BinderTxRouter / DisplayInfo 刷新率与 HDR
         uint32_t java_build_fields = 0;
         if (g_cfg.build.enabled) {
             java_build_fields = static_cast<uint32_t>(
@@ -326,8 +328,8 @@ public:
         if (g_cfg.gl.enabled) {
             install_java_gles_hooks(api, env);
         }
-        if (will_hook_am_mem) {
-            install_java_memory_info_hook(api, env);
+        if (will_hook_binder) {
+            install_binder_tx_router(api, env);
         }
         if (needs_display_lazy_hook()) {
             try_lazy_spoof_display_modes();
@@ -339,10 +341,11 @@ public:
         uint8_t java_flags =
             (g_java_gles_hooked.load(std::memory_order_acquire) ? kJavaBitGles : 0u) |
             (g_binder_mem_hooked.load(std::memory_order_acquire) ? kJavaBitMem : 0u) |
-            (g_fps_spoof_applied.load(std::memory_order_acquire) ? kJavaBitDisplay : 0u);
+            (g_fps_spoof_applied.load(std::memory_order_acquire) ? kJavaBitDisplay : 0u) |
+            (g_binder_pm_hooked.load(std::memory_order_acquire) ? kJavaBitPmFeat : 0u);
 
         bool can_zero_res = !need_resident_hooks_ &&
-                            !g_binder_mem_hooked.load(std::memory_order_acquire) &&
+                            !g_binder_router_hooked.load(std::memory_order_acquire) &&
                             !g_java_gles_hooked.load(std::memory_order_acquire);
         uint8_t final_zero_res = can_zero_res ? 1 : 0;
         uint32_t total_ms = flight_elapsed_ms();
@@ -373,7 +376,8 @@ public:
                 0,
                 "plt_segs=" + std::to_string(plt_segs) + " got_libs=" + std::to_string(got_libs) +
                     " file_io_plt=" + std::string(should_use_file_io_plt() ? "1" : "0") +
-                    " gpu_mode=" + std::string(g_cfg.gl.enabled ? gpu_mode_to_str(g_cfg.gl.gpu_mode) : "off"));
+                    " gpu_mode=" + std::string(g_cfg.gl.enabled ? gpu_mode_to_str(g_cfg.gl.gpu_mode) : "off") +
+                    " ocl=" + std::string((g_cfg.gl.enabled && g_cfg.gl.has_any_opencl()) ? "1" : "0"));
 
             emit_flight_event_pipe(
                 "5_java_binder", "OK", "JVM_ART", "java_hooks",
@@ -383,6 +387,7 @@ public:
                 "build_fields=" + std::to_string(java_build_fields) +
                     " gles_jni=" + std::string((java_flags & kJavaBitGles) ? "1" : "0") +
                     " binder_mem=" + std::string((java_flags & kJavaBitMem) ? "1" : "0") +
+                    " pm_feat=" + std::string((java_flags & kJavaBitPmFeat) ? "1" : "0") +
                     " display=" + std::string((java_flags & kJavaBitDisplay) ? "1" : "0"));
 
             emit_flight_event_pipe(
@@ -492,6 +497,20 @@ private:
                 continue;
             }
 
+            // OpenCL 完全独立解析：不借用 GLES / VULKAN 字段，未配置项恒保持空/0
+            if (k.rfind("OPENCL:", 0) == 0) {
+                if (!g_cfg.gl.enabled) continue;
+                if (k == "OPENCL:DEVICE_NAME")         g_cfg.gl.ocl_device_name = v;
+                else if (k == "OPENCL:VENDOR")         g_cfg.gl.ocl_vendor = v;
+                else if (k == "OPENCL:PLATFORM_NAME")  g_cfg.gl.ocl_platform_name = v;
+                else if (k == "OPENCL:VERSION")        g_cfg.gl.ocl_version = v;
+                else if (k == "OPENCL:DRIVER_VERSION") g_cfg.gl.ocl_driver_version = v;
+                else if (k == "OPENCL:VENDOR_ID")      g_cfg.gl.ocl_vendor_id = parse_vk_u32(v);
+                else if (k == "OPENCL:COMPUTE_UNITS")  g_cfg.gl.ocl_compute_units = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
+                else if (k == "OPENCL:MAX_CLOCK_MHZ")  g_cfg.gl.ocl_max_clock_mhz = static_cast<uint32_t>(std::strtoul(v.c_str(), nullptr, 10));
+                continue;
+            }
+
             if (k.rfind("VFS:", 0) == 0) {
                 if (!g_cfg.vfs.any_enabled()) continue;
                 if (k == "VFS:CPU_HARDWARE")        g_cfg.vfs.cpu_hardware = v;
@@ -539,7 +558,7 @@ private:
             }
         }
 
-        if (g_cfg.gl.enabled) {
+        if (g_cfg.gl.enabled && (!g_cfg.gl.gl_renderer.empty() || !g_cfg.gl.vk_device_name.empty())) {
             g_cfg.gl.finalize_vulkan_defaults();
         }
     }
@@ -897,6 +916,7 @@ struct PostVfsThreadCtx {
     std::string pkg_name;
     std::string proc_name;
     std::string gpu_mode_str;
+    bool ocl_on = false;
     RuntimeStatusRecord base_status;
     bool probe_on = false;
 };
@@ -964,7 +984,8 @@ static void *companion_post_vfs_thread(void *arg) {
             0,
             "plt_segs=" + std::to_string(plt_segs) + " got_libs=" + std::to_string(got_libs) +
                 " file_io_plt=" + std::string(vfs_ok ? "0" : "1") +
-                " gpu_mode=" + ctx->gpu_mode_str));
+                " gpu_mode=" + ctx->gpu_mode_str +
+                " ocl=" + std::string(ctx->ocl_on ? "1" : "0")));
 
         post_events.push_back(build_flight_event_json(
             ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
@@ -973,6 +994,7 @@ static void *companion_post_vfs_thread(void *arg) {
             "build_fields=" + std::to_string(java_build_fields) +
                 " gles_jni=" + std::string((java_flags & kJavaBitGles) ? "1" : "0") +
                 " binder_mem=" + std::string((java_flags & kJavaBitMem) ? "1" : "0") +
+                " pm_feat=" + std::string((java_flags & kJavaBitPmFeat) ? "1" : "0") +
                 " display=" + std::string((java_flags & kJavaBitDisplay) ? "1" : "0")));
 
         post_events.push_back(build_flight_event_json(
@@ -1188,15 +1210,25 @@ static void companion_handler(int fd) {
 
     record_runtime_status_as_root(pkg_name, st);
 
-    std::string model = entries.count("BUILD:MODEL") ? entries.at("BUILD:MODEL") : "Custom";
-    std::string gpu   = entries.count("GLES:RENDERER") ? entries.at("GLES:RENDERER") : "DefaultGPU";
+    std::string model = entries.count("BUILD:MODEL") ? entries.at("BUILD:MODEL") : "Native";
+    std::string gpu   = entries.count("GLES:RENDERER") ? entries.at("GLES:RENDERER") : "NativeGPU";
+    bool gl_on        = flag_on("META:ENABLE_GL");
     std::string gpu_mode = entries.count("META:GPU_MODE") ? entries.at("META:GPU_MODE")
-                                                          : (flag_on("META:ENABLE_GL") ? "safe" : "off");
-    int ram_gb        = entries.count("VFS:RAM_GB") ? std::atoi(entries.at("VFS:RAM_GB").c_str()) : 16;
-    bool probe_on     = flag_on("META:ENABLE_PROBE");
-    bool want_vfs_ns  = (req_chan_mask & kChanBitVfs) != 0;
-    bool any_vfs_on   = flag_on("META:ENABLE_VFS") || flag_on("META:ENABLE_CPU") ||
-                        flag_on("META:ENABLE_MEM") || flag_on("META:ENABLE_VFS_NODES");
+                                                          : (gl_on ? "safe" : "off");
+    bool ocl_on = false;
+    if (gl_on) {
+        for (const auto &kv : entries) {
+            if (kv.first.rfind("OPENCL:", 0) == 0 && !kv.second.empty()) {
+                ocl_on = true;
+                break;
+            }
+        }
+    }
+    int ram_gb       = entries.count("VFS:RAM_GB") ? std::atoi(entries.at("VFS:RAM_GB").c_str()) : 0;
+    bool probe_on    = flag_on("META:ENABLE_PROBE");
+    bool want_vfs_ns = (req_chan_mask & kChanBitVfs) != 0;
+    bool any_vfs_on  = flag_on("META:ENABLE_VFS") || flag_on("META:ENABLE_CPU") ||
+                       flag_on("META:ENABLE_MEM") || flag_on("META:ENABLE_VFS_NODES");
 
     int64_t now_ms = flight_now_epoch_ms();
     int64_t start_mono = flight_monotonic_ms();
@@ -1212,7 +1244,9 @@ static void companion_handler(int fd) {
         uds_ok ? "UDS_HIT" : "DISK_FALLBACK",
         0,
         "ver=" + version_snapshot + " gpu=" + gpu + "(" + gpu_mode + ")" +
-            " ram=" + std::to_string(ram_gb) + "GB prop=" + st.prop_req +
+            " ocl=" + std::string(ocl_on ? "1" : "0") +
+            " ram=" + (ram_gb > 0 ? (std::to_string(ram_gb) + "GB") : "native") +
+            " prop=" + st.prop_req +
             " scope=" + proc_scope + "(" + proc_verdict.reason + ")" +
             " vfs_ns=" + std::string(want_vfs_ns ? "1" : "0") +
             " probe=" + std::string(probe_on ? "1" : "0")));
@@ -1246,14 +1280,15 @@ static void companion_handler(int fd) {
                 "elf_boundary",
                 st.zero_residence ? "ZERO_HOOK" : "ACTIVE",
                 0,
-                "gpu_mode=" + gpu_mode + " pre_resident=" + std::string(st.zero_residence ? "0" : "1")));
+                "gpu_mode=" + gpu_mode + " ocl=" + std::string(ocl_on ? "1" : "0") +
+                    " pre_resident=" + std::string(st.zero_residence ? "0" : "1")));
 
             pre_events.push_back(build_flight_event_json(
                 now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
                 "5_java_binder", "OK", "JVM_ART", "java_hooks",
                 "Build/GLES/Binder", "SCHEDULED", 0,
                 "build=" + std::string(flag_on("META:ENABLE_BUILD") ? "1" : "0") +
-                    " gl=" + std::string(flag_on("META:ENABLE_GL") ? "1" : "0") +
+                    " gl=" + std::string(gl_on ? "1" : "0") +
                     " mem=" + std::string(flag_on("META:ENABLE_MEM") ? "1" : "0")));
 
             pre_events.push_back(build_flight_event_json(
@@ -1300,6 +1335,7 @@ static void companion_handler(int fd) {
             p2_ctx->pkg_name = pkg_name;
             p2_ctx->proc_name = proc_name;
             p2_ctx->gpu_mode_str = gpu_mode;
+            p2_ctx->ocl_on = ocl_on;
             p2_ctx->base_status = st;
             p2_ctx->probe_on = probe_on;
 
