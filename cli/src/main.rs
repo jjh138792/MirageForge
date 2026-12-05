@@ -17,11 +17,13 @@ use alchemy::parse_build_prop;
 use device_info::{clone_host_as_template, collect_host_device_info};
 use fs_atomic::{is_safe_token, read_file_str, write_file_atomic};
 use models::*;
-use probe::ProbeDoctor;
-use std::collections::BTreeMap;
+use probe::{CapturePropInput, ProbeDoctor};
+use std::collections::{BTreeMap, HashSet};
 use std::env;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process;
+use std::thread;
+use std::time::Duration;
 use store::StoreEngine;
 
 fn has_flag(args: &[String], flag: &str) -> bool {
@@ -73,6 +75,83 @@ fn load_flight_logs_fallback(pkg: &str, sid: &str, limit: usize) -> Vec<FlightLo
         }
     }
     rows
+}
+
+fn fetch_daemon_logs(pkg: &str, sid: &str, limit: usize) -> Vec<FlightLogEvent> {
+    ipc::call_daemon(
+        "log.query",
+        serde_json::json!({ "pkg": pkg, "sid": sid, "limit": limit }),
+        250,
+    )
+    .and_then(|r| if r.ok { r.data } else { None })
+    .and_then(|d| serde_json::from_value::<Vec<FlightLogEvent>>(d).ok())
+    .unwrap_or_else(|| load_flight_logs_fallback(pkg, sid, limit))
+}
+
+fn print_flight_event_pretty(ev: &FlightLogEvent) {
+    let err_part = if ev.errno != 0 {
+        format!(" errno={}", ev.errno)
+    } else {
+        String::new()
+    };
+    let cnt_part = if ev.count > 1 {
+        format!(" x{}", ev.count)
+    } else {
+        String::new()
+    };
+    println!(
+        "[{}][+{}ms][{}][{}] {} ({}) :: {} -> {}{} | {}{}",
+        ev.level,
+        ev.dt_ms,
+        ev.phase,
+        ev.domain,
+        ev.pkg,
+        ev.sid,
+        ev.target,
+        ev.result,
+        err_part,
+        ev.detail,
+        cnt_part
+    );
+}
+
+fn run_follow_logs(pkg: &str, sid: &str, initial_tail: usize, json_mode: bool) {
+    let mut seen: HashSet<String> = HashSet::with_capacity(512);
+    let mut initial = fetch_daemon_logs(pkg, sid, initial_tail.clamp(1, 200));
+    initial.reverse();
+
+    let mut emit = |ev: &FlightLogEvent, seen_set: &mut HashSet<String>| {
+        let sig = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            ev.sid, ev.ts, ev.phase, ev.domain, ev.action, ev.target, ev.count
+        );
+        if seen_set.len() > 8000 {
+            seen_set.clear();
+        }
+        if seen_set.insert(sig) {
+            if json_mode {
+                if let Ok(line) = serde_json::to_string(ev) {
+                    println!("{}", line);
+                }
+            } else {
+                print_flight_event_pretty(ev);
+            }
+            let _ = io::stdout().flush();
+        }
+    };
+
+    for ev in &initial {
+        emit(ev, &mut seen);
+    }
+
+    loop {
+        thread::sleep(Duration::from_millis(500));
+        let mut batch = fetch_daemon_logs(pkg, sid, 150);
+        batch.reverse();
+        for ev in &batch {
+            emit(ev, &mut seen);
+        }
+    }
 }
 
 fn main() {
@@ -149,15 +228,13 @@ fn main() {
                     .parse::<usize>()
                     .unwrap_or(150)
                     .clamp(1, 1000);
-                let events = ipc::call_daemon(
-                    "log.query",
-                    serde_json::json!({ "pkg": pkg, "sid": sid, "limit": limit }),
-                    250,
-                )
-                .and_then(|r| if r.ok { r.data } else { None })
-                .and_then(|d| serde_json::from_value::<Vec<FlightLogEvent>>(d).ok())
-                .unwrap_or_else(|| load_flight_logs_fallback(pkg, sid, limit));
 
+                if has_flag(&args, "--follow") || has_flag(&args, "-f") {
+                    run_follow_logs(pkg, sid, limit.min(40), json_mode);
+                    return;
+                }
+
+                let events = fetch_daemon_logs(pkg, sid, limit);
                 if json_mode {
                     println!(
                         "{}",
@@ -166,18 +243,8 @@ fn main() {
                 } else if events.is_empty() {
                     println!("  (暂无飞行记录仪日志)");
                 } else {
-                    for ev in events {
-                        println!(
-                            "[{}][{}][{}] {} :: {} -> {} ({}) x{}",
-                            ev.level,
-                            ev.phase,
-                            ev.domain,
-                            ev.pkg,
-                            ev.target,
-                            ev.result,
-                            ev.detail,
-                            ev.count
-                        );
+                    for ev in &events {
+                        print_flight_event_pretty(ev);
                     }
                 }
             }
@@ -225,7 +292,6 @@ fn main() {
             }
             return;
         }
-        // 向下兼容：直接拉起统一守护中枢（已内嵌 inotify 监听）
         daemon::run_daemon();
         return;
     }
@@ -627,6 +693,47 @@ fn main() {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("list");
             let limit = get_opt(&args, "--limit", "150").parse::<usize>().unwrap_or(150).max(1);
             match sub {
+                "sessions" => {
+                    let filter_q = get_opt(&args, "--pkg", get_opt(&args, "--q", ""));
+                    let sess_limit = get_opt(&args, "--limit", "20")
+                        .parse::<usize>()
+                        .unwrap_or(20)
+                        .clamp(1, 50);
+                    let sessions = ProbeDoctor::query_flight_sessions(filter_q, sess_limit);
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&sessions).unwrap_or_else(|_| "[]".into())
+                        );
+                    } else if sessions.is_empty() {
+                        println!("  (暂无飞行记录仪冷启动会话)");
+                    } else {
+                        for s in sessions {
+                            println!(
+                                "=== {} [{}] PID={} (+{}ms | 零驻留:{} | 噪音折叠:{}) ===",
+                                s.pkg,
+                                s.sid,
+                                s.pid,
+                                s.total_ms,
+                                if s.zero_residence { "是" } else { "否" },
+                                s.noise_count
+                            );
+                            for st in &s.stages {
+                                println!(
+                                    "  [{}] {}: {} (errno={}) {}",
+                                    st.status.to_uppercase(),
+                                    st.label,
+                                    st.result,
+                                    st.errno,
+                                    st.detail
+                                );
+                            }
+                            if !s.blockers.is_empty() {
+                                println!("  阻断项: {}", s.blockers.join(", "));
+                            }
+                        }
+                    }
+                }
                 "list" => {
                     let filter_pkg = get_opt(&args, "--pkg", "");
                     let unmapped = has_flag(&args, "--unmapped");
@@ -674,6 +781,22 @@ fn main() {
                     println!("{{\"ok\":{}}}", ok);
                     if !ok {
                         process::exit(1);
+                    }
+                }
+                "capture-batch" if args.len() >= 4 => {
+                    let raw = read_stdin_all();
+                    match serde_json::from_str::<Vec<CapturePropInput>>(&raw) {
+                        Ok(items) => {
+                            let cnt = ProbeDoctor::capture_properties_batch(&mut store, &args[3], &items);
+                            println!("{{\"ok\":{},\"captured\":{}}}", cnt > 0, cnt);
+                            if cnt == 0 {
+                                process::exit(1);
+                            }
+                        }
+                        Err(_) => {
+                            println!("{{\"ok\":false,\"error\":\"json_parse_error\"}}");
+                            process::exit(1);
+                        }
                     }
                 }
                 "clear" => {

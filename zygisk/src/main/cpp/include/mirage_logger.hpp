@@ -25,12 +25,50 @@
 
 namespace mirage {
 
-constexpr const char *PROBE_LOG_PATH = "/data/adb/mirage_forge/probe_events.log";
-constexpr const char *CRASH_LOG_PATH = "/data/adb/mirage_forge/crash_events.log";
+constexpr const char *PROBE_LOG_PATH  = "/data/adb/mirage_forge/probe_events.log";
+constexpr const char *CRASH_LOG_PATH  = "/data/adb/mirage_forge/crash_events.log";
+constexpr const char *FLIGHT_LOG_PATH = "/data/adb/mirage_forge/flight_log.jsonl";
 
 inline int g_probe_log_fd = -1;
+inline int64_t g_session_start_mono_ms = 0;
 inline std::atomic_flag g_probe_spinlock = ATOMIC_FLAG_INIT;
 inline std::unordered_set<uint64_t> g_probe_dedup;
+
+inline int64_t flight_now_epoch_ms() noexcept {
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return static_cast<int64_t>(std::time(nullptr)) * 1000LL;
+    }
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+}
+
+inline int64_t flight_monotonic_ms() noexcept {
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+}
+
+inline uint32_t flight_elapsed_ms() noexcept {
+    if (g_session_start_mono_ms <= 0) return 0;
+    int64_t d = flight_monotonic_ms() - g_session_start_mono_ms;
+    if (d < 0) return 0;
+    return (d > 600000LL) ? 600000U : static_cast<uint32_t>(d);
+}
+
+inline std::string sanitize_flight_field(const std::string &in) {
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        if (c == '\n' || c == '\r' || c == '\t') {
+            out.push_back(' ');
+        } else if (c == '|') {
+            out.push_back('/');
+        } else if (c >= 0x20) {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    return out;
+}
 
 struct BacktraceState {
     void **current;
@@ -112,6 +150,37 @@ inline void write_direct_log_line(int prio, const std::string &line) {
     ErrnoRestorer errno_guard;
     std::string with_nl = line + "\n";
     write_direct_log_raw(prio, with_nl.data(), with_nl.size(), true);
+}
+
+// 结构化飞行记录仪管道上报（零栈回溯、极低开销，由 Companion Sink 转成 JSON 批量推进守护中枢）
+// 协议格式: [FLIGHT_EV]|dt_ms|phase|level|domain|action|target|result|errno|detail|stack
+inline void emit_flight_event_pipe(
+    const char *phase,
+    const char *level,
+    const char *domain,
+    const char *action,
+    const std::string &target,
+    const std::string &result,
+    int err_no,
+    const std::string &detail,
+    const std::string &stack = "") {
+    if (g_probe_log_fd < 0) return;
+    ErrnoRestorer errno_guard;
+
+    std::ostringstream ss;
+    ss << "[FLIGHT_EV]|" << flight_elapsed_ms()
+       << "|" << (phase ? phase : "runtime")
+       << "|" << (level ? level : "INFO")
+       << "|" << (domain ? domain : "CORE")
+       << "|" << (action ? action : "event")
+       << "|" << sanitize_flight_field(target)
+       << "|" << sanitize_flight_field(result)
+       << "|" << err_no
+       << "|" << sanitize_flight_field(detail)
+       << "|" << sanitize_flight_field(stack)
+       << "\n";
+    std::string line = ss.str();
+    write_direct_log_raw(ANDROID_LOG_DEBUG, line.data(), line.size(), false);
 }
 
 inline void emit_probe(const char *domain, const std::string &key, const std::string &val) {

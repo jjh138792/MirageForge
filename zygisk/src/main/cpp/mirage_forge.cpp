@@ -15,6 +15,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <dirent.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -38,6 +39,27 @@ using namespace mirage;
 // SCM_RIGHTS 通道位图标志
 static constexpr uint8_t kChanBitVfs = 1u << 0;
 static constexpr uint8_t kChanBitLog = 1u << 1;
+
+// Stage 5 Java/Binder 实效位图
+static constexpr uint8_t kJavaBitGles    = 1u << 0;
+static constexpr uint8_t kJavaBitMem     = 1u << 1;
+static constexpr uint8_t kJavaBitDisplay = 1u << 2;
+
+static std::string compute_residence_blockers() {
+    std::string out;
+    auto add = [&](const char *tag) {
+        if (!out.empty()) out.push_back(',');
+        out += tag;
+    };
+    if (needs_prop_plt_hooks()) add("PROP_HOOK");
+    if (g_cfg.gl.enabled) add("GL_HOOK");
+    if (needs_display_lazy_hook()) add("DISPLAY_FPS_HDR");
+    if (needs_vfs_syscall_plt()) add("VFS_SYSCALL");
+    if (needs_legacy_vfs_file_plt()) add("VFS_FILE_PLT");
+    if (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0) add("BINDER_MEM");
+    if (g_cfg.probe.enabled) add("PROBE");
+    return out.empty() ? "NONE" : out;
+}
 
 class MirageForgeModule : public zygisk::ModuleBase {
 public:
@@ -66,13 +88,16 @@ public:
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
-        std::string pkg_name(raw_pkg);
+        std::string full_proc_name(raw_pkg);
         env->ReleaseStringUTFChars(args->nice_name, raw_pkg);
 
+        std::string pkg_name = full_proc_name;
         size_t colon = pkg_name.find(':');
         if (colon != std::string::npos) {
             pkg_name = pkg_name.substr(0, colon);
         }
+
+        g_session_start_mono_ms = flight_monotonic_ms();
 
         int fd = api->connectCompanion();
         if (fd < 0) {
@@ -92,6 +117,7 @@ public:
         }
 
         g_cfg.pkg_name = pkg_name;
+        proc_name_ = full_proc_name;
         g_cfg.module_version = read_str(fd);
         uint32_t entry_count = 0;
         read_full(fd, &entry_count, sizeof(entry_count));
@@ -144,7 +170,6 @@ public:
         // 1. Phase 1：系统属性 MountNS（preAppSpecialize 同步挂载并立刻 MAP_SHARED 钉入地址空间）
         MountNsExecSummary prop_ns_sum = request_prop_mount_ns_in_pre_specialize(fd);
 
-        // 若仅启用 VFS MountNS 而未启用属性 MountNS，单线程阶段先 unshare 保证命名空间隔离
         if (!want_prop_ns && want_vfs_ns && getppid() > 1) {
             unshare(CLONE_NEWNS);
         }
@@ -201,14 +226,19 @@ public:
         uint8_t has_pre_status = 1;
         uint8_t req_chan_mask = (want_vfs_ns ? kChanBitVfs : 0u) | (g_cfg.probe.enabled ? kChanBitLog : 0u);
         uint8_t pre_zero_res = pre_resident ? 0 : 1;
+        uint32_t pre_dt_ms = flight_elapsed_ms();
+        std::string pre_blockers = compute_residence_blockers();
 
         write_full(fd, &has_pre_status, sizeof(has_pre_status));
         write_full(fd, &req_chan_mask, sizeof(req_chan_mask));
+        write_str(fd, proc_name_);
         write_str(fd, g_cfg.build.enabled ? prop_mode_to_str(g_cfg.build.prop_mode) : "off");
         write_str(fd, g_cfg.build.enabled ? prop_mode_to_str(g_cfg.build.effective_prop_mode) : "off");
         write_full(fd, &final_prop_verified_, sizeof(final_prop_verified_));
         write_full(fd, &final_prop_inserted_, sizeof(final_prop_inserted_));
         write_full(fd, &pre_zero_res, sizeof(pre_zero_res));
+        write_full(fd, &pre_dt_ms, sizeof(pre_dt_ms));
+        write_str(fd, pre_blockers);
         write_str(fd, status_diag_);
 
         uint8_t granted_mask = 0;
@@ -255,42 +285,25 @@ public:
         g_post_specialized.store(true, std::memory_order_release);
 
         bool will_hook_am_mem = (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0);
+        MountNsExecSummary vfs_sum{};
+        bool did_phase2_vfs = false;
 
-        // Phase 2：通过独立 socketpair 在 KernelSU / Zygisk Next unmount 结束后执行 VFS MountNS
+        // 1. Phase 2：在 KernelSU / Zygisk Next unmount 结束后挂载 VFS MountNS
         if (pending_vfs_ns_) {
-            MountNsExecSummary vfs_sum{};
+            did_phase2_vfs = true;
             if (phase2_vfs_fd_ >= 0) {
                 vfs_sum = request_vfs_mount_ns_in_post_specialize(phase2_vfs_fd_);
-
-                need_resident_hooks_ = needs_any_plt_hooks() || will_hook_am_mem;
-                uint8_t final_zero_res = need_resident_hooks_ ? 0 : 1;
                 if (!vfs_sum.diag.empty()) {
                     if (!status_diag_.empty()) status_diag_ += "|";
                     status_diag_ += vfs_sum.diag;
                 }
-
-                uint8_t has_post_ack = 1;
-                write_full(phase2_vfs_fd_, &has_post_ack, sizeof(has_post_ack));
-                write_full(phase2_vfs_fd_, &vfs_sum.vfs_mounted, sizeof(vfs_sum.vfs_mounted));
-                write_full(phase2_vfs_fd_, &vfs_sum.vfs_requested, sizeof(vfs_sum.vfs_requested));
-                write_full(phase2_vfs_fd_, &final_zero_res, sizeof(final_zero_res));
-                write_str(phase2_vfs_fd_, status_diag_);
-
-                close(phase2_vfs_fd_);
-                phase2_vfs_fd_ = -1;
             } else {
-                need_resident_hooks_ = needs_any_plt_hooks() || will_hook_am_mem;
-                if (g_cfg.probe.enabled) {
-                    emit_probe("VFS_MOUNT_NS", "Phase2_Channel", "missing_socketpair_fallback_plt");
-                }
+                vfs_sum.diag = "missing_socketpair_fallback_plt";
+                if (!status_diag_.empty()) status_diag_ += "|";
+                status_diag_ += vfs_sum.diag;
             }
 
-            if (g_cfg.probe.enabled) {
-                emit_probe("VFS_MOUNT_NS",
-                           vfs_sum.vfs_mounted > 0 ? "PostSpecialize_Active" : "PostSpecialize_Fallback",
-                           vfs_sum.diag);
-            }
-
+            need_resident_hooks_ = needs_any_plt_hooks() || will_hook_am_mem;
             pending_vfs_ns_ = false;
 
             if (need_resident_hooks_) {
@@ -299,7 +312,11 @@ public:
             }
         }
 
+        // 2. Java 层 Build 反射 / GLES JNI / Binder 内存 / DisplayInfo 刷新率与 HDR
+        uint32_t java_build_fields = 0;
         if (g_cfg.build.enabled) {
+            java_build_fields = static_cast<uint32_t>(
+                g_cfg.build.build_map.size() + g_cfg.build.version_map.size());
             reflect_java_build_fields(env);
             g_cfg.build.wipe_volatile_reflection_maps();
         }
@@ -313,9 +330,68 @@ public:
             try_lazy_spoof_display_modes();
         }
 
-        if (!need_resident_hooks_ &&
-            !g_binder_mem_hooked.load(std::memory_order_acquire) &&
-            !g_java_gles_hooked.load(std::memory_order_acquire)) {
+        // 3. 汇总 Stage 4 / 5 / 6 精确测量数据
+        uint32_t plt_segs = static_cast<uint32_t>(g_hooked_elf_segments.size());
+        uint32_t got_libs = static_cast<uint32_t>(g_direct_got_bases.size());
+        uint8_t java_flags =
+            (g_java_gles_hooked.load(std::memory_order_acquire) ? kJavaBitGles : 0u) |
+            (g_binder_mem_hooked.load(std::memory_order_acquire) ? kJavaBitMem : 0u) |
+            (g_fps_spoof_applied.load(std::memory_order_acquire) ? kJavaBitDisplay : 0u);
+
+        bool can_zero_res = !need_resident_hooks_ &&
+                            !g_binder_mem_hooked.load(std::memory_order_acquire) &&
+                            !g_java_gles_hooked.load(std::memory_order_acquire);
+        uint8_t final_zero_res = can_zero_res ? 1 : 0;
+        uint32_t total_ms = flight_elapsed_ms();
+        std::string blockers = can_zero_res ? "NONE" : compute_residence_blockers();
+
+        // 4. 若走了 Phase 2 VFS 通道，通过该通道一次性回传完整 6 阶段账本数据并关闭通道
+        if (did_phase2_vfs && phase2_vfs_fd_ >= 0) {
+            uint8_t has_post_ack = 1;
+            write_full(phase2_vfs_fd_, &has_post_ack, sizeof(has_post_ack));
+            write_full(phase2_vfs_fd_, &vfs_sum.vfs_mounted, sizeof(vfs_sum.vfs_mounted));
+            write_full(phase2_vfs_fd_, &vfs_sum.vfs_requested, sizeof(vfs_sum.vfs_requested));
+            write_full(phase2_vfs_fd_, &final_zero_res, sizeof(final_zero_res));
+            write_str(phase2_vfs_fd_, status_diag_);
+            write_full(phase2_vfs_fd_, &plt_segs, sizeof(plt_segs));
+            write_full(phase2_vfs_fd_, &got_libs, sizeof(got_libs));
+            write_full(phase2_vfs_fd_, &java_build_fields, sizeof(java_build_fields));
+            write_full(phase2_vfs_fd_, &java_flags, sizeof(java_flags));
+            write_full(phase2_vfs_fd_, &total_ms, sizeof(total_ms));
+            write_str(phase2_vfs_fd_, blockers);
+
+            close(phase2_vfs_fd_);
+            phase2_vfs_fd_ = -1;
+        } else if (g_probe_log_fd >= 0) {
+            // 未走 Phase 2 VFS 但开启了探针：经日志管道上报精确的 Stage 4 / 5 / 6
+            emit_flight_event_pipe(
+                "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
+                "elf_boundary",
+                (plt_segs > 0 || got_libs > 0) ? "ACTIVE" : "SKIPPED",
+                0,
+                "plt_segs=" + std::to_string(plt_segs) + " got_libs=" + std::to_string(got_libs) +
+                    " file_io_plt=" + std::string(should_use_file_io_plt() ? "1" : "0") +
+                    " gpu_mode=" + std::string(g_cfg.gl.enabled ? gpu_mode_to_str(g_cfg.gl.gpu_mode) : "off"));
+
+            emit_flight_event_pipe(
+                "5_java_binder", "OK", "JVM_ART", "java_hooks",
+                "Build/GLES/Binder",
+                "APPLIED",
+                0,
+                "build_fields=" + std::to_string(java_build_fields) +
+                    " gles_jni=" + std::string((java_flags & kJavaBitGles) ? "1" : "0") +
+                    " binder_mem=" + std::string((java_flags & kJavaBitMem) ? "1" : "0") +
+                    " display=" + std::string((java_flags & kJavaBitDisplay) ? "1" : "0"));
+
+            emit_flight_event_pipe(
+                "6_verdict", can_zero_res ? "OK" : "INFO", "VERDICT", "residence_check",
+                proc_name_,
+                can_zero_res ? "ZERO_RESIDENCE" : "RESIDENT",
+                0,
+                "total_ms=" + std::to_string(total_ms) + " blockers=" + blockers);
+        }
+
+        if (can_zero_res) {
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         }
     }
@@ -332,6 +408,7 @@ private:
     bool need_resident_hooks_ = false;
     uint32_t final_prop_verified_ = 0;
     uint32_t final_prop_inserted_ = 0;
+    std::string proc_name_;
     std::string status_diag_;
 
     void load_modular_config(const std::vector<std::pair<std::string, std::string>> &raw_kvs) {
@@ -467,19 +544,102 @@ private:
 };
 
 // ============================================================================
-// Root Companion 桥接层（优先走 Rust 守护中枢 UDS IPC，不可达时 100% 无感回退本地文件）
+// Root Companion 桥接层（UDS 飞行记录仪 6 阶段账本 + 批量事件转发 + 磁盘兜底）
 // ============================================================================
 static std::mutex g_file_write_mtx;
 static std::mutex g_companion_cache_mtx;
 static std::unordered_map<std::string, RuntimeStatusRecord> g_runtime_status_map;
 
+static void append_line_as_root(const char *path, const std::string &line) {
+    std::lock_guard<std::mutex> lock(g_file_write_mtx);
+    mkdir(DATA_ROOT_DIR, 0700);
+    FILE *fp = std::fopen(path, "a");
+    if (!fp) return;
+    std::fwrite(line.data(), 1, line.size(), fp);
+    std::fputc('\n', fp);
+    std::fflush(fp);
+    std::fclose(fp);
+    chmod(path, 0600);
+}
+
+static std::string make_session_id(int32_t pid, int64_t ts_ms) {
+    uint32_t tag = static_cast<uint32_t>((ts_ms ^ (static_cast<int64_t>(pid) * 2654435761LL)) & 0xFFFFu);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%d-%04x", pid, tag);
+    return std::string(buf);
+}
+
+static std::string build_flight_event_json(
+    int64_t ts_ms,
+    uint32_t dt_ms,
+    const std::string &sid,
+    int32_t pid,
+    const std::string &pkg,
+    const std::string &proc,
+    const std::string &phase,
+    const std::string &level,
+    const std::string &domain,
+    const std::string &action,
+    const std::string &target,
+    const std::string &result,
+    int32_t err_no,
+    const std::string &detail,
+    const std::string &stack = "") {
+    std::ostringstream ss;
+    ss << "{\"ts\":" << ts_ms
+       << ",\"dt_ms\":" << dt_ms
+       << ",\"sid\":\"" << json_escape_str(sid) << "\""
+       << ",\"pid\":" << pid
+       << ",\"pkg\":\"" << json_escape_str(pkg) << "\""
+       << ",\"proc\":\"" << json_escape_str(proc) << "\""
+       << ",\"phase\":\"" << json_escape_str(phase) << "\""
+       << ",\"level\":\"" << json_escape_str(level) << "\""
+       << ",\"domain\":\"" << json_escape_str(domain) << "\""
+       << ",\"action\":\"" << json_escape_str(action) << "\""
+       << ",\"target\":\"" << json_escape_str(target) << "\""
+       << ",\"result\":\"" << json_escape_str(result) << "\""
+       << ",\"errno\":" << err_no
+       << ",\"detail\":\"" << json_escape_str(detail) << "\"";
+    if (!stack.empty()) {
+        ss << ",\"stack\":\"" << json_escape_str(stack) << "\"";
+    }
+    ss << ",\"count\":1}";
+    return ss.str();
+}
+
+static void push_flight_events_as_root(const std::vector<std::string> &event_jsons) {
+    if (event_jsons.empty()) return;
+
+    std::string arr = "[";
+    for (size_t i = 0; i < event_jsons.size(); ++i) {
+        if (i > 0) arr.push_back(',');
+        arr += event_jsons[i];
+    }
+    arr.push_back(']');
+
+    if (uds_push_flight_log_batch_raw(arr)) {
+        return;
+    }
+
+    // 守护未就绪时无缝降级直接追加至 flight_log.jsonl
+    std::lock_guard<std::mutex> lock(g_file_write_mtx);
+    mkdir(DATA_ROOT_DIR, 0700);
+    FILE *fp = std::fopen(FLIGHT_LOG_PATH, "a");
+    if (!fp) return;
+    for (const auto &line : event_jsons) {
+        std::fwrite(line.data(), 1, line.size(), fp);
+        std::fputc('\n', fp);
+    }
+    std::fflush(fp);
+    std::fclose(fp);
+    chmod(FLIGHT_LOG_PATH, 0600);
+}
+
 static void record_runtime_status_as_root(const std::string &pkg, const RuntimeStatusRecord &rec) {
-    // 优先通过私有 UDS 推给守护中枢统一合并并原子刷盘
     if (uds_report_runtime_status(pkg, rec)) {
         return;
     }
 
-    // 兜底路径：守护未就绪时直接原子写入 runtime_status.json
     std::lock_guard<std::mutex> lock(g_file_write_mtx);
     if (g_runtime_status_map.size() >= 128 && g_runtime_status_map.find(pkg) == g_runtime_status_map.end()) {
         g_runtime_status_map.erase(g_runtime_status_map.begin());
@@ -521,17 +681,6 @@ static void record_runtime_status_as_root(const std::string &pkg, const RuntimeS
     std::rename(tmp_path.c_str(), RUNTIME_STATUS_PATH);
 }
 
-static void append_line_as_root(const char *path, const std::string &line) {
-    std::lock_guard<std::mutex> lock(g_file_write_mtx);
-    FILE *fp = std::fopen(path, "a");
-    if (!fp) return;
-    std::fwrite(line.data(), 1, line.size(), fp);
-    std::fputc('\n', fp);
-    std::fflush(fp);
-    std::fclose(fp);
-    chmod(path, 0600);
-}
-
 static void record_launch_telemetry(const std::string &pkg, int32_t pid, const std::string &model, const std::string &gpu, int ram_gb) {
     if (uds_push_telemetry(pkg, pid, model, gpu, ram_gb)) {
         return;
@@ -544,17 +693,122 @@ static void record_launch_telemetry(const std::string &pkg, int32_t pid, const s
     append_line_as_root(LAUNCH_LOG_PATH, buf);
 }
 
+struct LogSinkThreadCtx {
+    int sock_fd = -1;
+    int32_t app_pid = 0;
+    int64_t start_mono_ms = 0;
+    std::string sid;
+    std::string pkg_name;
+    std::string proc_name;
+};
+
+static bool parse_probe_line_to_flight_json(
+    const std::string &line,
+    const LogSinkThreadCtx &ctx,
+    int64_t ts_ms,
+    uint32_t dt_ms,
+    std::string *out_json) {
+    if (line.rfind("[PROBE][", 0) != 0) return false;
+    size_t p1 = line.find(']', 8);
+    if (p1 == std::string::npos || p1 + 2 >= line.size() || line[p1 + 1] != '[') return false;
+    size_t p2 = line.find(']', p1 + 2);
+    if (p2 == std::string::npos) return false;
+
+    std::string domain = line.substr(p1 + 2, p2 - (p1 + 2));
+    std::string body = line.substr(p2 + 1);
+    size_t arrow = body.find("=>");
+    if (arrow == std::string::npos) return false;
+
+    auto trim = [](std::string s) {
+        size_t a = s.find_first_not_of(" \t");
+        if (a == std::string::npos) return std::string();
+        size_t b = s.find_last_not_of(" \t");
+        return s.substr(a, b - a + 1);
+    };
+
+    std::string target = trim(body.substr(0, arrow));
+    std::string after = body.substr(arrow + 2);
+    std::string val;
+    std::string stack;
+    size_t at_pos = after.find("@@");
+    if (at_pos != std::string::npos) {
+        val = trim(after.substr(0, at_pos));
+        stack = trim(after.substr(at_pos + 2));
+    } else {
+        val = trim(after);
+    }
+
+    const char *level = (domain.find("UNMAPPED") != std::string::npos) ? "WARN" : "INFO";
+    const char *result = (domain.find("UNMAPPED") != std::string::npos) ? "UNMAPPED" : "HIT";
+    *out_json = build_flight_event_json(
+        ts_ms, dt_ms, ctx.sid, ctx.app_pid, ctx.pkg_name, ctx.proc_name,
+        "runtime", level, domain, "probe", target, result, 0, val, stack);
+    return true;
+}
+
+static bool parse_flight_pipe_line_to_json(
+    const std::string &line,
+    const LogSinkThreadCtx &ctx,
+    int64_t ts_ms,
+    std::string *out_json) {
+    if (line.rfind("[FLIGHT_EV]|", 0) != 0) return false;
+    std::vector<std::string> cols;
+    cols.reserve(10);
+    size_t pos = 12;
+    for (int i = 0; i < 9; ++i) {
+        size_t bar = line.find('|', pos);
+        if (bar == std::string::npos) return false;
+        cols.push_back(line.substr(pos, bar - pos));
+        pos = bar + 1;
+    }
+    cols.push_back(pos < line.size() ? line.substr(pos) : "");
+    if (cols.size() < 10) return false;
+
+    uint32_t dt_ms = static_cast<uint32_t>(std::strtoul(cols[0].c_str(), nullptr, 10));
+    int32_t err_no = static_cast<int32_t>(std::atoi(cols[7].c_str()));
+    *out_json = build_flight_event_json(
+        ts_ms, dt_ms, ctx.sid, ctx.app_pid, ctx.pkg_name, ctx.proc_name,
+        cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], err_no, cols[8], cols[9]);
+    return true;
+}
+
 static void *companion_log_sink_thread(void *arg) {
-    int sock_fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+    auto *ctx = static_cast<LogSinkThreadCtx *>(arg);
+    if (!ctx) return nullptr;
+
+    int sock_fd = ctx->sock_fd;
     std::string pending;
     std::string pending_crash_line;
     std::time_t pending_crash_ts = 0;
+    std::vector<std::string> flight_batch;
+    flight_batch.reserve(24);
     char buf[1024];
+
+    auto flush_batch = [&]() {
+        if (!flight_batch.empty()) {
+            push_flight_events_as_root(flight_batch);
+            flight_batch.clear();
+        }
+    };
+
+    auto cur_dt_ms = [&]() -> uint32_t {
+        int64_t d = flight_monotonic_ms() - ctx->start_mono_ms;
+        return (d > 0 && d < 600000LL) ? static_cast<uint32_t>(d) : 0U;
+    };
 
     auto process_line = [&](const std::string &line) {
         if (line.empty()) return;
         std::time_t now = std::time(nullptr);
+        int64_t ts_ms = flight_now_epoch_ms();
 
+        if (line.rfind("[FLIGHT_EV]|", 0) == 0) {
+            std::string ev_json;
+            if (parse_flight_pipe_line_to_json(line, *ctx, ts_ms, &ev_json)) {
+                flight_batch.push_back(std::move(ev_json));
+                if (flight_batch.size() >= 24) flush_batch();
+            }
+            return;
+        }
         if (line.rfind("[PENDING_CRASH]", 0) == 0) {
             if (pending_crash_line.empty() || (now - pending_crash_ts) > 8) {
                 pending_crash_line = "[CRASH]" + line.substr(15);
@@ -564,16 +818,39 @@ static void *companion_log_sink_thread(void *arg) {
         }
         if (line.rfind("[CRASH]", 0) == 0) {
             append_line_as_root(CRASH_LOG_PATH, line);
+            flight_batch.push_back(build_flight_event_json(
+                ts_ms, cur_dt_ms(), ctx->sid, ctx->app_pid, ctx->pkg_name, ctx->proc_name,
+                "runtime", "ERR", "CRASH", "signal", "native_fault", "CRASHED", 0, line));
+            flush_batch();
             return;
         }
         if (!pending_crash_line.empty() && (now - pending_crash_ts) >= 2) {
             pending_crash_line.clear();
             pending_crash_ts = 0;
         }
+
         append_line_as_root(PROBE_LOG_PATH, line);
+        std::string ev_json;
+        if (parse_probe_line_to_flight_json(line, *ctx, ts_ms, cur_dt_ms(), &ev_json)) {
+            flight_batch.push_back(std::move(ev_json));
+            if (flight_batch.size() >= 24) flush_batch();
+        }
     };
 
     while (true) {
+        struct pollfd pfd{};
+        pfd.fd = sock_fd;
+        pfd.events = POLLIN;
+        int pr = poll(&pfd, 1, flight_batch.empty() ? -1 : 250);
+        if (pr == 0) {
+            flush_batch();
+            continue;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+
         ssize_t n;
         do {
             n = read(sock_fd, buf, sizeof(buf));
@@ -600,16 +877,25 @@ static void *companion_log_sink_thread(void *arg) {
         std::time_t now = std::time(nullptr);
         if (now >= pending_crash_ts && (now - pending_crash_ts) <= 8) {
             append_line_as_root(CRASH_LOG_PATH, pending_crash_line);
+            flight_batch.push_back(build_flight_event_json(
+                flight_now_epoch_ms(), cur_dt_ms(), ctx->sid, ctx->app_pid,
+                ctx->pkg_name, ctx->proc_name,
+                "runtime", "ERR", "CRASH", "signal", "native_fault", "CRASHED", 0, pending_crash_line));
         }
     }
 
+    flush_batch();
     close(sock_fd);
+    delete ctx;
     return nullptr;
 }
 
 struct PostVfsThreadCtx {
     int vfs_fd = -1;
+    std::string sid;
     std::string pkg_name;
+    std::string proc_name;
+    std::string gpu_mode_str;
     RuntimeStatusRecord base_status;
     bool probe_on = false;
 };
@@ -626,10 +912,22 @@ static void *companion_post_vfs_thread(void *arg) {
         uint32_t final_mounted = 0;
         uint32_t final_req = 0;
         uint8_t final_zero_res = 0;
+        uint32_t plt_segs = 0;
+        uint32_t got_libs = 0;
+        uint32_t java_build_fields = 0;
+        uint8_t java_flags = 0;
+        uint32_t total_ms = 0;
+
         read_full(vfs_fd, &final_mounted, sizeof(final_mounted));
         read_full(vfs_fd, &final_req, sizeof(final_req));
         read_full(vfs_fd, &final_zero_res, sizeof(final_zero_res));
         std::string full_diag = read_str(vfs_fd);
+        read_full(vfs_fd, &plt_segs, sizeof(plt_segs));
+        read_full(vfs_fd, &got_libs, sizeof(got_libs));
+        read_full(vfs_fd, &java_build_fields, sizeof(java_build_fields));
+        read_full(vfs_fd, &java_flags, sizeof(java_flags));
+        read_full(vfs_fd, &total_ms, sizeof(total_ms));
+        std::string blockers = read_str(vfs_fd);
 
         RuntimeStatusRecord updated = ctx->base_status;
         updated.timestamp = static_cast<int64_t>(std::time(nullptr));
@@ -640,6 +938,58 @@ static void *companion_post_vfs_thread(void *arg) {
         updated.diag = full_diag;
 
         record_runtime_status_as_root(ctx->pkg_name, updated);
+
+        int64_t ts_ms = flight_now_epoch_ms();
+        bool vfs_ok = (final_mounted > 0);
+        std::vector<std::string> post_events;
+        post_events.reserve(4);
+
+        // Stage 3: VFS MountNS 审计
+        post_events.push_back(build_flight_event_json(
+            ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
+            "3_vfs_mountns",
+            vfs_ok ? "OK" : "WARN",
+            "VFS_MOUNT_NS", "post_mount",
+            "/proc+/sys",
+            vfs_ok ? "MOUNTED" : "FALLBACK_PLT",
+            0,
+            "mounted=" + std::to_string(final_mounted) + "/" + std::to_string(final_req) +
+                " live=" + std::to_string(vfs_sum.live_nodes) + " " + vfs_sum.diag));
+
+        // Stage 4: GOT / PLT 审计
+        post_events.push_back(build_flight_event_json(
+            ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
+            "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
+            "elf_boundary",
+            (plt_segs > 0 || got_libs > 0) ? "ACTIVE" : "ZERO_HOOK",
+            0,
+            "plt_segs=" + std::to_string(plt_segs) + " got_libs=" + std::to_string(got_libs) +
+                " file_io_plt=" + std::string(vfs_ok ? "0" : "1") +
+                " gpu_mode=" + ctx->gpu_mode_str));
+
+        // Stage 5: Java / Binder 审计
+        post_events.push_back(build_flight_event_json(
+            ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
+            "5_java_binder", "OK", "JVM_ART", "java_hooks",
+            "Build/GLES/Binder", "APPLIED", 0,
+            "build_fields=" + std::to_string(java_build_fields) +
+                " gles_jni=" + std::string((java_flags & kJavaBitGles) ? "1" : "0") +
+                " binder_mem=" + std::string((java_flags & kJavaBitMem) ? "1" : "0") +
+                " display=" + std::string((java_flags & kJavaBitDisplay) ? "1" : "0")));
+
+        // Stage 6: 驻留裁决与耗时汇总
+        post_events.push_back(build_flight_event_json(
+            ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
+            "6_verdict",
+            updated.zero_residence ? "OK" : "INFO",
+            "VERDICT", "residence_check",
+            ctx->proc_name,
+            updated.zero_residence ? "ZERO_RESIDENCE" : "RESIDENT",
+            0,
+            "total_ms=" + std::to_string(total_ms) + " blockers=" + blockers));
+
+        push_flight_events_as_root(post_events);
+
         if (ctx->probe_on) {
             append_line_as_root(
                 PROBE_LOG_PATH,
@@ -729,7 +1079,6 @@ static void companion_handler(int fd) {
     std::string version_snapshot;
     bool hit_config = false;
 
-    // 优先通过私有 UDS 从 Rust 守护中枢瞬时直拉热缓存（35ms 超时上限）
     bool uds_ok = uds_fetch_app_config(pkg_name, &hit_config, &version_snapshot, &entries);
     if (uds_ok) {
         if (!hit_config || entries.empty()) {
@@ -738,7 +1087,6 @@ static void companion_handler(int fd) {
             return;
         }
     } else {
-        // 守护未启动或不可达时，100% 无感回退本地磁盘缓存
         std::lock_guard<std::mutex> lock(g_companion_cache_mtx);
         g_companion_cache.refresh_if_needed();
         auto it = g_companion_cache.pkg_configs.find(pkg_name);
@@ -784,7 +1132,7 @@ static void companion_handler(int fd) {
     // 1. Phase 1：同步处理系统属性 MountNS
     (void)companion_handle_prop_mount_ns_sync(fd, app_pid);
 
-    // 2. 同步接收 Phase 1 状态并上报中枢（失败自动落盘兜底）
+    // 2. 同步接收 Phase 1 状态并上报中枢
     uint8_t has_pre_status = 0;
     if (!read_full(fd, &has_pre_status, sizeof(has_pre_status)) || has_pre_status == 0) {
         return;
@@ -792,6 +1140,8 @@ static void companion_handler(int fd) {
 
     uint8_t req_chan_mask = 0;
     read_full(fd, &req_chan_mask, sizeof(req_chan_mask));
+    std::string proc_name = read_str(fd);
+    if (proc_name.empty()) proc_name = pkg_name;
 
     RuntimeStatusRecord st{};
     st.timestamp = static_cast<int64_t>(std::time(nullptr));
@@ -803,14 +1153,93 @@ static void companion_handler(int fd) {
     uint8_t zero_res_u8 = 0;
     read_full(fd, &zero_res_u8, sizeof(zero_res_u8));
     st.zero_residence = (zero_res_u8 == 1);
+    uint32_t pre_dt_ms = 0;
+    read_full(fd, &pre_dt_ms, sizeof(pre_dt_ms));
+    std::string pre_blockers = read_str(fd);
     st.diag = read_str(fd);
 
     record_runtime_status_as_root(pkg_name, st);
 
     std::string model = entries.count("BUILD:MODEL") ? entries.at("BUILD:MODEL") : "Custom";
     std::string gpu   = entries.count("GLES:RENDERER") ? entries.at("GLES:RENDERER") : "DefaultGPU";
+    std::string gpu_mode = entries.count("META:GPU_MODE") ? entries.at("META:GPU_MODE")
+                                                          : (flag_on("META:ENABLE_GL") ? "safe" : "off");
     int ram_gb        = entries.count("VFS:RAM_GB") ? std::atoi(entries.at("VFS:RAM_GB").c_str()) : 16;
     bool probe_on     = flag_on("META:ENABLE_PROBE");
+    bool want_vfs_ns  = (req_chan_mask & kChanBitVfs) != 0;
+    bool any_vfs_on   = flag_on("META:ENABLE_VFS") || flag_on("META:ENABLE_CPU") ||
+                        flag_on("META:ENABLE_MEM") || flag_on("META:ENABLE_VFS_NODES");
+
+    int64_t now_ms = flight_now_epoch_ms();
+    int64_t start_mono = flight_monotonic_ms();
+    std::string sid = make_session_id(app_pid, now_ms);
+
+    // 写入飞行记录仪 Stage 1 & Stage 2（若不走 Phase 2 且无探针，顺带收口 Stage 3~6）
+    std::vector<std::string> pre_events;
+    pre_events.reserve(6);
+
+    pre_events.push_back(build_flight_event_json(
+        now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
+        "1_config", "OK", "CONFIG", "load_profile",
+        model,
+        uds_ok ? "UDS_HIT" : "DISK_FALLBACK",
+        0,
+        "ver=" + version_snapshot + " gpu=" + gpu + "(" + gpu_mode + ")" +
+            " ram=" + std::to_string(ram_gb) + "GB prop=" + st.prop_req +
+            " vfs_ns=" + std::string(want_vfs_ns ? "1" : "0") +
+            " probe=" + std::string(probe_on ? "1" : "0")));
+
+    bool prop_degraded = (st.prop_req != st.prop_eff);
+    pre_events.push_back(build_flight_event_json(
+        now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
+        "2_prop_engine",
+        (st.prop_req == "off") ? "INFO" : (prop_degraded ? "WARN" : "OK"),
+        "PROP_ENGINE", "apply_props",
+        st.prop_req + "->" + st.prop_eff,
+        (st.prop_req == "off") ? "DISABLED" : (prop_degraded ? "DEGRADED" : "ACTIVE"),
+        0,
+        "verified=" + std::to_string(st.prop_verified) +
+            " inserted=" + std::to_string(st.prop_inserted) +
+            (st.diag.empty() ? "" : (" " + st.diag))));
+
+    if (!want_vfs_ns) {
+        pre_events.push_back(build_flight_event_json(
+            now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
+            "3_vfs_mountns", "INFO", "VFS_MOUNT_NS", "mode_check",
+            "/proc+/sys",
+            any_vfs_on ? "PLT_MODE" : "DISABLED",
+            0,
+            any_vfs_on ? "mount_ns=0 using_legacy_plt" : "vfs_disabled"));
+
+        if (!probe_on) {
+            pre_events.push_back(build_flight_event_json(
+                now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
+                "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
+                "elf_boundary",
+                st.zero_residence ? "ZERO_HOOK" : "ACTIVE",
+                0,
+                "gpu_mode=" + gpu_mode + " pre_resident=" + std::string(st.zero_residence ? "0" : "1")));
+
+            pre_events.push_back(build_flight_event_json(
+                now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
+                "5_java_binder", "OK", "JVM_ART", "java_hooks",
+                "Build/GLES/Binder", "SCHEDULED", 0,
+                "build=" + std::string(flag_on("META:ENABLE_BUILD") ? "1" : "0") +
+                    " gl=" + std::string(flag_on("META:ENABLE_GL") ? "1" : "0") +
+                    " mem=" + std::string(flag_on("META:ENABLE_MEM") ? "1" : "0")));
+
+            pre_events.push_back(build_flight_event_json(
+                now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
+                "6_verdict",
+                st.zero_residence ? "OK" : "INFO",
+                "VERDICT", "residence_check",
+                proc_name,
+                st.zero_residence ? "ZERO_RESIDENCE" : "RESIDENT",
+                0,
+                "pre_ms=" + std::to_string(pre_dt_ms) + " blockers=" + pre_blockers));
+        }
+    }
+    push_flight_events_as_root(pre_events);
 
     record_launch_telemetry(pkg_name, app_pid, model, gpu, ram_gb);
 
@@ -833,12 +1262,15 @@ static void companion_handler(int fd) {
     int tx_fds[2] = {-1, -1};
     int tx_cnt = 0;
 
-    if (req_chan_mask & kChanBitVfs) {
+    if (want_vfs_ns) {
         int vfs_sp[2] = {-1, -1};
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, vfs_sp) == 0) {
             auto *p2_ctx = new PostVfsThreadCtx();
             p2_ctx->vfs_fd = vfs_sp[0];
+            p2_ctx->sid = sid;
             p2_ctx->pkg_name = pkg_name;
+            p2_ctx->proc_name = proc_name;
+            p2_ctx->gpu_mode_str = gpu_mode;
             p2_ctx->base_status = st;
             p2_ctx->probe_on = probe_on;
 
@@ -858,15 +1290,23 @@ static void companion_handler(int fd) {
     if (probe_on && (req_chan_mask & kChanBitLog)) {
         int log_sp[2] = {-1, -1};
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, log_sp) == 0) {
+            auto *sink_ctx = new LogSinkThreadCtx();
+            sink_ctx->sock_fd = log_sp[0];
+            sink_ctx->app_pid = app_pid;
+            sink_ctx->start_mono_ms = start_mono;
+            sink_ctx->sid = sid;
+            sink_ctx->pkg_name = pkg_name;
+            sink_ctx->proc_name = proc_name;
+
             pthread_t tid;
-            if (pthread_create(&tid, nullptr, companion_log_sink_thread,
-                               reinterpret_cast<void *>(static_cast<intptr_t>(log_sp[0]))) == 0) {
+            if (pthread_create(&tid, nullptr, companion_log_sink_thread, sink_ctx) == 0) {
                 pthread_detach(tid);
                 granted_mask |= kChanBitLog;
                 tx_fds[tx_cnt++] = log_sp[1];
             } else {
                 close(log_sp[0]);
                 close(log_sp[1]);
+                delete sink_ctx;
             }
         }
     }
