@@ -3,6 +3,8 @@
 // MirageForge: https://github.com/jjh138792/MirageForge
 
 mod alchemy;
+mod audit;
+mod backup;
 mod compiler;
 mod daemon;
 mod device_info;
@@ -154,6 +156,60 @@ fn run_follow_logs(pkg: &str, sid: &str, initial_tail: usize, json_mode: bool) {
     }
 }
 
+fn print_audit_pretty(report: &audit::AuditReport) {
+    println!("==========================================");
+    println!(
+        "  红队内核体检: {} [{}]",
+        report.pkg, report.overall
+    );
+    println!("==========================================");
+    println!(
+        "- 配置态: {} | Prop:{} | GPU:{} | MountNS:{} | Scope:{} | Probe:{}",
+        if report.configured {
+            report.tpl_id.as_str()
+        } else {
+            "原生(未配置)"
+        },
+        report.prop_mode,
+        report.gpu_mode,
+        report.mount_ns as u8,
+        report.process_scope,
+        report.probe as u8
+    );
+    println!(
+        "- 宿主机: PID1泄漏={} | .st_ns残留={}",
+        report.host_leaked_mounts, report.stage_dir_residue
+    );
+    for c in &report.checks {
+        println!(
+            "  [{}] {}: {} ({})",
+            c.status.to_uppercase(),
+            c.title,
+            c.summary,
+            c.detail
+        );
+    }
+    if !report.processes.is_empty() {
+        println!("- 活跃进程矩阵:");
+        for p in &report.processes {
+            println!(
+                "  * PID={} UID={} {} | so={} anon={} dirty={}KB (s:{} p:{}) | mounts(p:{} s:{} prop:{})",
+                p.pid,
+                p.uid,
+                p.proc,
+                p.so_maps_count,
+                p.anon_prop_count,
+                p.prop_dirty_kb,
+                p.prop_vma_shared,
+                p.prop_vma_private,
+                p.proc_mounts,
+                p.sys_mounts,
+                p.prop_mounts
+            );
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let meta = read_module_meta();
@@ -258,6 +314,35 @@ fn main() {
                 println!("{{\"ok\":true}}");
             }
             _ => process::exit(1),
+        }
+        return;
+    }
+
+    if cmd == "audit" {
+        let pkg = match args.get(2) {
+            Some(p) if is_safe_token(p) => p.as_str(),
+            _ => {
+                println!("{{\"ok\":false,\"error\":\"invalid_pkg\"}}");
+                process::exit(1);
+            }
+        };
+
+        if json_mode {
+            if let Some(data) = ipc::call_daemon(
+                "audit.process",
+                serde_json::json!({ "pkg": pkg }),
+                400,
+            )
+            .and_then(|r| if r.ok { r.data } else { None })
+            {
+                println!("{}", serde_json::to_string(&data).unwrap_or_else(|_| "{}".into()));
+                return;
+            }
+            let report = audit::audit_package(pkg);
+            println!("{}", serde_json::to_string(&report).unwrap_or_else(|_| "{}".into()));
+        } else {
+            let report = audit::audit_package(pkg);
+            print_audit_pretty(&report);
         }
         return;
     }
@@ -415,6 +500,48 @@ fn main() {
         "sync" => {
             store.save_all_and_compile();
             println!("{{\"ok\":true}}");
+        }
+        "backup" => {
+            let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            match sub {
+                "export" => {
+                    let out = args.get(3).map(|s| s.as_str()).unwrap_or("-");
+                    if out == "-" {
+                        print!("{}", backup::build_backup_json(&store));
+                    } else {
+                        let ok = backup::export_backup_to_file(&store, out);
+                        println!(
+                            "{{\"ok\":{},\"path\":\"{}\",\"templates\":{},\"routes\":{}}}",
+                            ok,
+                            out,
+                            store.templates.len(),
+                            store.routes.len()
+                        );
+                        if !ok {
+                            process::exit(1);
+                        }
+                    }
+                }
+                "import" => {
+                    let src = match args.get(3) {
+                        Some(s) => s.as_str(),
+                        None => process::exit(1),
+                    };
+                    let replace_mode = get_opt(&args, "--mode", "merge")
+                        .eq_ignore_ascii_case("replace");
+                    let raw = if src == "-" {
+                        read_stdin_all()
+                    } else {
+                        read_file_str(src)
+                    };
+                    let rep = backup::import_backup_from_json(&mut store, &raw, replace_mode);
+                    println!("{}", serde_json::to_string(&rep).unwrap_or_else(|_| "{\"ok\":false}".into()));
+                    if !rep.ok {
+                        process::exit(1);
+                    }
+                }
+                _ => process::exit(1),
+            }
         }
         "runtime-status" => {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("list");

@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 jjh138792
 // MirageForge: https://github.com/jjh138792/MirageForge
 
+use crate::audit;
 use crate::fs_atomic::{ensure_dir, is_safe_token, read_file_str, write_file_atomic};
 use crate::ipc::{read_frame, verify_peer_is_root, write_frame};
 use crate::models::*;
@@ -154,7 +155,6 @@ impl DaemonState {
             if ev.count == 0 {
                 ev.count = 1;
             }
-            // 同会话同领域同目标去重聚合，抑制高频读取噪音
             let merged = if !ev.sid.is_empty() && !ev.target.is_empty() {
                 self.log_ring
                     .iter_mut()
@@ -295,7 +295,12 @@ fn append_telemetry_line(io_lock: &Mutex<()>, pkg: &str, pid: i32, model: &str, 
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let line = format!("{}|{}|{}|{}|{}|{}GB\n", ts, pkg, pid, model, gpu, ram_gb);
+    let ram_label = if ram_gb > 0 {
+        format!("{}GB", ram_gb)
+    } else {
+        "Native".to_string()
+    };
+    let line = format!("{}|{}|{}|{}|{}|{}\n", ts, pkg, pid, model, gpu, ram_label);
     let _guard = io_lock.lock().ok();
     ensure_dir(DATA_ROOT_DIR, 0o700);
     if let Ok(mut f) = OpenOptions::new()
@@ -342,7 +347,6 @@ fn dispatch_rpc(
                 return RpcResponse::err(req.id, "invalid_pkg");
             }
 
-            // 读锁快路径校验 mtime；仅当磁盘 routes.db 变化时升写锁热重载
             let cur_mtime = DaemonState::current_routes_mtime();
             let need_reload = state
                 .read()
@@ -438,9 +442,9 @@ fn dispatch_rpc(
                 return RpcResponse::err(req.id, "invalid_pkg");
             }
             let pid = req.params.get("pid").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let model = req.params.get("model").and_then(|v| v.as_str()).unwrap_or("Custom");
-            let gpu = req.params.get("gpu").and_then(|v| v.as_str()).unwrap_or("DefaultGPU");
-            let ram_gb = req.params.get("ramGb").and_then(|v| v.as_i64()).unwrap_or(16) as i32;
+            let model = req.params.get("model").and_then(|v| v.as_str()).unwrap_or("Native");
+            let gpu = req.params.get("gpu").and_then(|v| v.as_str()).unwrap_or("NativeGPU");
+            let ram_gb = req.params.get("ramGb").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             append_telemetry_line(io_lock, pkg, pid, model, gpu, ram_gb);
             RpcResponse::ok(req.id, serde_json::json!({ "logged": true }))
         }
@@ -483,6 +487,18 @@ fn dispatch_rpc(
             };
             wg.clear_logs(io_lock);
             RpcResponse::ok(req.id, serde_json::json!({ "cleared": true }))
+        }
+        "audit.process" => {
+            let pkg = req
+                .params
+                .get("pkg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if !is_safe_token(pkg) {
+                return RpcResponse::err(req.id, "invalid_pkg");
+            }
+            let report = audit::audit_package(pkg);
+            RpcResponse::ok(req.id, serde_json::to_value(report).unwrap_or_default())
         }
         _ => RpcResponse::err(req.id, "unknown_op"),
     }
@@ -532,7 +548,6 @@ pub fn run_daemon() {
     ensure_dir(DATA_ROOT_DIR, 0o700);
     let pid_text = format!("{}\n", process::id());
     write_file_atomic(DAEMON_PID_FILE, &pid_text, 0o600);
-    // 兼容旧版 WebUI / CLI 的 watcher PID 探测
     write_file_atomic(WATCHER_PID_FILE, &pid_text, 0o600);
 
     let started_at = Instant::now();
@@ -541,7 +556,6 @@ pub fn run_daemon() {
     let watcher_active = Arc::new(AtomicBool::new(false));
     let active_workers = Arc::new(AtomicUsize::new(0));
 
-    // 启动内嵌的新应用 inotify 监听线程（命中新应用后直接刷新守护内存热缓存）
     {
         let st_watch = Arc::clone(&state);
         let flag_watch = Arc::clone(&watcher_active);
@@ -558,12 +572,9 @@ pub fn run_daemon() {
     let _ = fs::remove_file(IPC_SOCK_PATH);
     let listener = match UnixListener::bind(IPC_SOCK_PATH) {
         Ok(l) => l,
-        Err(_) => {
-            // 极端环境下 UDS 绑定失败时仍保留新应用监听不退出
-            loop {
-                thread::sleep(Duration::from_secs(60));
-            }
-        }
+        Err(_) => loop {
+            thread::sleep(Duration::from_secs(60));
+        },
     };
     let _ = fs::set_permissions(IPC_SOCK_PATH, fs::Permissions::from_mode(0o600));
 

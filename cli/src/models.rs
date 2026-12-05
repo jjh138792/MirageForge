@@ -71,12 +71,34 @@ where
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum IntOrStr {
+        Null,
         Int(i32),
         Str(String),
     }
     match IntOrStr::deserialize(deserializer)? {
+        IntOrStr::Null => Ok(0),
         IntOrStr::Int(v) => Ok(v),
         IntOrStr::Str(s) => Ok(s.trim().parse::<i32>().unwrap_or(0)),
+    }
+}
+
+fn de_u32_flex<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum UintOrStr {
+        Null,
+        Uint(u32),
+        Int(i64),
+        Str(String),
+    }
+    match UintOrStr::deserialize(deserializer)? {
+        UintOrStr::Null => Ok(0),
+        UintOrStr::Uint(v) => Ok(v),
+        UintOrStr::Int(v) => Ok(if v > 0 { v as u32 } else { 0 }),
+        UintOrStr::Str(s) => Ok(s.trim().parse::<u32>().unwrap_or(0)),
     }
 }
 
@@ -138,43 +160,20 @@ pub fn sanitize_process_rules(raw: &str) -> String {
     cleaned.join(",")
 }
 
-fn default_hardware() -> String { "qcom".into() }
-fn default_bootloader() -> String { "unknown".into() }
-fn default_soc_man() -> String { "Qualcomm".into() }
-fn default_abis() -> String { "arm64-v8a,armeabi-v7a,armeabi".into() }
-fn default_build_id() -> String { "AP3A.240905.015.A2".into() }
-fn default_display_id() -> String { "AP3A.240905.015.A2 release-keys".into() }
-fn default_incremental() -> String { "OS2.0.102.0.VOBCNXM".into() }
-fn default_build_host() -> String { "pangu-build-component-system".into() }
-fn default_build_user() -> String { "builder".into() }
-fn default_build_time() -> String { "1736899200000".into() }
-fn default_release() -> String { "15".into() }
-fn default_sdk() -> String { "35".into() }
-fn default_patch() -> String { "2025-02-01".into() }
-fn default_gl_vendor() -> String { "Qualcomm".into() }
-fn default_gl_renderer() -> String { "Adreno (TM) 830".into() }
-fn default_gl_version() -> String { "OpenGL ES 3.2 V@0800.0".into() }
-fn default_refresh_rate() -> i32 { 120 }
-fn default_cpu_hw() -> String { "Qualcomm Technologies, Inc SM8750".into() }
-fn default_cores() -> i32 { 8 }
-fn default_max_freq() -> i32 { 4320000 }
-fn default_clusters() -> String { "0-5:614400:3532800;6-7:806400:4320000".into() }
-fn default_ram() -> i32 { 16 }
-fn default_ddr_type() -> String { "LPDDR5X".into() }
-fn default_ddr_vendor() -> String { "SKhynix".into() }
-fn default_soc_id() -> String { "618".into() }
-fn default_soc_machine() -> String { "SM8750".into() }
-fn default_kernel_rel() -> String { "6.6.30-android15-8-g94b8f12ab4c1".into() }
-fn default_kernel_ver() -> String { "#1 SMP PREEMPT Fri Nov 15 12:00:00 UTC 2025".into() }
 fn default_true() -> bool { true }
 fn default_prop_mode_cow() -> String { "cow".into() }
 fn default_gpu_mode_safe() -> String { "safe".into() }
 fn default_process_scope_smart() -> String { "smart".into() }
 fn default_one_u32() -> u32 { 1 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// ============================================================================
+// 设备硬件模板：所有结构化字段默认为空 / 0，绝不静默脑补任何默认假值
+// ============================================================================
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeviceTemplate {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(rename = "MODEL", default)]
     pub model: String,
@@ -188,44 +187,46 @@ pub struct DeviceTemplate {
     pub product: String,
     #[serde(rename = "BOARD", default)]
     pub board: String,
-    #[serde(rename = "HARDWARE", default = "default_hardware")]
+    #[serde(rename = "HARDWARE", default)]
     pub hardware: String,
-    #[serde(rename = "BOOTLOADER", default = "default_bootloader")]
+    #[serde(rename = "BOOTLOADER", default)]
     pub bootloader: String,
-    #[serde(rename = "SOC_MANUFACTURER", default = "default_soc_man")]
+    #[serde(rename = "SOC_MANUFACTURER", default)]
     pub soc_manufacturer: String,
     #[serde(rename = "SOC_MODEL", default)]
     pub soc_model: String,
-    #[serde(rename = "SUPPORTED_ABIS", default = "default_abis")]
+    #[serde(rename = "SUPPORTED_ABIS", default)]
     pub supported_abis: String,
-    #[serde(rename = "BUILD_ID", default = "default_build_id")]
+    #[serde(rename = "BUILD_ID", default)]
     pub build_id: String,
-    #[serde(rename = "DISPLAY_ID", default = "default_display_id")]
+    #[serde(rename = "DISPLAY_ID", default)]
     pub display_id: String,
-    #[serde(rename = "INCREMENTAL", default = "default_incremental")]
+    #[serde(rename = "INCREMENTAL", default)]
     pub incremental: String,
-    #[serde(rename = "BUILD_HOST", default = "default_build_host")]
+    #[serde(rename = "BUILD_HOST", default)]
     pub build_host: String,
-    #[serde(rename = "BUILD_USER", default = "default_build_user")]
+    #[serde(rename = "BUILD_USER", default)]
     pub build_user: String,
-    #[serde(rename = "BUILD_TIME", default = "default_build_time")]
+    #[serde(rename = "BUILD_TIME", default)]
     pub build_time: String,
-    #[serde(rename = "RELEASE", default = "default_release")]
+    #[serde(rename = "RELEASE", default)]
     pub release: String,
-    #[serde(rename = "SDK_INT", default = "default_sdk")]
+    #[serde(rename = "SDK_INT", default)]
     pub sdk_int: String,
-    #[serde(rename = "SECURITY_PATCH", default = "default_patch")]
+    #[serde(rename = "SECURITY_PATCH", default)]
     pub security_patch: String,
     #[serde(rename = "FINGERPRINT", default)]
     pub fingerprint: String,
 
-    #[serde(rename = "GL_VENDOR", default = "default_gl_vendor")]
+    // OpenGL ES 独立渲染层参数
+    #[serde(rename = "GL_VENDOR", default)]
     pub gl_vendor: String,
-    #[serde(rename = "GL_RENDERER", default = "default_gl_renderer")]
+    #[serde(rename = "GL_RENDERER", default)]
     pub gl_renderer: String,
-    #[serde(rename = "GL_VERSION", default = "default_gl_version")]
+    #[serde(rename = "GL_VERSION", default)]
     pub gl_version: String,
 
+    // Vulkan 独立渲染层参数（绝不从 GLES 借值）
     #[serde(rename = "VK_DEVICE_NAME", default)]
     pub vk_device_name: String,
     #[serde(rename = "VK_VENDOR_ID", default)]
@@ -241,117 +242,53 @@ pub struct DeviceTemplate {
     #[serde(rename = "VK_DRIVER_INFO", default)]
     pub vk_driver_info: String,
 
-    #[serde(rename = "MAX_REFRESH_RATE", default = "default_refresh_rate", deserialize_with = "de_i32_flex")]
+    // OpenCL 独立计算层参数（全部可选，留空 / 0 即透传宿主机原值且不挂钩）
+    #[serde(rename = "OCL_DEVICE_NAME", default)]
+    pub ocl_device_name: String,
+    #[serde(rename = "OCL_VENDOR", default)]
+    pub ocl_vendor: String,
+    #[serde(rename = "OCL_PLATFORM_NAME", default)]
+    pub ocl_platform_name: String,
+    #[serde(rename = "OCL_VERSION", default)]
+    pub ocl_version: String,
+    #[serde(rename = "OCL_DRIVER_VERSION", default)]
+    pub ocl_driver_version: String,
+    #[serde(rename = "OCL_VENDOR_ID", default)]
+    pub ocl_vendor_id: String,
+    #[serde(rename = "OCL_COMPUTE_UNITS", default, deserialize_with = "de_u32_flex")]
+    pub ocl_compute_units: u32,
+    #[serde(rename = "OCL_MAX_CLOCK_MHZ", default, deserialize_with = "de_u32_flex")]
+    pub ocl_max_clock_mhz: u32,
+
+    #[serde(rename = "MAX_REFRESH_RATE", default, deserialize_with = "de_i32_flex")]
     pub max_refresh_rate: i32,
 
-    #[serde(rename = "CPU_HARDWARE", default = "default_cpu_hw")]
+    #[serde(rename = "CPU_HARDWARE", default)]
     pub cpu_hardware: String,
-    #[serde(rename = "CPU_CORES", default = "default_cores", deserialize_with = "de_i32_flex")]
+    #[serde(rename = "CPU_CORES", default, deserialize_with = "de_i32_flex")]
     pub cpu_cores: i32,
-    #[serde(rename = "CPU_MAX_FREQ", default = "default_max_freq", deserialize_with = "de_i32_flex")]
+    #[serde(rename = "CPU_MAX_FREQ", default, deserialize_with = "de_i32_flex")]
     pub cpu_max_freq: i32,
-    #[serde(rename = "CPU_CLUSTERS", default = "default_clusters")]
+    #[serde(rename = "CPU_CLUSTERS", default)]
     pub cpu_clusters: String,
-    #[serde(rename = "RAM_GB", default = "default_ram", deserialize_with = "de_i32_flex")]
+    #[serde(rename = "RAM_GB", default, deserialize_with = "de_i32_flex")]
     pub ram_gb: i32,
-    #[serde(rename = "DDR_TYPE", default = "default_ddr_type")]
+    #[serde(rename = "DDR_TYPE", default)]
     pub ddr_type: String,
-    #[serde(rename = "DDR_VENDOR", default = "default_ddr_vendor")]
+    #[serde(rename = "DDR_VENDOR", default)]
     pub ddr_vendor: String,
-    #[serde(rename = "SOC_ID", default = "default_soc_id")]
+    #[serde(rename = "SOC_ID", default)]
     pub soc_id: String,
-    #[serde(rename = "SOC_MACHINE", default = "default_soc_machine")]
+    #[serde(rename = "SOC_MACHINE", default)]
     pub soc_machine: String,
-    #[serde(rename = "KERNEL_RELEASE", default = "default_kernel_rel")]
+    #[serde(rename = "KERNEL_RELEASE", default)]
     pub kernel_release: String,
-    #[serde(rename = "KERNEL_VERSION", default = "default_kernel_ver")]
+    #[serde(rename = "KERNEL_VERSION", default)]
     pub kernel_version: String,
 
+    // 自定义属性池：编译时 100% 原样保留用户写入的所有 key=value（含 =0）
     #[serde(rename = "CUSTOM_PROPS", default)]
     pub custom_props: String,
-}
-
-impl DeviceTemplate {
-    pub fn normalize_vulkan_fields(&mut self) {
-        if self.vk_device_name.trim().is_empty() {
-            self.vk_device_name = self.gl_renderer.clone();
-        }
-        let token = format!(
-            "{} {} {}",
-            self.gl_vendor, self.gl_renderer, self.vk_device_name
-        )
-        .to_ascii_lowercase();
-
-        let is_arm = self.vk_vendor_id.eq_ignore_ascii_case("0x13b5")
-            || token.contains("arm")
-            || token.contains("mali")
-            || token.contains("immortalis");
-        let is_samsung = self.vk_vendor_id.eq_ignore_ascii_case("0x144d")
-            || token.contains("xclipse");
-
-        if self.vk_vendor_id.trim().is_empty() {
-            self.vk_vendor_id = if is_arm {
-                "0x13B5".into()
-            } else if is_samsung {
-                "0x144D".into()
-            } else {
-                "0x5143".into()
-            };
-        }
-        if self.vk_device_id.trim().is_empty() {
-            self.vk_device_id = if is_arm {
-                if token.contains("g925") {
-                    "0x12870000".into()
-                } else {
-                    "0x10860000".into()
-                }
-            } else if is_samsung {
-                "0x73A00000".into()
-            } else if token.contains("830") {
-                "0x43050A01".into()
-            } else if token.contains("750") {
-                "0x43050000".into()
-            } else if token.contains("740") {
-                "0x43030000".into()
-            } else {
-                "0x43050A01".into()
-            };
-        }
-        if self.vk_api_version.trim().is_empty() {
-            self.vk_api_version = "1.3.295".into();
-        }
-        if self.vk_driver_version.trim().is_empty() {
-            self.vk_driver_version = if is_arm {
-                "49.0.0".into()
-            } else if is_samsung {
-                "24.1.0".into()
-            } else if token.contains("750") || token.contains("740") {
-                "512.762.0".into()
-            } else {
-                "512.800.0".into()
-            };
-        }
-        if self.vk_driver_name.trim().is_empty() {
-            self.vk_driver_name = if is_arm {
-                "ARM".into()
-            } else if is_samsung {
-                "Samsung Electronics".into()
-            } else {
-                "Qualcomm Technologies Inc. Adreno Vulkan Driver".into()
-            };
-        }
-        if self.vk_driver_info.trim().is_empty() {
-            self.vk_driver_info = if is_arm {
-                "r49p0-01eac0".into()
-            } else if is_samsung {
-                "Xclipse Vulkan Driver 1.3".into()
-            } else if token.contains("750") || token.contains("740") {
-                "Driver Build: 0762.0".into()
-            } else {
-                "Driver Build: 0800.0".into()
-            };
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -440,7 +377,7 @@ pub struct AppRoute {
     pub cow_prop: bool,
     pub gl: bool,
     #[serde(rename = "gpuMode")]
-    pub gpu_mode: String, // "safe" | "full"
+    pub gpu_mode: String,
     pub vfs: bool,
     pub cpu: bool,
     pub mem: bool,
@@ -456,7 +393,7 @@ pub struct AppRoute {
     #[serde(rename = "mountNs")]
     pub mount_ns: bool,
     #[serde(rename = "processScope")]
-    pub process_scope: String, // "smart" | "main_only" | "all" | "custom"
+    pub process_scope: String,
     #[serde(rename = "processRules", default, skip_serializing_if = "String::is_empty")]
     pub process_rules: String,
     #[serde(default, skip_serializing_if = "AppOverrides::is_empty")]
@@ -855,8 +792,8 @@ pub fn encode_template_share_code(tpl: &DeviceTemplate) -> String {
 
 pub fn decode_template_share_code(raw_code: &str) -> Option<DeviceTemplate> {
     let trimmed = raw_code.trim();
-    let mut tpl = if trimmed.starts_with('{') {
-        serde_json::from_str::<DeviceTemplate>(trimmed).ok()?
+    if trimmed.starts_with('{') {
+        serde_json::from_str::<DeviceTemplate>(trimmed).ok()
     } else {
         let payload = trimmed
             .strip_prefix("mf://")
@@ -864,10 +801,8 @@ pub fn decode_template_share_code(raw_code: &str) -> Option<DeviceTemplate> {
             .unwrap_or(trimmed);
         let bytes = base64_url_decode(payload)?;
         let json_str = String::from_utf8(bytes).ok()?;
-        serde_json::from_str::<DeviceTemplate>(&json_str).ok()?
-    };
-    tpl.normalize_vulkan_fields();
-    Some(tpl)
+        serde_json::from_str::<DeviceTemplate>(&json_str).ok()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

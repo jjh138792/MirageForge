@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 jjh138792
 // MirageForge: https://github.com/jjh138792/MirageForge
 
-use crate::alchemy::{infer_topology, parse_build_prop};
+use crate::alchemy::parse_build_prop;
 use crate::fs_atomic::read_file_str;
 use crate::models::{DeviceTemplate, HostDeviceInfo};
 use std::collections::HashMap;
@@ -49,7 +49,7 @@ fn parse_cpu_cores() -> i32 {
             return last + 1;
         }
     }
-    8
+    0
 }
 
 fn parse_cpu_hardware_from_proc() -> String {
@@ -115,8 +115,7 @@ fn read_live_cpu_clusters() -> (String, i32) {
             }
         }
         if let (Some(&first), Some(&last)) = (cpus.iter().min(), cpus.iter().max()) {
-            let eff_min = if min_f > 0 { min_f } else { 614400 };
-            entries.push((first, last, eff_min, max_f));
+            entries.push((first, last, min_f.max(0), max_f));
         }
     }
 
@@ -151,7 +150,7 @@ fn detect_ram_gb() -> i32 {
             }
         }
     }
-    16
+    0
 }
 
 fn parse_mali_gpuinfo_text(raw: &str) -> Option<String> {
@@ -159,7 +158,6 @@ fn parse_mali_gpuinfo_text(raw: &str) -> Option<String> {
     if line.is_empty() {
         return None;
     }
-    // 典型格式: "Mali-G710 7 cores 0x0000" 或 "Immortalis-G925 MC12 12 cores 0x0000"
     let tokens: Vec<&str> = line.split_whitespace().collect();
     if tokens.is_empty() {
         return None;
@@ -178,11 +176,7 @@ fn parse_mali_gpuinfo_text(raw: &str) -> Option<String> {
         name_parts.push(tok);
     }
     let name = name_parts.join(" ");
-    if name.is_empty() {
-        None
-    } else {
-        Some(name)
-    }
+    if name.is_empty() { None } else { Some(name) }
 }
 
 fn detect_mali_sysfs_gpu() -> Option<String> {
@@ -222,7 +216,6 @@ fn extract_known_gpu_from_line(line: &str) -> Option<String> {
                 .find(|c| c == ',' || c == '"' || c == ')' || c == ';' || c == '\n' || c == '\r')
                 .unwrap_or(tail.len());
             let mut candidate = tail[..end].trim().to_string();
-            // 保留 "Adreno (TM) 830" 中的 "(TM)" 闭合括号
             if candidate.contains("(TM") && !candidate.contains("(TM)") {
                 let rest_after = &tail[end..];
                 if let Some(after_tm) = rest_after.strip_prefix(')') {
@@ -242,8 +235,25 @@ fn extract_known_gpu_from_line(line: &str) -> Option<String> {
     None
 }
 
-fn detect_gpu_renderer(board: &str, soc_model: &str) -> String {
-    // 1. 高通 Adreno 原生内核节点
+// 如实从 SurfaceFlinger 采集真机 GLES 三元组 (vendor, renderer, version)
+fn detect_live_gles_triple() -> (String, String, String) {
+    let sf = run_cmd_stdout("dumpsys", &["SurfaceFlinger"]);
+    for line in sf.lines() {
+        if let Some(pos) = line.find("GLES:") {
+            let rest = line[pos + 5..].trim();
+            let parts: Vec<&str> = rest.splitn(3, ',').collect();
+            let vendor = parts.first().map(|s| s.trim()).unwrap_or("").to_string();
+            let renderer = parts.get(1).map(|s| s.trim()).unwrap_or("").to_string();
+            let version = parts.get(2).map(|s| s.trim()).unwrap_or("").to_string();
+            if !renderer.is_empty() || !vendor.is_empty() {
+                return (vendor, renderer, version);
+            }
+        }
+    }
+    (String::new(), String::new(), String::new())
+}
+
+fn detect_gpu_renderer() -> String {
     let kgsl = read_file_str("/sys/class/kgsl/kgsl-3d0/gpu_model")
         .trim()
         .to_string();
@@ -251,22 +261,16 @@ fn detect_gpu_renderer(board: &str, soc_model: &str) -> String {
         return kgsl;
     }
 
-    // 2. ARM Mali / Immortalis 原生内核节点（覆盖 Pixel Tensor / 天玑 / Exynos）
     if let Some(mali) = detect_mali_sysfs_gpu() {
         return mali;
     }
 
-    // 3. SurfaceFlinger（同时兼容传统 GLES 行与 Android 15~17 SkiaVK / Vulkan 行）
-    let sf = run_cmd_stdout("dumpsys", &["SurfaceFlinger"]);
-    for line in sf.lines() {
-        if let Some(pos) = line.find("GLES:") {
-            let rest = line[pos + 5..].trim();
-            let parts: Vec<&str> = rest.split(',').collect();
-            if parts.len() >= 2 && !parts[1].trim().is_empty() {
-                return parts[1].trim().to_string();
-            }
-        }
+    let (_, sf_renderer, _) = detect_live_gles_triple();
+    if !sf_renderer.is_empty() {
+        return sf_renderer;
     }
+
+    let sf = run_cmd_stdout("dumpsys", &["SurfaceFlinger"]);
     for line in sf.lines() {
         if line.contains("Vulkan")
             || line.contains("RenderEngine")
@@ -279,44 +283,11 @@ fn detect_gpu_renderer(board: &str, soc_model: &str) -> String {
         }
     }
 
-    // 4. dumpsys gpu 兜底（Android 11+）
     let gpu_dump = run_cmd_stdout("dumpsys", &["gpu"]);
     for line in gpu_dump.lines() {
         if let Some(found) = extract_known_gpu_from_line(line) {
             return found;
         }
-    }
-
-    // 5. 常见平台明确映射（避免未知平台误落入 infer_topology 默认的 Adreno 830）
-    let sig = format!("{} {}", board, soc_model).to_ascii_lowercase();
-    if sig.contains("gs101") || sig.contains("oriole") || sig.contains("raven") || sig.contains("bluejay") {
-        return "Mali-G78".into();
-    }
-    if sig.contains("gs201") || sig.contains("panther") || sig.contains("cheetah") || sig.contains("lynx") {
-        return "Mali-G710".into();
-    }
-    if sig.contains("zuma") || sig.contains("shiba") || sig.contains("husky") || sig.contains("tokay") || sig.contains("caiman") || sig.contains("komodo") {
-        return "Mali-G715".into();
-    }
-    if sig.contains("laguna") {
-        return "PowerVR DXT-48-1536".into();
-    }
-
-    let known_inferable = sig.contains("sm8")
-        || sig.contains("sm7")
-        || sig.contains("sdm")
-        || sig.contains("sun")
-        || sig.contains("pineapple")
-        || sig.contains("kalama")
-        || sig.contains("taro")
-        || sig.contains("lahaina")
-        || sig.contains("kona")
-        || sig.contains("mt6")
-        || sig.contains("dimensity")
-        || sig.contains("exynos")
-        || sig.contains("s5e");
-    if known_inferable {
-        return infer_topology(board, soc_model).gl_renderer.to_string();
     }
 
     let egl = first_non_empty(&["ro.hardware.vulkan", "ro.hardware.egl"]);
@@ -454,7 +425,6 @@ pub fn collect_host_device_info() -> HostDeviceInfo {
         "ro.config.marketing_name",
     ]);
     let device = first_non_empty(&["ro.product.device", "ro.product.vendor.device"]);
-    let board = first_non_empty(&["ro.product.board", "ro.board.platform"]);
     let soc_model = first_non_empty(&[
         "ro.soc.model",
         "ro.mediatek.platform",
@@ -476,20 +446,13 @@ pub fn collect_host_device_info() -> HostDeviceInfo {
 
     let cpu_cores = parse_cpu_cores();
     let (live_clusters, live_max_freq) = read_live_cpu_clusters();
-    let topo = infer_topology(&board, &soc_model);
 
     let cpu_hardware = {
         let h = parse_cpu_hardware_from_proc();
-        if !h.is_empty() {
-            h
-        } else if !soc_model.is_empty() {
-            soc_model.clone()
-        } else {
-            topo.cpu_hw.clone()
-        }
+        if !h.is_empty() { h } else { soc_model.clone() }
     };
 
-    let gpu_renderer = detect_gpu_renderer(&board, &soc_model);
+    let gpu_renderer = detect_gpu_renderer();
     let ram_gb = detect_ram_gb();
     let (root_manager, root_version) = detect_root_manager();
     let (zygisk_impl, zygisk_version) = detect_zygisk_impl(&root_manager);
@@ -504,11 +467,11 @@ pub fn collect_host_device_info() -> HostDeviceInfo {
         security_patch,
         kernel_release,
         arch,
-        soc_model: if !soc_model.is_empty() { soc_model } else { topo.soc_machine },
+        soc_model,
         cpu_hardware,
         cpu_cores,
-        cpu_max_freq: if live_max_freq > 0 { live_max_freq } else { topo.max_freq_khz },
-        cpu_clusters: if !live_clusters.is_empty() { live_clusters } else { topo.cpu_clusters.into() },
+        cpu_max_freq: live_max_freq,
+        cpu_clusters: live_clusters,
         gpu_renderer,
         ram_gb,
         root_manager,
@@ -518,7 +481,7 @@ pub fn collect_host_device_info() -> HostDeviceInfo {
     }
 }
 
-/// 一键克隆当前真机为完整全息模板（采集全部真实 getprop + cpufreq 频点表 + 内存 + GPU）
+/// 一键克隆当前真机为全息模板（严格只写入实采到的宿主机真实参数，绝不凭空脑补）
 pub fn clone_host_as_template(custom_id: Option<&str>) -> Option<DeviceTemplate> {
     let raw_getprop = run_cmd_stdout("getprop", &[]);
     if raw_getprop.is_empty() {
@@ -543,8 +506,12 @@ pub fn clone_host_as_template(custom_id: Option<&str>) -> Option<DeviceTemplate>
     let mut tpl = parse_build_prop(&joined, custom_id)?;
     let info = collect_host_device_info();
 
-    tpl.cpu_cores = info.cpu_cores;
-    tpl.cpu_hardware = info.cpu_hardware;
+    if info.cpu_cores > 0 {
+        tpl.cpu_cores = info.cpu_cores;
+    }
+    if !info.cpu_hardware.is_empty() {
+        tpl.cpu_hardware = info.cpu_hardware;
+    }
     if !info.cpu_clusters.is_empty() {
         tpl.cpu_clusters = info.cpu_clusters;
     }
@@ -571,11 +538,18 @@ pub fn clone_host_as_template(custom_id: Option<&str>) -> Option<DeviceTemplate>
         tpl.soc_machine = soc_machine;
     }
 
-    if !info.gpu_renderer.is_empty() && info.gpu_renderer != "Unknown GPU" {
-        tpl.gl_renderer = info.gpu_renderer.clone();
-        tpl.vk_device_name = info.gpu_renderer;
+    let (gl_v, gl_r, gl_ver) = detect_live_gles_triple();
+    if !gl_v.is_empty() {
+        tpl.gl_vendor = gl_v;
+    }
+    if !gl_r.is_empty() {
+        tpl.gl_renderer = gl_r;
+    } else if !info.gpu_renderer.is_empty() && info.gpu_renderer != "Unknown GPU" {
+        tpl.gl_renderer = info.gpu_renderer;
+    }
+    if !gl_ver.is_empty() {
+        tpl.gl_version = gl_ver;
     }
 
-    tpl.normalize_vulkan_fields();
     Some(tpl)
 }

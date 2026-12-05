@@ -62,9 +62,8 @@ impl StoreEngine {
                 let path = entry.path();
                 if path.extension().and_then(|s| s.to_str()) == Some("tpl") {
                     if let Ok(raw) = fs::read_to_string(&path) {
-                        if let Some(mut tpl) = Self::deserialize_tpl(&raw) {
+                        if let Some(tpl) = Self::deserialize_tpl(&raw) {
                             if is_safe_token(&tpl.id) {
-                                tpl.normalize_vulkan_fields();
                                 self.templates.insert(tpl.id.clone(), tpl);
                             }
                         }
@@ -76,9 +75,10 @@ impl StoreEngine {
         if self.templates.is_empty() {
             let cfg_raw = read_file_str(CONFIG_JSON);
             if let Ok(parsed) = serde_json::from_str::<FullStateExport>(&cfg_raw) {
-                for (id, mut tpl) in parsed.templates {
-                    tpl.normalize_vulkan_fields();
-                    self.templates.insert(id, tpl);
+                for (id, tpl) in parsed.templates {
+                    if is_safe_token(&id) {
+                        self.templates.insert(id, tpl);
+                    }
                 }
                 for (pkg, mut r) in parsed.app_routes {
                     r.pkg_name = pkg.clone();
@@ -228,9 +228,25 @@ impl StoreEngine {
         ensure_dir(TPL_DIR, 0o700);
         ensure_dir(APPS_DIR, 0o700);
 
+        let mut valid_tpls: HashSet<String> = HashSet::new();
         for (id, tpl) in &self.templates {
-            let path = format!("{}/{}.tpl", TPL_DIR, id);
+            if !is_safe_token(id) {
+                continue;
+            }
+            let fname = format!("{}.tpl", id);
+            let path = format!("{}/{}", TPL_DIR, fname);
             write_file_atomic(&path, &Self::serialize_tpl(tpl), 0o600);
+            valid_tpls.insert(fname);
+        }
+
+        if let Ok(entries) = fs::read_dir(TPL_DIR) {
+            for entry in entries.flatten() {
+                if let Some(fname) = entry.file_name().to_str() {
+                    if fname.ends_with(".tpl") && !valid_tpls.contains(fname) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
         }
 
         let mut valid_confs: HashSet<String> = HashSet::new();
@@ -312,26 +328,15 @@ impl StoreEngine {
         true
     }
 
+    // 严格零脑补：允许创建仅含部分字段（如仅改 GPU / 仅改 RAM）的精简模板，不自动补填任何未填项
     pub fn upsert_template(&mut self, mut tpl: DeviceTemplate) -> bool {
-        if !is_safe_token(&tpl.id) || tpl.model.is_empty() {
+        if !is_safe_token(&tpl.id) {
             return false;
         }
-        if tpl.manufacturer.is_empty() {
-            tpl.manufacturer = tpl.brand.clone();
+        if tpl.name.trim().is_empty() {
+            tpl.name = tpl.id.clone();
         }
-        if tpl.product.is_empty() {
-            tpl.product = tpl.device.clone();
-        }
-        if tpl.display_id.is_empty() {
-            tpl.display_id = format!("{} release-keys", tpl.build_id);
-        }
-        if tpl.incremental.is_empty() {
-            tpl.incremental = tpl.build_id.clone();
-        }
-        if sanitize_refresh_rate(tpl.max_refresh_rate) == 0 {
-            tpl.max_refresh_rate = 120;
-        }
-        tpl.normalize_vulkan_fields();
+        tpl.max_refresh_rate = sanitize_refresh_rate(tpl.max_refresh_rate);
         self.templates.insert(tpl.id.clone(), tpl);
         self.save_all_and_compile()
     }
@@ -420,9 +425,7 @@ impl StoreEngine {
 
     fn deserialize_tpl(raw: &str) -> Option<DeviceTemplate> {
         if raw.trim_start().starts_with('{') {
-            let mut t = serde_json::from_str::<DeviceTemplate>(raw).ok()?;
-            t.normalize_vulkan_fields();
-            return Some(t);
+            return serde_json::from_str::<DeviceTemplate>(raw).ok();
         }
         let mut map = serde_json::Map::new();
         let mut custom = Vec::new();
@@ -442,9 +445,7 @@ impl StoreEngine {
             }
         }
         map.insert("CUSTOM_PROPS".into(), serde_json::Value::String(custom.join("\n")));
-        let mut t: DeviceTemplate = serde_json::from_value(serde_json::Value::Object(map)).ok()?;
-        t.normalize_vulkan_fields();
-        Some(t)
+        serde_json::from_value::<DeviceTemplate>(serde_json::Value::Object(map)).ok()
     }
 
     fn seed_flagship_presets(&mut self) {
@@ -496,6 +497,7 @@ impl StoreEngine {
                 kernel_release: "6.6.30-android15-8-g94b8f12ab4c1".into(),
                 kernel_version: "#1 SMP PREEMPT Fri Nov 15 12:00:00 UTC 2025".into(),
                 custom_props: "ro.miui.ui.version.code=15\nro.miui.ui.version.name=V816\nro.product.marketname=Xiaomi 15 Pro".into(),
+                ..DeviceTemplate::default()
             },
             DeviceTemplate {
                 id: "rog_9_pro".into(),
@@ -544,6 +546,7 @@ impl StoreEngine {
                 kernel_release: "6.6.30-android15-8-rog9".into(),
                 kernel_version: "#1 SMP PREEMPT Mon Jan 20 08:30:00 UTC 2025".into(),
                 custom_props: "ro.product.asus.series=ROG Phone 9\nro.vendor.asus.gaming=1".into(),
+                ..DeviceTemplate::default()
             },
             DeviceTemplate {
                 id: "redmagic_10_pro".into(),
@@ -592,6 +595,7 @@ impl StoreEngine {
                 kernel_release: "6.6.30-android15-8-redmagic".into(),
                 kernel_version: "#1 SMP PREEMPT Fri Jan 10 21:35:12 CST 2025".into(),
                 custom_props: "ro.product.marketname=红魔 10 Pro+".into(),
+                ..DeviceTemplate::default()
             },
             DeviceTemplate {
                 id: "vivo_x200_pro".into(),
@@ -640,6 +644,7 @@ impl StoreEngine {
                 kernel_release: "6.6.30-android15-8-mt6991".into(),
                 kernel_version: "#1 SMP PREEMPT Wed Nov 20 15:12:00 CST 2024".into(),
                 custom_props: "ro.vivo.os.build.display.id=OriginOS 5\nro.vivo.market.name=vivo X200 Pro".into(),
+                ..DeviceTemplate::default()
             },
         ];
 
