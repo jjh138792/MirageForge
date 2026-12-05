@@ -23,6 +23,7 @@
 #include "zygisk.hpp"
 #include "mirage_config.hpp"
 #include "mirage_logger.hpp"
+#include "process_scope_engine.hpp"
 #include "companion_uds_client.hpp"
 #include "jvm_art_engine.hpp"
 #include "fd_cloak_tracker.hpp"
@@ -78,7 +79,7 @@ public:
             return;
         }
 
-        if (args->uid < 10000 && args->uid != 2000) {
+        if (!is_eligible_app_uid(static_cast<int32_t>(args->uid))) {
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
@@ -105,9 +106,12 @@ public:
             return;
         }
 
-        write_str(fd, pkg_name);
         int32_t app_pid = static_cast<int32_t>(getpid());
+        int32_t app_uid = static_cast<int32_t>(args->uid);
+        write_str(fd, pkg_name);
+        write_str(fd, full_proc_name);
         write_full(fd, &app_pid, sizeof(app_pid));
+        write_full(fd, &app_uid, sizeof(app_uid));
 
         uint8_t hit = 0;
         if (!read_full(fd, &hit, sizeof(hit)) || !hit) {
@@ -231,7 +235,6 @@ public:
 
         write_full(fd, &has_pre_status, sizeof(has_pre_status));
         write_full(fd, &req_chan_mask, sizeof(req_chan_mask));
-        write_str(fd, proc_name_);
         write_str(fd, g_cfg.build.enabled ? prop_mode_to_str(g_cfg.build.prop_mode) : "off");
         write_str(fd, g_cfg.build.enabled ? prop_mode_to_str(g_cfg.build.effective_prop_mode) : "off");
         write_full(fd, &final_prop_verified_, sizeof(final_prop_verified_));
@@ -363,7 +366,6 @@ public:
             close(phase2_vfs_fd_);
             phase2_vfs_fd_ = -1;
         } else if (g_probe_log_fd >= 0) {
-            // 未走 Phase 2 VFS 但开启了探针：经日志管道上报精确的 Stage 4 / 5 / 6
             emit_flight_event_pipe(
                 "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
                 "elf_boundary",
@@ -544,7 +546,7 @@ private:
 };
 
 // ============================================================================
-// Root Companion 桥接层（UDS 飞行记录仪 6 阶段账本 + 批量事件转发 + 磁盘兜底）
+// Root Companion 桥接层（UDS 飞行记录仪 6 阶段账本 + Per-Process 前置裁决 + 磁盘兜底）
 // ============================================================================
 static std::mutex g_file_write_mtx;
 static std::mutex g_companion_cache_mtx;
@@ -621,7 +623,6 @@ static void push_flight_events_as_root(const std::vector<std::string> &event_jso
         return;
     }
 
-    // 守护未就绪时无缝降级直接追加至 flight_log.jsonl
     std::lock_guard<std::mutex> lock(g_file_write_mtx);
     mkdir(DATA_ROOT_DIR, 0700);
     FILE *fp = std::fopen(FLIGHT_LOG_PATH, "a");
@@ -944,7 +945,6 @@ static void *companion_post_vfs_thread(void *arg) {
         std::vector<std::string> post_events;
         post_events.reserve(4);
 
-        // Stage 3: VFS MountNS 审计
         post_events.push_back(build_flight_event_json(
             ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
             "3_vfs_mountns",
@@ -956,7 +956,6 @@ static void *companion_post_vfs_thread(void *arg) {
             "mounted=" + std::to_string(final_mounted) + "/" + std::to_string(final_req) +
                 " live=" + std::to_string(vfs_sum.live_nodes) + " " + vfs_sum.diag));
 
-        // Stage 4: GOT / PLT 审计
         post_events.push_back(build_flight_event_json(
             ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
             "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
@@ -967,7 +966,6 @@ static void *companion_post_vfs_thread(void *arg) {
                 " file_io_plt=" + std::string(vfs_ok ? "0" : "1") +
                 " gpu_mode=" + ctx->gpu_mode_str));
 
-        // Stage 5: Java / Binder 审计
         post_events.push_back(build_flight_event_json(
             ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
             "5_java_binder", "OK", "JVM_ART", "java_hooks",
@@ -977,7 +975,6 @@ static void *companion_post_vfs_thread(void *arg) {
                 " binder_mem=" + std::string((java_flags & kJavaBitMem) ? "1" : "0") +
                 " display=" + std::string((java_flags & kJavaBitDisplay) ? "1" : "0")));
 
-        // Stage 6: 驻留裁决与耗时汇总
         post_events.push_back(build_flight_event_json(
             ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
             "6_verdict",
@@ -1066,8 +1063,12 @@ static CompanionCache g_companion_cache;
 
 static void companion_handler(int fd) {
     std::string pkg_name = read_str(fd);
+    std::string proc_name = read_str(fd);
     int32_t app_pid = 0;
+    int32_t app_uid = 0;
     read_full(fd, &app_pid, sizeof(app_pid));
+    read_full(fd, &app_uid, sizeof(app_uid));
+    if (proc_name.empty()) proc_name = pkg_name;
 
     if (pkg_name.empty()) {
         uint8_t zero = 0;
@@ -1119,6 +1120,35 @@ static void companion_handler(int fd) {
         return;
     }
 
+    // Per-Process 进程级隔离前置裁决：未命中则直接返回 0 让 App 侧立即 DLCLOSE，0 改动不覆写主进程状态
+    std::string proc_scope = entries.count("META:PROCESS_SCOPE") ? entries.at("META:PROCESS_SCOPE") : "smart";
+    std::string proc_rules = entries.count("META:PROCESS_RULES") ? entries.at("META:PROCESS_RULES") : "";
+    ProcessMatchVerdict proc_verdict = evaluate_process_scope(
+        pkg_name, proc_name, app_uid, proc_scope, proc_rules);
+
+    if (!proc_verdict.allow) {
+        int64_t now_ms = flight_now_epoch_ms();
+        std::string sid = make_session_id(app_pid, now_ms);
+        std::vector<std::string> skip_events;
+        skip_events.reserve(2);
+        skip_events.push_back(build_flight_event_json(
+            now_ms, 0, sid, app_pid, pkg_name, proc_name,
+            "1_config", "INFO", "PROCESS_SCOPE", "evaluate",
+            proc_name, "PROCESS_SKIPPED", 0,
+            "scope=" + proc_scope + " uid=" + std::to_string(app_uid) +
+                " reason=" + proc_verdict.reason));
+        skip_events.push_back(build_flight_event_json(
+            now_ms, 0, sid, app_pid, pkg_name, proc_name,
+            "6_verdict", "OK", "VERDICT", "residence_check",
+            proc_name, "ZERO_RESIDENCE", 0,
+            "total_ms=0 blockers=NONE skipped_by=" + proc_verdict.reason));
+        push_flight_events_as_root(skip_events);
+
+        uint8_t zero = 0;
+        write_full(fd, &zero, sizeof(zero));
+        return;
+    }
+
     uint8_t one = 1;
     write_full(fd, &one, sizeof(one));
     write_str(fd, version_snapshot);
@@ -1140,8 +1170,6 @@ static void companion_handler(int fd) {
 
     uint8_t req_chan_mask = 0;
     read_full(fd, &req_chan_mask, sizeof(req_chan_mask));
-    std::string proc_name = read_str(fd);
-    if (proc_name.empty()) proc_name = pkg_name;
 
     RuntimeStatusRecord st{};
     st.timestamp = static_cast<int64_t>(std::time(nullptr));
@@ -1174,7 +1202,6 @@ static void companion_handler(int fd) {
     int64_t start_mono = flight_monotonic_ms();
     std::string sid = make_session_id(app_pid, now_ms);
 
-    // 写入飞行记录仪 Stage 1 & Stage 2（若不走 Phase 2 且无探针，顺带收口 Stage 3~6）
     std::vector<std::string> pre_events;
     pre_events.reserve(6);
 
@@ -1186,6 +1213,7 @@ static void companion_handler(int fd) {
         0,
         "ver=" + version_snapshot + " gpu=" + gpu + "(" + gpu_mode + ")" +
             " ram=" + std::to_string(ram_gb) + "GB prop=" + st.prop_req +
+            " scope=" + proc_scope + "(" + proc_verdict.reason + ")" +
             " vfs_ns=" + std::string(want_vfs_ns ? "1" : "0") +
             " probe=" + std::string(probe_on ? "1" : "0")));
 
@@ -1251,6 +1279,7 @@ static void companion_handler(int fd) {
                 "_Attached => " + model + " | " + gpu +
                 " | prop=" + st.prop_eff + "(" + std::to_string(st.prop_verified) +
                 ",+" + std::to_string(st.prop_inserted) + ")" +
+                " | scope=" + proc_scope + "(" + proc_verdict.reason + ")" +
                 " | zero_res=" + std::string(st.zero_residence ? "1" : "0") +
                 " | ipc=" + std::string(uds_ok ? "uds" : "disk") +
                 " @@ zygisk::preAppSpecialize(pid=" + std::to_string(app_pid) + ")"

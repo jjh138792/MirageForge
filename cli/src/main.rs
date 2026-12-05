@@ -389,17 +389,19 @@ fn main() {
                         .map(|t| t.name.as_str())
                         .unwrap_or(&r.tpl_id);
                     println!(
-                        "  * {} -> [{} | Build:{}({}) GL:{} HDR:{} CPU:{} Mem:{} Nodes:{} MountNS:{} Probe:{} SDK:{} FPS:{}Hz]",
+                        "  * {} -> [{} | Build:{}({}) GL:{}({}) HDR:{} CPU:{} Mem:{} Nodes:{} MountNS:{} Proc:{} Probe:{} SDK:{} FPS:{}Hz]",
                         r.pkg_name,
                         m_name,
                         r.build as u8,
                         r.prop_mode,
                         r.gl as u8,
+                        r.gpu_mode,
                         r.hdr_spoof as u8,
                         r.cpu as u8,
                         r.mem as u8,
                         r.vfs_nodes as u8,
                         r.mount_ns as u8,
+                        r.process_scope,
                         r.probe as u8,
                         r.sdk_spoof as u8,
                         r.refresh_rate
@@ -633,6 +635,18 @@ fn main() {
                     "hook".into()
                 };
 
+                let gpu_mode = sanitize_gpu_mode(get_opt(&args, "--gpu-mode", "safe"));
+                let process_scope =
+                    sanitize_process_scope(get_opt(&args, "--process-scope", "smart"));
+                let process_rules = if let Some(b64) = find_opt(&args, "--process-rules-b64") {
+                    base64_url_decode(b64)
+                        .and_then(|bytes| String::from_utf8(bytes).ok())
+                        .map(|s| sanitize_process_rules(&s))
+                        .unwrap_or_default()
+                } else {
+                    sanitize_process_rules(get_opt(&args, "--process-rules", ""))
+                };
+
                 let mut overrides = find_opt(&args, "--overrides-b64")
                     .and_then(base64_url_decode)
                     .and_then(|bytes| serde_json::from_slice::<AppOverrides>(&bytes).ok())
@@ -660,6 +674,7 @@ fn main() {
                     prop_mode,
                     cow_prop: false,
                     gl: parse_bool_val(get_opt(&args, "--gl", "1")),
+                    gpu_mode,
                     vfs: cpu || mem || vfs_nodes,
                     cpu,
                     mem,
@@ -669,6 +684,8 @@ fn main() {
                     hdr_spoof: parse_bool_val(get_opt(&args, "--hdr", "0")),
                     refresh_rate: sanitize_refresh_rate(fps_str.parse::<i32>().unwrap_or(0)),
                     mount_ns: parse_bool_val(mount_ns_str),
+                    process_scope,
+                    process_rules,
                     overrides,
                 };
                 route.normalize();

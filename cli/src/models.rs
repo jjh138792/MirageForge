@@ -106,6 +106,38 @@ pub fn sanitize_prop_mode(raw: &str) -> String {
     }
 }
 
+pub fn sanitize_gpu_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "full" => "full".into(),
+        _ => "safe".into(),
+    }
+}
+
+pub fn sanitize_process_scope(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "main_only" | "main" => "main_only".into(),
+        "all" => "all".into(),
+        "custom" => "custom".into(),
+        _ => "smart".into(),
+    }
+}
+
+pub fn sanitize_process_rules(raw: &str) -> String {
+    let mut cleaned = Vec::new();
+    for tok in raw.split(|c: char| c == ',' || c == ';' || c == '\n' || c == '\r') {
+        let t = tok.trim();
+        if t.is_empty() || t.len() > 96 {
+            continue;
+        }
+        if t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | ':' | '.' | '_' | '*'))
+        {
+            cleaned.push(t.to_string());
+        }
+    }
+    cleaned.join(",")
+}
+
 fn default_hardware() -> String { "qcom".into() }
 fn default_bootloader() -> String { "unknown".into() }
 fn default_soc_man() -> String { "Qualcomm".into() }
@@ -136,6 +168,8 @@ fn default_kernel_rel() -> String { "6.6.30-android15-8-g94b8f12ab4c1".into() }
 fn default_kernel_ver() -> String { "#1 SMP PREEMPT Fri Nov 15 12:00:00 UTC 2025".into() }
 fn default_true() -> bool { true }
 fn default_prop_mode_cow() -> String { "cow".into() }
+fn default_gpu_mode_safe() -> String { "safe".into() }
+fn default_process_scope_smart() -> String { "smart".into() }
 fn default_one_u32() -> u32 { 1 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,6 +398,8 @@ struct AppRouteDe {
     cow_prop: bool,
     #[serde(default = "default_true")]
     gl: bool,
+    #[serde(rename = "gpuMode", default)]
+    gpu_mode: Option<String>,
     #[serde(default = "default_true")]
     vfs: bool,
     #[serde(default)]
@@ -382,6 +418,10 @@ struct AppRouteDe {
     refresh_rate: i32,
     #[serde(rename = "mountNs", alias = "seccomp", default)]
     mount_ns: bool,
+    #[serde(rename = "processScope", default)]
+    process_scope: Option<String>,
+    #[serde(rename = "processRules", default)]
+    process_rules: String,
     #[serde(default)]
     overrides: AppOverrides,
 }
@@ -399,6 +439,8 @@ pub struct AppRoute {
     #[serde(rename = "cowProp")]
     pub cow_prop: bool,
     pub gl: bool,
+    #[serde(rename = "gpuMode")]
+    pub gpu_mode: String, // "safe" | "full"
     pub vfs: bool,
     pub cpu: bool,
     pub mem: bool,
@@ -413,6 +455,10 @@ pub struct AppRoute {
     pub refresh_rate: i32,
     #[serde(rename = "mountNs")]
     pub mount_ns: bool,
+    #[serde(rename = "processScope")]
+    pub process_scope: String, // "smart" | "main_only" | "all" | "custom"
+    #[serde(rename = "processRules", default, skip_serializing_if = "String::is_empty")]
+    pub process_rules: String,
     #[serde(default, skip_serializing_if = "AppOverrides::is_empty")]
     pub overrides: AppOverrides,
 }
@@ -433,6 +479,16 @@ impl From<AppRouteDe> for AppRoute {
                 }
             }
         };
+        let gpu_mode = raw
+            .gpu_mode
+            .as_deref()
+            .map(sanitize_gpu_mode)
+            .unwrap_or_else(default_gpu_mode_safe);
+        let process_scope = raw
+            .process_scope
+            .as_deref()
+            .map(sanitize_process_scope)
+            .unwrap_or_else(default_process_scope_smart);
 
         let mut route = Self {
             pkg_name: String::new(),
@@ -441,6 +497,7 @@ impl From<AppRouteDe> for AppRoute {
             prop_mode: resolved_mode,
             cow_prop: false,
             gl: raw.gl,
+            gpu_mode,
             vfs,
             cpu,
             mem,
@@ -450,6 +507,8 @@ impl From<AppRouteDe> for AppRoute {
             hdr_spoof: raw.hdr_spoof,
             refresh_rate: sanitize_refresh_rate(raw.refresh_rate),
             mount_ns: raw.mount_ns,
+            process_scope,
+            process_rules: raw.process_rules,
             overrides: raw.overrides,
         };
         route.normalize();
@@ -465,6 +524,10 @@ impl AppRoute {
             self.sdk_spoof = false;
         }
         self.cow_prop = self.build && self.prop_mode == "cow";
+        self.gpu_mode = sanitize_gpu_mode(&self.gpu_mode);
+        if !self.gl {
+            self.gpu_mode = "safe".into();
+        }
         self.vfs = self.cpu || self.mem || self.vfs_nodes;
         if !self.vfs {
             self.mount_ns = false;
@@ -475,6 +538,8 @@ impl AppRoute {
         } else {
             self.refresh_rate = sanitize_refresh_rate(self.refresh_rate);
         }
+        self.process_scope = sanitize_process_scope(&self.process_scope);
+        self.process_rules = sanitize_process_rules(&self.process_rules);
         self.overrides.normalize();
     }
 
@@ -503,6 +568,8 @@ pub struct AutoSpoofConfig {
     pub prop_mode: String,
     #[serde(default = "default_true")]
     pub gl: bool,
+    #[serde(rename = "gpuMode", default = "default_gpu_mode_safe")]
+    pub gpu_mode: String,
     #[serde(default = "default_true")]
     pub cpu: bool,
     #[serde(default = "default_true")]
@@ -515,6 +582,8 @@ pub struct AutoSpoofConfig {
     pub hdr_spoof: bool,
     #[serde(rename = "refreshRate", default, deserialize_with = "de_i32_flex")]
     pub refresh_rate: i32,
+    #[serde(rename = "processScope", default = "default_process_scope_smart")]
+    pub process_scope: String,
     #[serde(rename = "excludePackages", default)]
     pub exclude_packages: Vec<String>,
 }
@@ -527,12 +596,14 @@ impl Default for AutoSpoofConfig {
             build: true,
             prop_mode: "cow".into(),
             gl: true,
+            gpu_mode: "safe".into(),
             cpu: true,
             mem: true,
             vfs_nodes: true,
             mount_ns: false,
             hdr_spoof: false,
             refresh_rate: 0,
+            process_scope: "smart".into(),
             exclude_packages: Vec::new(),
         }
     }
@@ -544,11 +615,16 @@ impl AutoSpoofConfig {
         if !self.build {
             self.prop_mode = "hook".into();
         }
+        self.gpu_mode = sanitize_gpu_mode(&self.gpu_mode);
+        if !self.gl {
+            self.gpu_mode = "safe".into();
+        }
         let any_vfs = self.cpu || self.mem || self.vfs_nodes;
         if !any_vfs {
             self.mount_ns = false;
         }
         self.refresh_rate = sanitize_refresh_rate(self.refresh_rate);
+        self.process_scope = sanitize_process_scope(&self.process_scope);
         self.exclude_packages = self
             .exclude_packages
             .iter()
@@ -567,6 +643,7 @@ impl AutoSpoofConfig {
             prop_mode: self.prop_mode.clone(),
             cow_prop: false,
             gl: self.gl,
+            gpu_mode: self.gpu_mode.clone(),
             vfs: self.cpu || self.mem || self.vfs_nodes,
             cpu: self.cpu,
             mem: self.mem,
@@ -576,6 +653,8 @@ impl AutoSpoofConfig {
             hdr_spoof: self.hdr_spoof,
             refresh_rate: self.refresh_rate,
             mount_ns: self.mount_ns,
+            process_scope: self.process_scope.clone(),
+            process_rules: String::new(),
             overrides: AppOverrides::default(),
         };
         r.normalize();

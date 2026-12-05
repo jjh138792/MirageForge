@@ -7,6 +7,8 @@ export type AccentTheme = 'violet' | 'cyan' | 'emerald' | 'rose' | 'amber';
 export type DockStyle = 'floating' | 'docked';
 export type RefractionLevel = 'standard' | 'vivid' | 'off';
 export type PropSpoofMode = 'hook' | 'cow' | 'mount_ns';
+export type GpuSpoofMode = 'safe' | 'full';
+export type ProcessScope = 'smart' | 'main_only' | 'all' | 'custom';
 
 export type RootManagerKind = 'auto' | 'ksu' | 'apatch' | 'magisk';
 export type OtaMirrorMode = 'auto' | 'ghfast' | 'ghproxy' | 'direct';
@@ -93,6 +95,7 @@ export interface AppRoute {
   /** 兼容衍生位：build && propMode === 'cow' */
   cowProp: boolean;
   gl: boolean;
+  gpuMode: GpuSpoofMode;
   vfs: boolean;
   cpu: boolean;
   mem: boolean;
@@ -102,6 +105,8 @@ export interface AppRoute {
   hdrSpoof: boolean;
   refreshRate: number;
   mountNs: boolean;
+  processScope: ProcessScope;
+  processRules?: string;
   overrides?: AppOverrides;
 }
 
@@ -111,12 +116,14 @@ export interface AutoSpoofConfig {
   build: boolean;
   propMode: PropSpoofMode;
   gl: boolean;
+  gpuMode: GpuSpoofMode;
   cpu: boolean;
   mem: boolean;
   vfsNodes: boolean;
   mountNs: boolean;
   hdrSpoof: boolean;
   refreshRate: number;
+  processScope: ProcessScope;
   excludePackages: string[];
 }
 
@@ -235,6 +242,32 @@ export function sanitizePropMode(raw: unknown): PropSpoofMode {
   return 'hook';
 }
 
+export function sanitizeGpuMode(raw: unknown): GpuSpoofMode {
+  const s = String(raw || '').trim().toLowerCase();
+  return s === 'full' ? 'full' : 'safe';
+}
+
+export function sanitizeProcessScope(raw: unknown): ProcessScope {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'main_only' || s === 'main') return 'main_only';
+  if (s === 'all') return 'all';
+  if (s === 'custom') return 'custom';
+  return 'smart';
+}
+
+export function sanitizeProcessRules(raw: unknown): string {
+  const str = String(raw || '');
+  const cleaned: string[] = [];
+  for (const tok of str.split(/[,;\r\n]+/)) {
+    const t = tok.trim();
+    if (!t || t.length > 96) continue;
+    if (/^[a-zA-Z0-9+\-:._*]+$/.test(t)) {
+      cleaned.push(t);
+    }
+  }
+  return cleaned.join(',');
+}
+
 export function normalizeAppOverrides(raw?: Partial<AppOverrides> | null): AppOverrides {
   if (!raw) return {};
   const out: AppOverrides = {};
@@ -265,12 +298,14 @@ export function createDefaultAutoSpoof(): AutoSpoofConfig {
     build: true,
     propMode: 'cow',
     gl: true,
+    gpuMode: 'safe',
     cpu: true,
     mem: true,
     vfsNodes: true,
     mountNs: false,
     hdrSpoof: false,
     refreshRate: 0,
+    processScope: 'smart',
     excludePackages: [],
   };
 }

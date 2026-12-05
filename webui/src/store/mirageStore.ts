@@ -41,6 +41,8 @@ import {
 import {
   createDefaultAutoSpoof,
   isAppOverridesEmpty,
+  sanitizeGpuMode,
+  sanitizeProcessScope,
   sanitizePropMode,
   sanitizeRefreshRate,
   type AppRoute,
@@ -885,6 +887,7 @@ function normalizeAutoSpoofConfig(raw?: Partial<AutoSpoofConfig> | null): AutoSp
   const def = createDefaultAutoSpoof();
   if (!raw) return def;
   const build = raw.build !== false;
+  const gl = raw.gl !== false;
   const cpu = raw.cpu !== false;
   const mem = raw.mem !== false;
   const vfsNodes = raw.vfsNodes !== false;
@@ -898,19 +901,21 @@ function normalizeAutoSpoofConfig(raw?: Partial<AutoSpoofConfig> | null): AutoSp
     tplId: String(raw.tplId || ''),
     build,
     propMode: build ? sanitizePropMode(raw.propMode || 'cow') : 'hook',
-    gl: raw.gl !== false,
+    gl,
+    gpuMode: gl ? sanitizeGpuMode(raw.gpuMode || 'safe') : 'safe',
     cpu,
     mem,
     vfsNodes,
     mountNs: Boolean(raw.mountNs) && anyVfs,
-    hdrSpoof: Boolean(raw.hdrSpoof) && (build || raw.gl !== false),
+    hdrSpoof: Boolean(raw.hdrSpoof) && (build || gl),
     refreshRate: sanitizeRefreshRate(raw.refreshRate),
+    processScope: sanitizeProcessScope(raw.processScope || 'smart'),
     excludePackages: excludes,
   };
 }
 
 async function flushStateZeroFork() {
-  const rLines = [`# MirageForge v${mirageStore.version} Routes Table (v3 16-col)`];
+  const rLines = [`# MirageForge v${mirageStore.version} Routes Table (v4 19-col)`];
   for (const [pkg, rawR] of Object.entries(mirageStore.appRoutes)) {
     const r = normalizeAppRoute(rawR);
     const tpl = mirageStore.templates[r.tplId];
@@ -925,8 +930,9 @@ async function flushStateZeroFork() {
     const ovrB64 = !isAppOverridesEmpty(r.overrides)
       ? encodeBase64Url(JSON.stringify(r.overrides))
       : '';
+    const rulesB64 = r.processRules ? encodeBase64Url(r.processRules) : '';
     rLines.push(
-      `${pkg}|${r.tplId}|${r.build ? 1 : 0}|${r.gl ? 1 : 0}|${r.vfs ? 1 : 0}|${r.probe ? 1 : 0}|${r.sdkSpoof ? 1 : 0}|${r.refreshRate}|${r.mountNs ? 1 : 0}|${r.cowProp ? 1 : 0}|${r.cpu ? 1 : 0}|${r.mem ? 1 : 0}|${r.vfsNodes ? 1 : 0}|${r.propMode}|${r.hdrSpoof ? 1 : 0}|${ovrB64}`
+      `${pkg}|${r.tplId}|${r.build ? 1 : 0}|${r.gl ? 1 : 0}|${r.vfs ? 1 : 0}|${r.probe ? 1 : 0}|${r.sdkSpoof ? 1 : 0}|${r.refreshRate}|${r.mountNs ? 1 : 0}|${r.cowProp ? 1 : 0}|${r.cpu ? 1 : 0}|${r.mem ? 1 : 0}|${r.vfsNodes ? 1 : 0}|${r.propMode}|${r.hdrSpoof ? 1 : 0}|${ovrB64}|${r.gpuMode}|${r.processScope}|${rulesB64}`
     );
   }
   await writeFileZeroFork(ROUTES_DB_FILE, rLines.join('\n') + '\n');
@@ -1028,7 +1034,7 @@ export async function ensureWatcherRunningViaCli() {
     mirageStore.watcherStatus = { running: true, pid: 1024 };
     return;
   }
-  await execRootShell(`( nohup "${CLI_BIN}" watch-installs </dev/null >/dev/null 2>&1 & )`);
+  await execRootShell(`( nohup "${CLI_BIN}" daemon </dev/null >/dev/null 2>&1 & )`);
   await new Promise((r) => setTimeout(r, 320));
   await refreshWatcherStatus();
 }
@@ -1083,8 +1089,8 @@ export async function syncStateFromRustCli() {
           mirageStore.autoSpoof = normalizeAutoSpoofConfig(data.autoSpoof);
         }
         if (!mirageStore.version || mirageStore.version === '...') {
-          mirageStore.version = data.version || '1.3.0';
-          mirageStore.versionCode = data.versionCode || 130;
+          mirageStore.version = data.version || '1.4.0';
+          mirageStore.versionCode = data.versionCode || 140;
         }
         const rawAuto = await readFileZeroFork(AUTO_SPOOF_JSON_FILE);
         if (rawAuto.trim()) {
@@ -1103,8 +1109,8 @@ export async function syncStateFromRustCli() {
     try {
       const data = JSON.parse(res.stdout);
       if (!mirageStore.version || mirageStore.version === '...') {
-        mirageStore.version = data.version || '1.3.0';
-        mirageStore.versionCode = data.versionCode || 130;
+        mirageStore.version = data.version || '1.4.0';
+        mirageStore.versionCode = data.versionCode || 140;
       }
       mirageStore.templates = normalizeLoadedTemplates(data.templates);
       mirageStore.appRoutes = normalizeLoadedRoutes(data.appRoutes);
@@ -1218,12 +1224,14 @@ export async function updateAppRouteViaCli(
     const ovrB64 = !isAppOverridesEmpty(nr.overrides)
       ? encodeBase64Url(JSON.stringify(nr.overrides))
       : '';
+    const rulesB64 = nr.processRules ? encodeBase64Url(nr.processRules) : '';
     const cmd = [
       `"${CLI_BIN}" route set "${pkg}" "${nr.tplId}"`,
       `--build ${nr.build ? 1 : 0}`,
       `--prop-mode ${nr.propMode}`,
       `--cow-prop ${nr.cowProp ? 1 : 0}`,
       `--gl ${nr.gl ? 1 : 0}`,
+      `--gpu-mode ${nr.gpuMode}`,
       `--hdr ${nr.hdrSpoof ? 1 : 0}`,
       `--vfs ${nr.vfs ? 1 : 0}`,
       `--cpu ${nr.cpu ? 1 : 0}`,
@@ -1233,6 +1241,8 @@ export async function updateAppRouteViaCli(
       `--sdk ${nr.sdkSpoof ? 1 : 0}`,
       `--fps ${nr.refreshRate}`,
       `--mount-ns ${nr.mountNs ? 1 : 0}`,
+      `--process-scope ${nr.processScope}`,
+      rulesB64 ? `--process-rules-b64 "${rulesB64}"` : '',
       ovrB64 ? `--overrides-b64 "${ovrB64}"` : '',
       shouldRestart ? '--restart' : '',
     ]

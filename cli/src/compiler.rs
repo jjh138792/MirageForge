@@ -2,14 +2,17 @@
 // Copyright (c) 2025-2026 jjh138792
 // MirageForge: https://github.com/jjh138792/MirageForge
 
-use crate::models::{sanitize_prop_mode, sanitize_refresh_rate, AppRoute, DeviceTemplate};
+use crate::models::{
+    sanitize_gpu_mode, sanitize_process_rules, sanitize_process_scope, sanitize_prop_mode,
+    sanitize_refresh_rate, AppRoute, DeviceTemplate,
+};
 
 pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
     let mut normalized = tpl.clone();
     normalized.normalize_vulkan_fields();
     let tpl = &normalized;
 
-    let mut lines: Vec<String> = Vec::with_capacity(160);
+    let mut lines: Vec<String> = Vec::with_capacity(168);
 
     let push_kv = |out: &mut Vec<String>, k: &str, v: &str| {
         if !k.is_empty() && !v.is_empty() {
@@ -22,11 +25,19 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
     } else {
         "hook".into()
     };
+    let gpu_mode = if route.gl {
+        sanitize_gpu_mode(&route.gpu_mode)
+    } else {
+        "safe".into()
+    };
+    let process_scope = sanitize_process_scope(&route.process_scope);
+    let process_rules = sanitize_process_rules(&route.process_rules);
+
     let any_vfs = route.cpu || route.mem || route.vfs_nodes;
     let effective_fps = sanitize_refresh_rate(route.refresh_rate);
     let enable_hdr = (route.build || route.gl) && route.hdr_spoof;
 
-    // 1. 模块级总控元数据（严格零改动门控 + 三引擎属性模式声明）
+    // 1. 模块级总控元数据（严格零改动门控 + 三引擎属性 + 双模式 GPU + Per-Process 隔离）
     push_kv(&mut lines, "META:ENABLE_BUILD", if route.build { "1" } else { "0" });
     push_kv(&mut lines, "META:PROP_MODE", &prop_mode);
     push_kv(
@@ -35,6 +46,9 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         if route.build && prop_mode == "cow" { "1" } else { "0" },
     );
     push_kv(&mut lines, "META:ENABLE_GL", if route.gl { "1" } else { "0" });
+    if route.gl {
+        push_kv(&mut lines, "META:GPU_MODE", &gpu_mode);
+    }
     push_kv(&mut lines, "META:ENABLE_HDR", if enable_hdr { "1" } else { "0" });
     push_kv(&mut lines, "META:ENABLE_VFS", if any_vfs { "1" } else { "0" });
     push_kv(&mut lines, "META:ENABLE_CPU", if route.cpu { "1" } else { "0" });
@@ -47,6 +61,10 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         "META:FORCE_SPOOF_SDK",
         if route.build && route.sdk_spoof { "1" } else { "0" },
     );
+    push_kv(&mut lines, "META:PROCESS_SCOPE", &process_scope);
+    if process_scope == "custom" && !process_rules.is_empty() {
+        push_kv(&mut lines, "META:PROCESS_RULES", &process_rules);
+    }
     if (route.build || route.gl) && effective_fps >= 90 {
         push_kv(&mut lines, "META:REFRESH_RATE", &effective_fps.to_string());
     }

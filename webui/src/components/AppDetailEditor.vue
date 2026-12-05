@@ -32,11 +32,14 @@ import {
   isRouteAnyEnabled,
   isAppOverridesEmpty,
   normalizeAppOverrides,
+  sanitizeProcessRules,
   sanitizeRefreshRate,
   updateAppRouteViaCli,
   refreshRuntimeStatus,
   forceStopApp,
   type AppRoute,
+  type GpuSpoofMode,
+  type ProcessScope,
   type PropSpoofMode,
 } from '../store/mirageStore';
 
@@ -52,18 +55,27 @@ const { t } = useI18n();
 const showAdvanced = ref(false);
 const showOverrides = ref(false);
 const showPropModeModal = ref(false);
+const showGpuModeModal = ref(false);
 const fpsPresets = [0, 90, 120, 144, 165];
 
 const overrideRamStr = ref('');
 const overrideCoresStr = ref('');
 const overrideCustomProps = ref('');
+const processRulesDraft = ref('');
 
-// 双击 / 长按手势状态（带滑动距离取消，避免上下滚动误触）
+// 系统属性行双击 / 长按手势状态
 let propLongPressTimer: ReturnType<typeof setTimeout> | null = null;
 let propLastTapTs = 0;
 let propPressTriggered = false;
 let propStartX = 0;
 let propStartY = 0;
+
+// GPU 行双击 / 长按手势状态
+let gpuLongPressTimer: ReturnType<typeof setTimeout> | null = null;
+let gpuLastTapTs = 0;
+let gpuPressTriggered = false;
+let gpuStartX = 0;
+let gpuStartY = 0;
 
 const currentRoute = computed<AppRoute | null>(() => {
   if (!props.app) return null;
@@ -116,17 +128,77 @@ const propModeOptions = computed<
   },
 ]);
 
+const gpuModeOptions: Array<{
+  key: GpuSpoofMode;
+  label: string;
+  short: string;
+  desc: string;
+  tag: string;
+}> = [
+  {
+    key: 'safe',
+    label: '安全兼容模式 (推荐)',
+    short: '安全兼容',
+    desc: '仅伪装 OpenGL/Vulkan 型号与驱动描述，向下钳位 API 版本并保留真实 PCI Vendor/Device ID，防止跨厂商游戏闪退',
+    tag: '防闪退',
+  },
+  {
+    key: 'full',
+    label: '全量标识模式',
+    short: '全量标识',
+    desc: '在应用边界额外覆写 Vulkan VendorID / DeviceID / DriverVersion 与 GLSL 版本（适合 DevCheck / AIDA64 等深度检测）',
+    tag: '完整 PCI ID',
+  },
+];
+
+const processScopeOptions: Array<{
+  key: ProcessScope;
+  label: string;
+  desc: string;
+}> = [
+  {
+    key: 'smart',
+    label: '智能隔离',
+    desc: '放行主进程与常规子进程，自动跳过 isolatedProcess（UID 90000+）与 WebView 沙盒进程，兼顾稳定与省电',
+  },
+  {
+    key: 'main_only',
+    label: '仅主进程',
+    desc: '仅当进程名与包名完全一致时生效，:push / :remote 等全部后台子进程保持绝对 0 改动',
+  },
+  {
+    key: 'all',
+    label: '全进程',
+    desc: '包含全部子进程与隔离进程在内统一生效（仅在极少数多进程联动检测场景下使用）',
+  },
+  {
+    key: 'custom',
+    label: '自定义规则',
+    desc: '按进程后缀精确放行(+)或排除(-)，逗号分隔，支持 main 与末尾通配符 *（例如 +:game, -:push, -:remote）',
+  },
+];
+
+const currentScopeDesc = computed(() => {
+  const sc = currentRoute.value?.processScope || 'smart';
+  return processScopeOptions.find((o) => o.key === sc)?.desc || '';
+});
+
 function propModeShortLabel(mode?: PropSpoofMode): string {
   if (mode === 'mount_ns') return 'MountNS';
   if (mode === 'cow') return '纯 COW';
   return 'Hook';
 }
 
-function syncOverrideDrafts() {
+function gpuModeShortLabel(mode?: GpuSpoofMode): string {
+  return mode === 'full' ? '全量标识' : '安全兼容';
+}
+
+function syncDrafts() {
   const ovr = currentRoute.value?.overrides;
   overrideRamStr.value = ovr?.ramGb ? String(ovr.ramGb) : '';
   overrideCoresStr.value = ovr?.cpuCores ? String(ovr.cpuCores) : '';
   overrideCustomProps.value = ovr?.customProps || '';
+  processRulesDraft.value = currentRoute.value?.processRules || '';
 }
 
 watch(
@@ -134,11 +206,18 @@ watch(
   () => {
     const r = currentRoute.value;
     showAdvanced.value = Boolean(
-      r && (r.probe || r.sdkSpoof || r.hdrSpoof || r.refreshRate >= 90 || r.mountNs)
+      r &&
+        (r.probe ||
+          r.sdkSpoof ||
+          r.hdrSpoof ||
+          r.refreshRate >= 90 ||
+          r.mountNs ||
+          r.processScope !== 'smart')
     );
     showOverrides.value = Boolean(r && !isAppOverridesEmpty(r.overrides));
     showPropModeModal.value = false;
-    syncOverrideDrafts();
+    showGpuModeModal.value = false;
+    syncDrafts();
     if (props.app) {
       refreshRuntimeStatus();
     }
@@ -147,16 +226,14 @@ watch(
 );
 
 watch(
-  () => currentRoute.value?.overrides,
-  () => syncOverrideDrafts(),
+  () => [currentRoute.value?.overrides, currentRoute.value?.processRules],
+  () => syncDrafts(),
   { deep: true }
 );
 
 onUnmounted(() => {
-  if (propLongPressTimer) {
-    clearTimeout(propLongPressTimer);
-    propLongPressTimer = null;
-  }
+  clearPropLongPress();
+  clearGpuLongPress();
 });
 
 async function handleTemplateSelect(tplId: string) {
@@ -178,6 +255,7 @@ async function handleTemplateSelect(tplId: string) {
         build: true,
         propMode: settingsStore.defaultPropMode,
         gl: true,
+        gpuMode: 'safe',
         vfs: true,
         cpu: true,
         mem: true,
@@ -187,6 +265,7 @@ async function handleTemplateSelect(tplId: string) {
         hdrSpoof: false,
         refreshRate: 0,
         mountNs: settingsStore.defaultMountNs,
+        processScope: 'smart',
       });
 
   await updateAppRouteViaCli(pkg, nextRoute, false);
@@ -204,6 +283,7 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       build: true,
       propMode: 'mount_ns',
       gl: false,
+      gpuMode: 'safe',
       cpu: true,
       mem: true,
       vfsNodes: true,
@@ -221,6 +301,7 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       build: true,
       propMode: 'cow',
       gl: true,
+      gpuMode: 'safe',
       cpu: true,
       mem: true,
       vfsNodes: true,
@@ -231,13 +312,14 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       refreshRate: targetHz,
     };
     showAdvanced.value = true;
-    showToast(`已应用「游戏高刷」预设（GPU + ${targetHz}Hz + HDR + 纯 COW）`);
+    showToast(`已应用「游戏高刷」预设（安全 GPU + ${targetHz}Hz + HDR + 纯 COW）`);
   } else {
     draft = {
       ...base,
       build: true,
       propMode: settingsStore.defaultPropMode,
       gl: true,
+      gpuMode: 'full',
       cpu: true,
       mem: true,
       vfsNodes: true,
@@ -247,7 +329,7 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       hdrSpoof: false,
       refreshRate: 0,
     };
-    showToast('已应用「全量伪装」预设');
+    showToast('已应用「全量伪装」预设（含完整 GPU 标识）');
   }
 
   await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
@@ -301,6 +383,44 @@ async function selectPropMode(mode: PropSpoofMode) {
   showToast(`系统属性引擎已切换为 ${propModeShortLabel(mode)}`);
 }
 
+async function selectGpuMode(mode: GpuSpoofMode) {
+  if (!props.app || !currentRoute.value) return;
+  triggerHaptic('medium');
+  const draft: AppRoute = {
+    ...currentRoute.value,
+    gl: true,
+    gpuMode: mode,
+  };
+  showGpuModeModal.value = false;
+  await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
+  showToast(`GPU 伪装模式已切换为 ${gpuModeShortLabel(mode)}`);
+}
+
+async function selectProcessScope(scope: ProcessScope) {
+  if (!props.app || !currentRoute.value) return;
+  triggerHaptic('light');
+  const draft: AppRoute = {
+    ...currentRoute.value,
+    processScope: scope,
+    processRules: scope === 'custom' ? sanitizeProcessRules(processRulesDraft.value) : currentRoute.value.processRules,
+  };
+  await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
+}
+
+async function saveProcessRules() {
+  if (!props.app || !currentRoute.value) return;
+  triggerHaptic('medium');
+  const clean = sanitizeProcessRules(processRulesDraft.value);
+  processRulesDraft.value = clean;
+  const draft: AppRoute = {
+    ...currentRoute.value,
+    processScope: 'custom',
+    processRules: clean,
+  };
+  await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
+  showToast(clean ? '已保存自定义进程过滤规则' : '已清空自定义规则（回退智能隔离）');
+}
+
 function clearPropLongPress() {
   if (propLongPressTimer) {
     clearTimeout(propLongPressTimer);
@@ -348,6 +468,55 @@ function onBuildRowPointerUp() {
 function onBuildRowPointerCancel() {
   clearPropLongPress();
   propPressTriggered = false;
+}
+
+function clearGpuLongPress() {
+  if (gpuLongPressTimer) {
+    clearTimeout(gpuLongPressTimer);
+    gpuLongPressTimer = null;
+  }
+}
+
+function onGpuRowPointerDown(e: PointerEvent) {
+  gpuPressTriggered = false;
+  gpuStartX = e.clientX;
+  gpuStartY = e.clientY;
+  clearGpuLongPress();
+  gpuLongPressTimer = setTimeout(() => {
+    gpuPressTriggered = true;
+    gpuLongPressTimer = null;
+    triggerHaptic('medium');
+    showGpuModeModal.value = true;
+  }, 420);
+}
+
+function onGpuRowPointerMove(e: PointerEvent) {
+  if (!gpuLongPressTimer) return;
+  if (Math.hypot(e.clientX - gpuStartX, e.clientY - gpuStartY) > 10) {
+    clearGpuLongPress();
+  }
+}
+
+function onGpuRowPointerUp() {
+  clearGpuLongPress();
+  if (gpuPressTriggered) {
+    gpuPressTriggered = false;
+    gpuLastTapTs = 0;
+    return;
+  }
+  const now = Date.now();
+  if (now - gpuLastTapTs < 320) {
+    gpuLastTapTs = 0;
+    triggerHaptic('medium');
+    showGpuModeModal.value = true;
+  } else {
+    gpuLastTapTs = now;
+  }
+}
+
+function onGpuRowPointerCancel() {
+  clearGpuLongPress();
+  gpuPressTriggered = false;
 }
 
 async function setRefreshRate(hz: number) {
@@ -495,7 +664,7 @@ function formatRuntimeTime(ts: number): string {
             </p>
           </div>
 
-          <!-- 最近一次真实生效状态卡（Companion 实测落盘） -->
+          <!-- 最近一次真实生效状态卡 -->
           <div v-if="currentRoute && currentRuntime" class="section-card runtime-card liquid-glass">
             <div class="sec-head">
               <div class="sec-title">
@@ -536,7 +705,7 @@ function formatRuntimeTime(ts: number): string {
             </div>
           </div>
 
-          <!-- 5 大核心细粒度开关（伪装系统属性内置三引擎模式徽章 + 双击/长按切换） -->
+          <!-- 5 大核心细粒度开关（系统属性与 GPU 均支持双击/长按切引擎模式） -->
           <div v-if="currentRoute" class="section-card liquid-glass" v-touch-glass>
             <div class="sec-head">
               <span class="sec-title-plain">伪装能力开关</span>
@@ -544,7 +713,7 @@ function formatRuntimeTime(ts: number): string {
             </div>
 
             <div class="toggle-stack">
-              <!-- 定制行：伪装系统属性（左开关控制启停，条目双击/长按切换 Hook / 纯 COW / MountNS） -->
+              <!-- 定制行 1：伪装系统属性（双击 / 长按切换 Hook / 纯 COW / MountNS） -->
               <div
                 class="prop-engine-row"
                 :class="{ active: currentRoute.build }"
@@ -588,17 +757,49 @@ function formatRuntimeTime(ts: number): string {
                 @update:model-value="(v) => updateSwitch('cpu', v)"
               />
 
-              <LeftToggleRow
-                :model-value="currentRoute.gl"
-                :title="t('apps.swGl')"
-                description="伪装 OpenGL ES 渲染器、Vulkan 设备与驱动属性及 MediaDrm"
-                @update:model-value="(v) => updateSwitch('gl', v)"
-              />
+              <!-- 定制行 2：伪装 GPU（双击 / 长按切换 安全兼容 / 全量标识，0 侵入驱动与 HWUI） -->
+              <div
+                class="prop-engine-row"
+                :class="{ active: currentRoute.gl }"
+                @pointerdown="onGpuRowPointerDown"
+                @pointermove="onGpuRowPointerMove"
+                @pointerup="onGpuRowPointerUp"
+                @pointercancel="onGpuRowPointerCancel"
+                @contextmenu.prevent
+              >
+                <div
+                  class="switch-hitbox tactile-press"
+                  @pointerdown.stop
+                  @pointerup.stop
+                  @click.stop="updateSwitch('gl', !currentRoute.gl)"
+                >
+                  <div class="mf-switch" :class="{ on: currentRoute.gl }">
+                    <div class="mf-switch-thumb"></div>
+                  </div>
+                </div>
+
+                <div class="prop-row-copy">
+                  <div class="prop-row-head">
+                    <span class="prop-row-title">{{ t('apps.swGl') }}</span>
+                    <span
+                      class="mode-pill"
+                      :class="[
+                        currentRoute.gl ? `gpu-${currentRoute.gpuMode}` : 'muted',
+                      ]"
+                    >
+                      {{ currentRoute.gl ? gpuModeShortLabel(currentRoute.gpuMode) : '未启用' }}
+                    </span>
+                  </div>
+                  <div class="prop-row-desc">
+                    零驱动侵入伪装 OpenGL ES / Vulkan 与 MediaDrm；双击或长按此行切换安全兼容 / 全量标识
+                  </div>
+                </div>
+              </div>
 
               <LeftToggleRow
                 :model-value="currentRoute.mem"
                 :title="t('apps.swMem')"
-                description="伪装 /proc/meminfo、sysinfo 物理内存容量与 DDR 规格属性"
+                description="伪装 /proc/meminfo、sysinfo、getMemoryInfo 可用内存与 DDR 规格"
                 @update:model-value="(v) => updateSwitch('mem', v)"
               />
 
@@ -612,7 +813,7 @@ function formatRuntimeTime(ts: number): string {
             </div>
           </div>
 
-          <!-- 折叠区 A：显示刷新率、HDR 与高阶选项 -->
+          <!-- 折叠区 A：进程隔离、显示刷新率、HDR 与高阶选项 -->
           <div v-if="currentRoute" class="section-card liquid-glass" v-touch-glass>
             <button
               class="adv-header tactile-press"
@@ -620,13 +821,47 @@ function formatRuntimeTime(ts: number): string {
             >
               <div class="sec-title">
                 <Gauge :size="15" class="accent-ico" />
-                <span>显示刷新率、HDR 与高阶选项</span>
+                <span>进程隔离、刷新率与高阶选项</span>
+                <span v-if="currentRoute.processScope !== 'smart'" class="ovr-active-dot">
+                  {{ processScopeOptions.find((o) => o.key === currentRoute!.processScope)?.label }}
+                </span>
               </div>
               <component :is="showAdvanced ? ChevronUp : ChevronDown" :size="17" class="chev-ico" />
             </button>
 
             <Transition name="view-morph">
               <div v-if="showAdvanced" class="adv-body">
+                <!-- Per-Process 进程作用范围 -->
+                <div class="fps-card">
+                  <div class="fps-label">进程作用范围 (Per-Process 隔离)</div>
+                  <div class="scope-chips">
+                    <button
+                      v-for="opt in processScopeOptions"
+                      :key="opt.key"
+                      type="button"
+                      class="fps-chip tactile-press"
+                      :class="{ active: currentRoute.processScope === opt.key }"
+                      @click="selectProcessScope(opt.key)"
+                    >
+                      {{ opt.label }}
+                    </button>
+                  </div>
+                  <p class="scope-desc">{{ currentScopeDesc }}</p>
+
+                  <div v-if="currentRoute.processScope === 'custom'" class="custom-rules-box">
+                    <input
+                      v-model="processRulesDraft"
+                      type="text"
+                      class="liquid-input"
+                      placeholder="例如: +:game, -:push, -:remote"
+                    />
+                    <button class="btn-ovr-save mini-save tactile-press" @click="saveProcessRules">
+                      保存规则
+                    </button>
+                  </div>
+                </div>
+
+                <!-- 屏幕刷新率 -->
                 <div class="fps-card">
                   <div class="fps-label">{{ t('apps.fpsLabel') }}</div>
                   <div class="fps-chips">
@@ -789,6 +1024,51 @@ function formatRuntimeTime(ts: number): string {
                     :class="{ on: currentRoute.build && currentRoute.propMode === opt.key }"
                   >
                     <Check v-if="currentRoute.build && currentRoute.propMode === opt.key" :size="14" />
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+        </Transition>
+
+        <!-- 4. GPU 双模式选择器（双击 / 长按触发） -->
+        <Transition name="view-morph">
+          <div
+            v-if="showGpuModeModal && currentRoute"
+            class="mode-sheet-backdrop"
+            @click.self="showGpuModeModal = false"
+          >
+            <div class="mode-sheet liquid-glass liquid-glass-elevated">
+              <div class="sheet-head">
+                <div>
+                  <h3>GPU 伪装模式</h3>
+                  <p>两模式均严守应用层边界隔离，绝对不侵入系统 HWUI / WebView 与底层厂商 GPU 驱动</p>
+                </div>
+                <button class="sheet-close tactile-press" @click="showGpuModeModal = false">
+                  <X :size="16" />
+                </button>
+              </div>
+
+              <div class="mode-option-list">
+                <button
+                  v-for="opt in gpuModeOptions"
+                  :key="opt.key"
+                  class="mode-option tactile-press"
+                  :class="{ selected: currentRoute.gl && currentRoute.gpuMode === opt.key }"
+                  @click="selectGpuMode(opt.key)"
+                >
+                  <div class="mode-opt-main">
+                    <div class="mode-opt-title">
+                      <span>{{ opt.label }}</span>
+                      <span class="mode-opt-tag">{{ opt.tag }}</span>
+                    </div>
+                    <p class="mode-opt-desc">{{ opt.desc }}</p>
+                  </div>
+                  <div
+                    class="mode-opt-check"
+                    :class="{ on: currentRoute.gl && currentRoute.gpuMode === opt.key }"
+                  >
+                    <Check v-if="currentRoute.gl && currentRoute.gpuMode === opt.key" :size="14" />
                   </div>
                 </button>
               </div>
@@ -1119,7 +1399,7 @@ function formatRuntimeTime(ts: number): string {
   gap: 9px;
 }
 
-/* 定制的「伪装系统属性」行（左开关 + 右侧模式徽章 + 双击/长按交互） */
+/* 定制模式行（系统属性 & GPU 共用：左开关 + 右模式徽章 + 双击/长按） */
 .prop-engine-row {
   display: flex;
   align-items: center;
@@ -1179,13 +1459,15 @@ function formatRuntimeTime(ts: number): string {
   border-color: rgba(148, 163, 184, 0.35);
 }
 
-.mode-pill.cow {
+.mode-pill.cow,
+.mode-pill.gpu-full {
   color: var(--accent-primary);
   background: rgba(var(--accent-primary-rgb), 0.16);
   border-color: rgba(var(--accent-primary-rgb), 0.42);
 }
 
-.mode-pill.mount_ns {
+.mode-pill.mount_ns,
+.mode-pill.gpu-safe {
   color: #10b981;
   background: rgba(16, 185, 129, 0.16);
   border-color: rgba(16, 185, 129, 0.44);
@@ -1248,14 +1530,46 @@ function formatRuntimeTime(ts: number): string {
   gap: 6px;
 }
 
+.scope-chips {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.scope-desc {
+  font-size: 11px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.custom-rules-box {
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  margin-top: 2px;
+}
+
+.custom-rules-box .liquid-input {
+  flex: 1;
+  min-width: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.mini-save {
+  padding: 8px 12px !important;
+  white-space: nowrap;
+}
+
 .fps-chip {
-  padding: 5.5px 11px;
+  padding: 5.5px 10px;
   border-radius: 9px;
   font-size: 11px;
   font-weight: 700;
   background: transparent;
   color: var(--text-secondary);
   border: 1px solid var(--glass-border);
+  text-align: center;
 }
 
 .fps-chip.active {
@@ -1328,7 +1642,7 @@ function formatRuntimeTime(ts: number): string {
   border: 1px solid rgba(255, 255, 255, 0.24);
 }
 
-/* 三引擎模式选择弹层 */
+/* 引擎模式选择弹层 */
 .mode-sheet-backdrop {
   position: fixed;
   inset: 0;
@@ -1464,8 +1778,9 @@ function formatRuntimeTime(ts: number): string {
   .section-card {
     padding: 12px;
   }
+  .scope-chips,
   .ovr-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 </style>

@@ -131,6 +131,26 @@ impl StoreEngine {
                     .and_then(|bytes| serde_json::from_slice::<AppOverrides>(&bytes).ok())
                     .unwrap_or_default();
 
+                let gpu_mode = parts
+                    .get(16)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| sanitize_gpu_mode(s))
+                    .unwrap_or_else(|| "safe".into());
+
+                let process_scope = parts
+                    .get(17)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| sanitize_process_scope(s))
+                    .unwrap_or_else(|| "smart".into());
+
+                let process_rules = parts
+                    .get(18)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|b64| base64_url_decode(b64))
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .map(|s| sanitize_process_rules(&s))
+                    .unwrap_or_default();
+
                 let mut r = AppRoute {
                     pkg_name: parts[0].to_string(),
                     tpl_id: parts[1].to_string(),
@@ -138,6 +158,7 @@ impl StoreEngine {
                     prop_mode,
                     cow_prop: false,
                     gl: parts[3] == "1",
+                    gpu_mode,
                     vfs: cpu || mem || vfs_nodes,
                     cpu,
                     mem,
@@ -147,6 +168,8 @@ impl StoreEngine {
                     hdr_spoof,
                     refresh_rate: sanitize_refresh_rate(raw_col7),
                     mount_ns: parts.get(8).copied() == Some("1"),
+                    process_scope,
+                    process_rules,
                     overrides,
                 };
                 r.normalize();
@@ -242,7 +265,7 @@ impl StoreEngine {
 
         let mut r_lines = Vec::with_capacity(self.routes.len() + 1);
         r_lines.push(format!(
-            "# MirageForge v{} Routes Table (v3 16-col)",
+            "# MirageForge v{} Routes Table (v4 19-col)",
             self.meta.version
         ));
         for r in self.routes.values() {
@@ -252,8 +275,13 @@ impl StoreEngine {
                 let j = serde_json::to_string(&r.overrides).unwrap_or_default();
                 base64_url_encode(j.as_bytes())
             };
+            let rules_b64 = if r.process_rules.is_empty() {
+                String::new()
+            } else {
+                base64_url_encode(r.process_rules.as_bytes())
+            };
             r_lines.push(format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
                 r.pkg_name,
                 r.tpl_id,
                 if r.build { "1" } else { "0" },
@@ -269,7 +297,10 @@ impl StoreEngine {
                 if r.vfs_nodes { "1" } else { "0" },
                 r.prop_mode,
                 if r.hdr_spoof { "1" } else { "0" },
-                ovr_b64
+                ovr_b64,
+                r.gpu_mode,
+                r.process_scope,
+                rules_b64
             ));
         }
         write_file_atomic(ROUTES_DB, &(r_lines.join("\n") + "\n"), 0o600);

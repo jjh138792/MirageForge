@@ -5,6 +5,9 @@
 import {
   isAppOverridesEmpty,
   normalizeAppOverrides,
+  sanitizeGpuMode,
+  sanitizeProcessRules,
+  sanitizeProcessScope,
   sanitizePropMode,
   sanitizeRefreshRate,
   type AppRoute,
@@ -89,6 +92,9 @@ export function normalizeAppRoute(raw: Partial<AppRoute> & { tplId: string }): A
     ? 'cow'
     : 'hook';
   const propMode = build ? resolvedMode : 'hook';
+  const gpuMode = gl ? sanitizeGpuMode(raw.gpuMode) : 'safe';
+  const processScope = sanitizeProcessScope(raw.processScope);
+  const processRules = sanitizeProcessRules(raw.processRules);
   const overrides = normalizeAppOverrides(raw.overrides);
 
   const out: AppRoute = {
@@ -97,6 +103,7 @@ export function normalizeAppRoute(raw: Partial<AppRoute> & { tplId: string }): A
     propMode,
     cowProp: build && propMode === 'cow',
     gl,
+    gpuMode,
     vfs,
     cpu,
     mem,
@@ -106,7 +113,11 @@ export function normalizeAppRoute(raw: Partial<AppRoute> & { tplId: string }): A
     hdrSpoof: Boolean(raw.hdrSpoof) && (build || gl),
     refreshRate: build || gl ? sanitizeRefreshRate(raw.refreshRate) : 0,
     mountNs: Boolean(raw.mountNs) && vfs,
+    processScope,
   };
+  if (processRules.length > 0) {
+    out.processRules = processRules;
+  }
   if (!isAppOverridesEmpty(overrides)) {
     out.overrides = overrides;
   }
@@ -128,6 +139,7 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
   };
 
   const propMode = route.build ? route.propMode : 'hook';
+  const gpuMode = route.gl ? route.gpuMode : 'safe';
   const anyVfs = route.cpu || route.mem || route.vfsNodes;
   const effectiveFps = sanitizeRefreshRate(route.refreshRate);
   const enableHdr = (route.build || route.gl) && route.hdrSpoof;
@@ -136,6 +148,9 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
   push('META:PROP_MODE', propMode);
   push('META:ENABLE_COW_PROP', route.build && propMode === 'cow' ? '1' : '0');
   push('META:ENABLE_GL', route.gl ? '1' : '0');
+  if (route.gl) {
+    push('META:GPU_MODE', gpuMode);
+  }
   push('META:ENABLE_HDR', enableHdr ? '1' : '0');
   push('META:ENABLE_VFS', anyVfs ? '1' : '0');
   push('META:ENABLE_CPU', route.cpu ? '1' : '0');
@@ -144,6 +159,10 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
   push('META:ENABLE_MOUNT_NS', anyVfs && route.mountNs ? '1' : '0');
   push('META:ENABLE_PROBE', route.probe ? '1' : '0');
   push('META:FORCE_SPOOF_SDK', route.build && route.sdkSpoof ? '1' : '0');
+  push('META:PROCESS_SCOPE', route.processScope);
+  if (route.processScope === 'custom' && route.processRules) {
+    push('META:PROCESS_RULES', route.processRules);
+  }
   if ((route.build || route.gl) && effectiveFps >= 90) {
     push('META:REFRESH_RATE', effectiveFps);
   }
