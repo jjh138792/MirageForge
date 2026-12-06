@@ -4,11 +4,12 @@
 
 #pragma once
 
-#include <algorithm>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <sstream>
 #include <string>
 #include <vector>
 #include <utility>
@@ -41,6 +42,8 @@ constexpr const char *NEUTRAL_STAGE_ROOT = "/data/local/tmp/.st_ns";
 constexpr uint32_t kMaxVfsMountJobs      = 192;
 constexpr uint32_t kMaxPropMountJobs     = 64;
 constexpr uint32_t kMaxLiveUpdateNodes   = 12;
+constexpr uint32_t kMaxTopoPolicies      = 8;
+constexpr uint32_t kMaxTopoMismatchCores = 16;
 
 enum : uint8_t {
     LIVE_NODE_NONE    = 0,
@@ -73,10 +76,31 @@ struct MountNsVfsChildReport {
     uint8_t fail_stage; // 0=ok, 1=open_ns, 2=setns, 3=priv, 4=stage_label
     int32_t last_errno;
     uint8_t live_count;
+    uint8_t topo_policy_mounted;
+    uint8_t topo_core_mounted;
     uint8_t live_kinds[kMaxLiveUpdateNodes];
     int32_t live_param_a[kMaxLiveUpdateNodes];
     int32_t live_param_b[kMaxLiveUpdateNodes];
     uint8_t vfs_results[kMaxVfsMountJobs];
+};
+
+struct TopoPolicyJob {
+    int32_t policy_id    = 0;
+    int32_t first_core   = 0;
+    int32_t last_core    = 0;
+    int32_t min_freq_khz = 0;
+    int32_t max_freq_khz = 0;
+    std::string opp_freqs;
+    std::string time_in_state;
+};
+
+struct TopoCoreJob {
+    int32_t core_id    = 0;
+    int32_t policy_id  = 0;
+    int32_t first_core = 0;
+    int32_t last_core  = 0;
+    int32_t capacity   = 0;
+    std::string midr_el1;
 };
 
 // ============================================================================
@@ -250,40 +274,6 @@ inline bool verify_vfs_sentinel_as_app(const std::string &path, size_t expected_
 
     if (orig_close) orig_close(fd); else close(fd);
     return ok;
-}
-
-inline std::vector<int> parse_host_policy_cores(const std::string &policy_dir, int fallback_core) {
-    std::vector<int> out;
-    std::string p = policy_dir + "/related_cpus";
-    FILE *fp = orig_fopen ? orig_fopen(p.c_str(), "r") : std::fopen(p.c_str(), "r");
-    if (!fp) {
-        p = policy_dir + "/affected_cpus";
-        fp = orig_fopen ? orig_fopen(p.c_str(), "r") : std::fopen(p.c_str(), "r");
-    }
-    if (fp) {
-        char buf[128] = {0};
-        if (std::fgets(buf, sizeof(buf), fp)) {
-            const char *cur = buf;
-            while (*cur) {
-                while (*cur && !std::isdigit(static_cast<unsigned char>(*cur))) ++cur;
-                if (!*cur) break;
-                char *endp = nullptr;
-                int a = static_cast<int>(std::strtol(cur, &endp, 10));
-                if (endp && *endp == '-') {
-                    int b = static_cast<int>(std::strtol(endp + 1, &endp, 10));
-                    for (int c = a; c <= b && c < 32; ++c) out.push_back(c);
-                } else {
-                    if (a >= 0 && a < 32) out.push_back(a);
-                }
-                cur = endp ? endp : (cur + 1);
-            }
-        }
-        if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
-    }
-    if (out.empty() && fallback_core >= 0) {
-        out.push_back(fallback_core);
-    }
-    return out;
 }
 
 // ============================================================================
@@ -474,7 +464,7 @@ inline MountNsExecSummary request_prop_mount_ns_in_pre_specialize(int fd) {
 }
 
 // ============================================================================
-// Phase 2 (App 侧，postAppSpecialize)：通过独立 socketpair 发起 VFS 挂载 + 2 哨兵极速核验
+// Phase 2 (App 侧，postAppSpecialize)：发起 VFS 挂载 + 异构拓扑目录解耦 + 2 哨兵自检
 // ============================================================================
 inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
     MountNsExecSummary summary{};
@@ -504,16 +494,18 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
     };
     std::vector<VfsMountJob> vfs_jobs;
     std::unordered_map<std::string, size_t> canonical_to_idx;
-    vfs_jobs.reserve(80);
+    vfs_jobs.reserve(64);
 
-    auto add_vfs_node_explicit = [&](
-        const std::string &path,
-        std::string content,
-        uint8_t live_kind = LIVE_NODE_NONE,
-        int32_t pa = 0,
-        int32_t pb = 0,
-        const std::vector<std::string> &extra_aliases = {}) {
-        if (content.empty()) return;
+    auto add_vfs_node = [&](const std::string &path, uint8_t live_kind = LIVE_NODE_NONE, int32_t pa = 0, int32_t pb = 0) {
+        std::string content;
+        if (live_kind == LIVE_NODE_MEMINFO && g_cfg.vfs.ram_gb > 0) {
+            content = format_meminfo_fixed_width(g_cfg.vfs.ram_gb, 0);
+        } else {
+            int dyn = -1;
+            if (!synthesize_vfs_node_on_demand(path, &content, &dyn) || content.empty()) {
+                return;
+            }
+        }
         if (access(path.c_str(), F_OK) != 0 && errno == ENOENT) {
             return;
         }
@@ -524,8 +516,12 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
         auto it = canonical_to_idx.find(canonical);
         if (it != canonical_to_idx.end()) {
             VfsMountJob &existing = vfs_jobs[it->second];
-            if (path != canonical) existing.aliases.push_back(path);
-            for (const auto &al : extra_aliases) existing.aliases.push_back(al);
+            bool compatible = (live_kind == LIVE_NODE_CPUFREQ && existing.live_kind == LIVE_NODE_CPUFREQ &&
+                               existing.param_a == pa && existing.param_b == pb) ||
+                              (live_kind == LIVE_NODE_NONE && existing.content == content);
+            if (compatible && path != canonical) {
+                existing.aliases.push_back(path);
+            }
             return;
         }
 
@@ -538,24 +534,12 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
         job.param_a = pa;
         job.param_b = pb;
         job.aliases.push_back(canonical);
-        if (path != canonical) job.aliases.push_back(path);
-        for (const auto &al : extra_aliases) job.aliases.push_back(al);
+        if (path != canonical) {
+            job.aliases.push_back(path);
+        }
 
         canonical_to_idx[canonical] = vfs_jobs.size();
         vfs_jobs.push_back(std::move(job));
-    };
-
-    auto add_vfs_node = [&](const std::string &path, uint8_t live_kind = LIVE_NODE_NONE, int32_t pa = 0, int32_t pb = 0) {
-        std::string content;
-        if (live_kind == LIVE_NODE_MEMINFO && g_cfg.vfs.ram_gb > 0) {
-            content = format_meminfo_fixed_width(g_cfg.vfs.ram_gb, 0);
-        } else {
-            int dyn = -1;
-            if (!synthesize_vfs_node_on_demand(path, &content, &dyn) || content.empty()) {
-                return;
-            }
-        }
-        add_vfs_node_explicit(path, std::move(content), live_kind, pa, pb);
     };
 
     if (g_cfg.vfs.enable_cpu) {
@@ -569,6 +553,13 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
         add_vfs_node("/sys/devices/system/chip-info/ddr_size");
         add_vfs_node("/sys/firmware/devicetree/base/memory/ddr_device_type");
     }
+
+    // 异构 CPU 拓扑目录级解耦计划（解决宿主机 4+2+2 的 cpu6/cpu7 共享 policy6 串频问题）
+    std::vector<TopoPolicyJob> topo_policies;
+    std::vector<TopoCoreJob> topo_cores;
+    std::unordered_set<int> decoupled_core_set;
+    uint32_t topo_total_cores = 0;
+
     if (g_cfg.vfs.enable_vfs_nodes) {
         static const char *const kSysNodes[] = {
             "/proc/version",
@@ -585,117 +576,120 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
         };
         for (const char *p : kSysNodes) add_vfs_node(p);
 
-        // 1. 独立每核拓扑与识别节点（非 cpufreq 符号链接，无冲突）
-        const int cores = resolve_configured_cpu_cores();
+        int cores = (g_cfg.vfs.cpu_cores > 0 && g_cfg.vfs.cpu_cores <= 32) ? g_cfg.vfs.cpu_cores : 0;
+        if (cores == 0) {
+            for (const auto &cl : g_cfg.vfs.clusters) {
+                if (cl.last_core + 1 > cores && cl.last_core + 1 <= 32) {
+                    cores = cl.last_core + 1;
+                }
+            }
+        }
+        topo_total_cores = static_cast<uint32_t>(cores);
+
+        bool can_topo_overlay = (cores > 0) &&
+                                !g_cfg.vfs.clusters.empty() &&
+                                (access("/sys/devices/system/cpu/cpufreq", F_OK) == 0);
+
+        if (can_topo_overlay) {
+            for (const auto &cl : g_cfg.vfs.clusters) {
+                if (topo_policies.size() >= kMaxTopoPolicies) break;
+                if (cl.first_core < 0 || cl.last_core < cl.first_core || cl.max_freq_khz <= 0) continue;
+
+                TopoPolicyJob pj{};
+                pj.policy_id    = cl.first_core;
+                pj.first_core   = cl.first_core;
+                pj.last_core    = cl.last_core;
+                pj.min_freq_khz = cl.min_freq_khz > 0 ? cl.min_freq_khz : (cl.max_freq_khz / 4);
+                pj.max_freq_khz = cl.max_freq_khz;
+
+                std::ostringstream opp_ss;
+                std::ostringstream tis_ss;
+                if (!cl.opp_freqs_khz.empty()) {
+                    for (size_t k = 0; k < cl.opp_freqs_khz.size(); ++k) {
+                        if (k > 0) opp_ss << " ";
+                        opp_ss << cl.opp_freqs_khz[k];
+                        tis_ss << cl.opp_freqs_khz[k] << " " << ((k + 1) * 14200) << "\n";
+                    }
+                } else {
+                    opp_ss << pj.min_freq_khz << " " << pj.max_freq_khz;
+                    tis_ss << pj.min_freq_khz << " 14200\n" << pj.max_freq_khz << " 28400\n";
+                }
+                opp_ss << "\n";
+                pj.opp_freqs     = opp_ss.str();
+                pj.time_in_state = tis_ss.str();
+                topo_policies.push_back(std::move(pj));
+            }
+
+            if (!topo_policies.empty()) {
+                for (int i = 0; i < cores && topo_cores.size() < kMaxTopoMismatchCores; ++i) {
+                    const CpuClusterSpec *cl = find_cluster_for_core(i);
+                    if (!cl) continue;
+
+                    std::string cpu_dir = "/sys/devices/system/cpu/cpu" + std::to_string(i);
+                    if (access(cpu_dir.c_str(), F_OK) != 0) continue;
+
+                    std::string link_path = cpu_dir + "/cpufreq";
+                    char link_target[128] = {0};
+                    ssize_t rlen = orig_readlink
+                                       ? orig_readlink(link_path.c_str(), link_target, sizeof(link_target) - 1)
+                                       : readlink(link_path.c_str(), link_target, sizeof(link_target) - 1);
+                    if (rlen <= 0) continue;
+                    link_target[rlen] = '\0';
+
+                    std::string expected_rel = "../cpufreq/policy" + std::to_string(cl->first_core);
+                    if (expected_rel != link_target) {
+                        TopoCoreJob cj{};
+                        cj.core_id    = i;
+                        cj.policy_id  = cl->first_core;
+                        cj.first_core = cl->first_core;
+                        cj.last_core  = cl->last_core;
+                        cj.capacity   = cl->capacity;
+                        cj.midr_el1   = g_cfg.vfs.cpu_midr_el1;
+                        topo_cores.push_back(std::move(cj));
+                        decoupled_core_set.insert(i);
+                    }
+                }
+            }
+        }
+
+        // 未被目录整体覆盖的核心继续挂载独立叶节点；已走拓扑目录覆盖时不再重复提交单文件 cpufreq 任务
         for (int i = 0; i < cores; ++i) {
+            if (decoupled_core_set.find(i) != decoupled_core_set.end()) {
+                continue;
+            }
             std::string pfx = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/";
             add_vfs_node(pfx + "online");
             add_vfs_node(pfx + "cpu_capacity");
             add_vfs_node(pfx + "regs/identification/midr_el1");
-            add_vfs_node(pfx + "topology/core_id");
-            add_vfs_node(pfx + "topology/cluster_id");
-            add_vfs_node(pfx + "topology/physical_package_id");
             add_vfs_node(pfx + "topology/core_cpus_list");
-        }
+            add_vfs_node(pfx + "topology/cluster_id");
 
-        // 2. cpufreq policy 精准映射（仅在显式配置了 CPU_CLUSTERS 时挂载，0 硬编码兜底）
-        if (!g_cfg.vfs.clusters.empty()) {
-            struct HostPolicyInfo {
-                int policy_idx = 0;
-                std::string dir_path;
-                std::vector<int> host_cores;
-            };
-            std::vector<HostPolicyInfo> host_policies;
-            DIR *pdir = opendir("/sys/devices/system/cpu/cpufreq");
-            if (pdir) {
-                struct dirent *ent = nullptr;
-                while ((ent = readdir(pdir)) != nullptr) {
-                    if (std::strncmp(ent->d_name, "policy", 6) != 0) continue;
-                    if (!std::isdigit(static_cast<unsigned char>(ent->d_name[6]))) continue;
-                    int idx = std::atoi(ent->d_name + 6);
-                    std::string full = std::string("/sys/devices/system/cpu/cpufreq/") + ent->d_name;
-                    host_policies.push_back({idx, full, parse_host_policy_cores(full, idx)});
-                }
-                closedir(pdir);
-            }
-            std::sort(host_policies.begin(), host_policies.end(),
-                      [](const HostPolicyInfo &a, const HostPolicyInfo &b) {
-                          return a.policy_idx < b.policy_idx;
-                      });
-
-            const bool exact_cluster_count = (host_policies.size() == g_cfg.vfs.clusters.size());
-
-            for (size_t k = 0; k < host_policies.size(); ++k) {
-                const auto &hp = host_policies[k];
-                const CpuClusterSpec *chosen = nullptr;
-
-                if (exact_cluster_count) {
-                    chosen = &g_cfg.vfs.clusters[k];
-                } else {
-                    // 簇数不同时，取该 policy 所含核心中目标主频最高的簇，避免吞掉超大核峰值频率
-                    for (int c : hp.host_cores) {
-                        const CpuClusterSpec *cand = find_cluster_for_core(c);
-                        if (cand && (!chosen || cand->max_freq_khz > chosen->max_freq_khz)) {
-                            chosen = cand;
-                        }
-                    }
-                    if (!chosen) {
-                        chosen = &g_cfg.vfs.clusters[std::min(k, g_cfg.vfs.clusters.size() - 1)];
-                    }
-                }
-                if (!chosen) continue;
-
-                auto make_cpu_aliases = [&](const char *leaf) {
-                    std::vector<std::string> al;
-                    for (int c : hp.host_cores) {
-                        al.push_back("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/" + leaf);
-                    }
-                    return al;
-                };
-
-                int init_cur = chosen->opp_freqs_khz.empty()
-                                   ? chosen->max_freq_khz
-                                   : chosen->opp_freqs_khz[chosen->opp_freqs_khz.size() / 2];
-                std::string cur_s = std::to_string(init_cur) + "\n";
-                std::string max_s = std::to_string(chosen->max_freq_khz) + "\n";
-                std::string min_s = std::to_string(chosen->min_freq_khz) + "\n";
-                std::string opp_s = format_cluster_opp_freqs(*chosen);
-
-                add_vfs_node_explicit(hp.dir_path + "/scaling_cur_freq", cur_s,
-                                      LIVE_NODE_CPUFREQ, chosen->min_freq_khz, chosen->max_freq_khz,
-                                      make_cpu_aliases("scaling_cur_freq"));
-                add_vfs_node_explicit(hp.dir_path + "/cpuinfo_cur_freq", cur_s,
-                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("cpuinfo_cur_freq"));
-                add_vfs_node_explicit(hp.dir_path + "/cpuinfo_max_freq", max_s,
-                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("cpuinfo_max_freq"));
-                add_vfs_node_explicit(hp.dir_path + "/scaling_max_freq", max_s,
-                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("scaling_max_freq"));
-                add_vfs_node_explicit(hp.dir_path + "/cpuinfo_min_freq", min_s,
-                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("cpuinfo_min_freq"));
-                add_vfs_node_explicit(hp.dir_path + "/scaling_min_freq", min_s,
-                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("scaling_min_freq"));
-                add_vfs_node_explicit(hp.dir_path + "/scaling_available_frequencies", opp_s,
-                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("scaling_available_frequencies"));
-
-                if (exact_cluster_count) {
-                    std::string rel_s = format_cluster_related_cpus(*chosen);
-                    add_vfs_node_explicit(hp.dir_path + "/related_cpus", rel_s,
-                                          LIVE_NODE_NONE, 0, 0, make_cpu_aliases("related_cpus"));
-                    add_vfs_node_explicit(hp.dir_path + "/affected_cpus", rel_s,
-                                          LIVE_NODE_NONE, 0, 0, make_cpu_aliases("affected_cpus"));
+            if (topo_policies.empty()) {
+                const CpuClusterSpec *cl = find_cluster_for_core(i);
+                if (cl && cl->max_freq_khz > 0) {
+                    int min_f = cl->min_freq_khz > 0 ? cl->min_freq_khz : (cl->max_freq_khz / 4);
+                    add_vfs_node(pfx + "cpufreq/scaling_cur_freq", LIVE_NODE_CPUFREQ, min_f, cl->max_freq_khz);
+                    add_vfs_node(pfx + "cpufreq/cpuinfo_cur_freq");
+                    add_vfs_node(pfx + "cpufreq/cpuinfo_max_freq");
+                    add_vfs_node(pfx + "cpufreq/cpuinfo_min_freq");
+                    add_vfs_node(pfx + "cpufreq/scaling_max_freq");
+                    add_vfs_node(pfx + "cpufreq/scaling_min_freq");
                 }
             }
         }
     }
 
-    summary.vfs_requested = static_cast<uint32_t>(vfs_jobs.size());
-    if (vfs_jobs.empty()) {
+    uint32_t topo_req_units = (!topo_policies.empty() ? 1u : 0u) + static_cast<uint32_t>(topo_cores.size());
+    summary.vfs_requested = static_cast<uint32_t>(vfs_jobs.size()) + topo_req_units;
+    if (summary.vfs_requested == 0) {
         return send_skip("vfs_no_nodes");
     }
 
     uint8_t want_flag = 1;
     int32_t ppid_i32 = static_cast<int32_t>(ppid);
     uint32_t vfs_count = static_cast<uint32_t>(vfs_jobs.size());
+    uint32_t topo_pol_cnt = static_cast<uint32_t>(topo_policies.size());
+    uint32_t topo_core_cnt = static_cast<uint32_t>(topo_cores.size());
 
     if (!write_full(vfs_fd, &want_flag, sizeof(want_flag)) ||
         !write_full(vfs_fd, &ppid_i32, sizeof(ppid_i32)) ||
@@ -715,8 +709,46 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
         }
     }
 
+    if (!write_full(vfs_fd, &topo_pol_cnt, sizeof(topo_pol_cnt))) {
+        summary.diag = "vfs_ipc_write_topo_hdr_failed";
+        return summary;
+    }
+    for (const auto &tp : topo_policies) {
+        if (!write_full(vfs_fd, &tp.policy_id, sizeof(tp.policy_id)) ||
+            !write_full(vfs_fd, &tp.first_core, sizeof(tp.first_core)) ||
+            !write_full(vfs_fd, &tp.last_core, sizeof(tp.last_core)) ||
+            !write_full(vfs_fd, &tp.min_freq_khz, sizeof(tp.min_freq_khz)) ||
+            !write_full(vfs_fd, &tp.max_freq_khz, sizeof(tp.max_freq_khz)) ||
+            !write_str(vfs_fd, tp.opp_freqs) ||
+            !write_str(vfs_fd, tp.time_in_state)) {
+            summary.diag = "vfs_ipc_write_topo_pol_failed";
+            return summary;
+        }
+    }
+    if (!write_full(vfs_fd, &topo_core_cnt, sizeof(topo_core_cnt)) ||
+        !write_full(vfs_fd, &topo_total_cores, sizeof(topo_total_cores))) {
+        summary.diag = "vfs_ipc_write_topo_core_hdr_failed";
+        return summary;
+    }
+    for (const auto &tc : topo_cores) {
+        if (!write_full(vfs_fd, &tc.core_id, sizeof(tc.core_id)) ||
+            !write_full(vfs_fd, &tc.policy_id, sizeof(tc.policy_id)) ||
+            !write_full(vfs_fd, &tc.first_core, sizeof(tc.first_core)) ||
+            !write_full(vfs_fd, &tc.last_core, sizeof(tc.last_core)) ||
+            !write_full(vfs_fd, &tc.capacity, sizeof(tc.capacity)) ||
+            !write_str(vfs_fd, tc.midr_el1)) {
+            summary.diag = "vfs_ipc_write_topo_core_failed";
+            return summary;
+        }
+    }
+
     std::vector<uint8_t> vfs_results(vfs_count, 0);
-    if (!read_full(vfs_fd, vfs_results.data(), vfs_results.size()) ||
+    uint8_t topo_pol_mounted = 0;
+    uint8_t topo_core_mounted = 0;
+
+    if ((vfs_count > 0 && !read_full(vfs_fd, vfs_results.data(), vfs_results.size())) ||
+        !read_full(vfs_fd, &topo_pol_mounted, sizeof(topo_pol_mounted)) ||
+        !read_full(vfs_fd, &topo_core_mounted, sizeof(topo_core_mounted)) ||
         !read_full(vfs_fd, &summary.live_nodes, sizeof(summary.live_nodes))) {
         summary.diag = "vfs_ipc_read_res_failed(errno=" + std::to_string(errno) + ")";
         return summary;
@@ -771,13 +803,57 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
         ++verified_ok;
     }
 
+    if (sys_ok && topo_pol_mounted > 0) {
+        static const char *const kFreqLeaves[] = {
+            "scaling_cur_freq",
+            "cpuinfo_cur_freq",
+            "cpuinfo_max_freq",
+            "cpuinfo_min_freq",
+            "scaling_max_freq",
+            "scaling_min_freq",
+            "related_cpus",
+            "affected_cpus",
+            "scaling_available_frequencies",
+            "scaling_governor",
+            "scaling_available_governors",
+            "scaling_driver",
+            "stats/time_in_state",
+        };
+        for (const auto &tp : topo_policies) {
+            std::string pol_pfx = "/sys/devices/system/cpu/cpufreq/policy" + std::to_string(tp.policy_id) + "/";
+            for (const char *leaf : kFreqLeaves) {
+                g_ns_mounted_paths.insert(pol_pfx + leaf);
+                ++alias_total;
+            }
+            for (int c = tp.first_core; c <= tp.last_core; ++c) {
+                std::string cpu_pfx = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/";
+                for (const char *leaf : kFreqLeaves) {
+                    g_ns_mounted_paths.insert(cpu_pfx + leaf);
+                    ++alias_total;
+                }
+            }
+        }
+        verified_ok += 1u + static_cast<uint32_t>(topo_core_mounted);
+
+        for (const auto &tc : topo_cores) {
+            std::string pfx = "/sys/devices/system/cpu/cpu" + std::to_string(tc.core_id) + "/";
+            g_ns_mounted_paths.insert(pfx + "online");
+            g_ns_mounted_paths.insert(pfx + "cpu_capacity");
+            g_ns_mounted_paths.insert(pfx + "regs/identification/midr_el1");
+            g_ns_mounted_paths.insert(pfx + "topology/core_id");
+            g_ns_mounted_paths.insert(pfx + "topology/cluster_id");
+            g_ns_mounted_paths.insert(pfx + "topology/physical_package_id");
+            g_ns_mounted_paths.insert(pfx + "topology/core_cpus_list");
+        }
+    }
+
     summary.vfs_mounted = verified_ok;
     if (verified_ok > 0) {
         g_vfs_ns_mounted.store(true, std::memory_order_release);
     }
 
     summary.diag = comp_diag + " verified=" + std::to_string(verified_ok) +
-                   "/" + std::to_string(vfs_count) + " aliases=" + std::to_string(alias_total) +
+                   "/" + std::to_string(summary.vfs_requested) + " aliases=" + std::to_string(alias_total) +
                    sentinel_note;
     return summary;
 }
@@ -851,6 +927,25 @@ done:
     return nullptr;
 }
 
+inline void remove_dir_recursive_shallow(const std::string &path, int depth = 0) {
+    if (depth > 4) return;
+    DIR *dir = opendir(path.c_str());
+    if (!dir) return;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        std::string child = path + "/" + ent->d_name;
+        struct stat st{};
+        if (lstat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+            remove_dir_recursive_shallow(child, depth + 1);
+        } else {
+            unlink(child.c_str());
+        }
+    }
+    closedir(dir);
+    rmdir(path.c_str());
+}
+
 inline void cleanup_stale_stage_dirs_throttled() {
     static std::atomic<int64_t> s_last_clean_sec{0};
     int64_t now = static_cast<int64_t>(std::time(nullptr));
@@ -868,20 +963,12 @@ inline void cleanup_stale_stage_dirs_throttled() {
         if (old_pid <= 0 || kill(old_pid, 0) == 0) continue;
 
         std::string sub = std::string(NEUTRAL_STAGE_ROOT) + "/" + ent->d_name;
-        DIR *sdir = opendir(sub.c_str());
-        if (sdir) {
-            struct dirent *fent = nullptr;
-            while ((fent = readdir(sdir)) != nullptr) {
-                if (fent->d_name[0] == '.') continue;
-                unlink((sub + "/" + fent->d_name).c_str());
-            }
-            closedir(sdir);
-        }
-        rmdir(sub.c_str());
+        remove_dir_recursive_shallow(sub, 0);
     }
     closedir(dir);
 }
 
+// 系统属性区：克隆原文件真实 SELinux 标签 (u:object_r:*_prop:s0)
 inline bool apply_cloned_selinux_label(const char *src_path, const char *tgt_path, bool force_ctx_mounted) noexcept {
     if (force_ctx_mounted) return true;
     static constexpr const char *kFallbackCtx = "u:object_r:system_file:s0";
@@ -897,10 +984,81 @@ inline bool apply_cloned_selinux_label(const char *src_path, const char *tgt_pat
     return lsetxattr(src_path, "security.selinux", kFallbackCtx, std::strlen(kFallbackCtx) + 1, 0) == 0;
 }
 
+// VFS 文件/目录/符号链接：使用全版本 untrusted_app 必可读的 u:object_r:system_file:s0
 inline bool apply_vfs_readable_selinux_label(const char *src_path, bool force_ctx_mounted) noexcept {
     if (force_ctx_mounted) return true;
     static constexpr const char *kSysFileCtx = "u:object_r:system_file:s0";
     return lsetxattr(src_path, "security.selinux", kSysFileCtx, std::strlen(kSysFileCtx) + 1, 0) == 0;
+}
+
+inline bool mkdir_vfs_labeled(const char *path, bool force_ctx_mounted) noexcept {
+    if (mkdir(path, 0755) != 0 && errno != EEXIST) return false;
+    chmod(path, 0755);
+    return apply_vfs_readable_selinux_label(path, force_ctx_mounted);
+}
+
+inline bool write_vfs_small_file(const char *path, const char *data, size_t len, bool force_ctx_mounted) noexcept {
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, data + off, len - off);
+        if (n <= 0) break;
+        off += static_cast<size_t>(n);
+    }
+    close(fd);
+    if (off != len) return false;
+    chmod(path, 0444);
+    return apply_vfs_readable_selinux_label(path, force_ctx_mounted);
+}
+
+inline bool read_sysfs_small_file(const char *path, char *out_buf, size_t out_cap, size_t *out_len) noexcept {
+    if (out_len) *out_len = 0;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n = read(fd, out_buf, out_cap - 1);
+    close(fd);
+    if (n <= 0) return false;
+    out_buf[n] = '\0';
+    if (out_len) *out_len = static_cast<size_t>(n);
+    return true;
+}
+
+inline void snapshot_sysfs_subdir_shallow(
+    const char *src_dir,
+    const char *dst_dir,
+    bool force_ctx_mounted,
+    int depth) noexcept {
+    if (depth > 2) return;
+    DIR *dir = opendir(src_dir);
+    if (!dir) return;
+    if (!mkdir_vfs_labeled(dst_dir, force_ctx_mounted)) {
+        closedir(dir);
+        return;
+    }
+
+    char src_child[256];
+    char dst_child[256];
+    char fbuf[4096];
+
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        std::snprintf(src_child, sizeof(src_child), "%s/%s", src_dir, ent->d_name);
+        std::snprintf(dst_child, sizeof(dst_child), "%s/%s", dst_dir, ent->d_name);
+
+        struct stat st{};
+        if (lstat(src_child, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            snapshot_sysfs_subdir_shallow(src_child, dst_child, force_ctx_mounted, depth + 1);
+        } else if (S_ISREG(st.st_mode) && (st.st_mode & S_IRUSR)) {
+            size_t flen = 0;
+            if (read_sysfs_small_file(src_child, fbuf, sizeof(fbuf), &flen) && flen > 0) {
+                write_vfs_small_file(dst_child, fbuf, flen, force_ctx_mounted);
+            }
+        }
+    }
+    closedir(dir);
 }
 
 inline uint8_t prepare_stage_dir_in_worker(
@@ -1227,17 +1385,56 @@ inline MountNsExecSummary companion_handle_vfs_mount_ns_sync(int vfs_fd, int32_t
         vfs_jobs.push_back(std::move(j));
     }
 
-    summary.vfs_requested = vfs_count;
+    uint32_t topo_pol_cnt = 0;
+    read_full(vfs_fd, &topo_pol_cnt, sizeof(topo_pol_cnt));
+    if (topo_pol_cnt > kMaxTopoPolicies) topo_pol_cnt = kMaxTopoPolicies;
+    std::vector<TopoPolicyJob> topo_policies;
+    topo_policies.reserve(topo_pol_cnt);
+    for (uint32_t i = 0; i < topo_pol_cnt; ++i) {
+        TopoPolicyJob tp{};
+        read_full(vfs_fd, &tp.policy_id, sizeof(tp.policy_id));
+        read_full(vfs_fd, &tp.first_core, sizeof(tp.first_core));
+        read_full(vfs_fd, &tp.last_core, sizeof(tp.last_core));
+        read_full(vfs_fd, &tp.min_freq_khz, sizeof(tp.min_freq_khz));
+        read_full(vfs_fd, &tp.max_freq_khz, sizeof(tp.max_freq_khz));
+        tp.opp_freqs = read_str(vfs_fd);
+        tp.time_in_state = read_str(vfs_fd);
+        topo_policies.push_back(std::move(tp));
+    }
+
+    uint32_t topo_core_cnt = 0;
+    uint32_t topo_total_cores = 0;
+    read_full(vfs_fd, &topo_core_cnt, sizeof(topo_core_cnt));
+    read_full(vfs_fd, &topo_total_cores, sizeof(topo_total_cores));
+    if (topo_core_cnt > kMaxTopoMismatchCores) topo_core_cnt = kMaxTopoMismatchCores;
+    std::vector<TopoCoreJob> topo_cores;
+    topo_cores.reserve(topo_core_cnt);
+    for (uint32_t i = 0; i < topo_core_cnt; ++i) {
+        TopoCoreJob tc{};
+        read_full(vfs_fd, &tc.core_id, sizeof(tc.core_id));
+        read_full(vfs_fd, &tc.policy_id, sizeof(tc.policy_id));
+        read_full(vfs_fd, &tc.first_core, sizeof(tc.first_core));
+        read_full(vfs_fd, &tc.last_core, sizeof(tc.last_core));
+        read_full(vfs_fd, &tc.capacity, sizeof(tc.capacity));
+        tc.midr_el1 = read_str(vfs_fd);
+        topo_cores.push_back(std::move(tc));
+    }
+
+    summary.vfs_requested = vfs_count + (topo_pol_cnt > 0 ? 1u : 0u) + topo_core_cnt;
     std::vector<uint8_t> vfs_results(vfs_count, 0);
+    uint8_t topo_pol_mounted = 0;
+    uint8_t topo_core_mounted = 0;
 
     auto send_reply = [&]() {
         if (vfs_count > 0) write_full(vfs_fd, vfs_results.data(), vfs_results.size());
+        write_full(vfs_fd, &topo_pol_mounted, sizeof(topo_pol_mounted));
+        write_full(vfs_fd, &topo_core_mounted, sizeof(topo_core_mounted));
         write_full(vfs_fd, &summary.live_nodes, sizeof(summary.live_nodes));
         write_str(vfs_fd, summary.diag);
     };
 
     char app_ns_path[64] = {0};
-    if (vfs_count == 0 || !check_target_mnt_ns_isolated(app_pid, ppid, app_ns_path, sizeof(app_ns_path))) {
+    if (summary.vfs_requested == 0 || !check_target_mnt_ns_isolated(app_pid, ppid, app_ns_path, sizeof(app_ns_path))) {
         summary.diag = "vfs_skip=ns_not_isolated";
         send_reply();
         return summary;
@@ -1304,6 +1501,7 @@ inline MountNsExecSummary companion_handle_vfs_mount_ns_sync(int vfs_fd, int32_t
                     const bool is_force_ctx = (rep.mode == 2);
                     const bool allow_live   = (rep.mode == 1 || rep.mode == 2);
 
+                    // 1. 挂载常规文件 VFS 节点
                     for (uint32_t i = 0; i < vfs_count; ++i) {
                         const char *tgt = v_paths[i];
                         if (!tgt || tgt[0] != '/') continue;
@@ -1346,6 +1544,246 @@ inline MountNsExecSummary companion_handle_vfs_mount_ns_sync(int vfs_fd, int32_t
 
                         if (!keep_live_fd) close(sfd);
                         if (rep.mode == 3) unlink(src_path);
+                    }
+
+                    // 2. 异构 CPU 拓扑目录级解耦（/sys/devices/system/cpu/cpufreq + 错位 cpuN 目录）
+                    //    仅在纯 RAM tmpfs 模式执行，零闪存损耗、自动随命名空间销毁回收
+                    if (sys_priv && allow_live && topo_pol_cnt > 0 &&
+                        access("/sys/devices/system/cpu/cpufreq", F_OK) == 0) {
+                        // 在覆盖前如实采集宿主机原生调速器与驱动名（严禁捏造 qcom-cpufreq-hw）
+                        char host_gov[128] = {0}, host_avail_gov[256] = {0}, host_drv[128] = {0}, host_lat[64] = {0};
+                        size_t gov_len = 0, agov_len = 0, drv_len = 0, lat_len = 0;
+                        read_sysfs_small_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_governor", host_gov, sizeof(host_gov), &gov_len);
+                        read_sysfs_small_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_available_governors", host_avail_gov, sizeof(host_avail_gov), &agov_len);
+                        read_sysfs_small_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_driver", host_drv, sizeof(host_drv), &drv_len);
+                        read_sysfs_small_file("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_transition_latency", host_lat, sizeof(host_lat), &lat_len);
+
+                        // 2a. 先为错位核心快照真实 sysfs 子目录（此时原 /sys/devices/system/cpu/cpuN 仍完全可见）
+                        char cpu_stage_dirs[kMaxTopoMismatchCores][180];
+                        uint8_t cpu_stage_ready[kMaxTopoMismatchCores] = {0};
+
+                        for (uint32_t i = 0; i < topo_core_cnt; ++i) {
+                            const auto &tc = topo_cores[i];
+                            char real_cpu_dir[128];
+                            std::snprintf(real_cpu_dir, sizeof(real_cpu_dir), "/sys/devices/system/cpu/cpu%d", tc.core_id);
+                            if (access(real_cpu_dir, F_OK) != 0) continue;
+
+                            std::snprintf(cpu_stage_dirs[i], sizeof(cpu_stage_dirs[i]), "%s/c%d", pid_stage_dir, tc.core_id);
+                            if (!mkdir_vfs_labeled(cpu_stage_dirs[i], is_force_ctx)) continue;
+
+                            // 拷贝安全只读常规文件
+                            static const char *const kTopFiles[] = {"uevent", "online", "cpu_capacity", "modalias"};
+                            char s_in[256], s_out[256], fbuf[4096];
+                            for (const char *fn : kTopFiles) {
+                                std::snprintf(s_in, sizeof(s_in), "%s/%s", real_cpu_dir, fn);
+                                std::snprintf(s_out, sizeof(s_out), "%s/%s", cpu_stage_dirs[i], fn);
+                                size_t flen = 0;
+                                if (read_sysfs_small_file(s_in, fbuf, sizeof(fbuf), &flen) && flen > 0) {
+                                    write_vfs_small_file(s_out, fbuf, flen, is_force_ctx);
+                                }
+                            }
+
+                            // 快照 cache / topology / regs 子目录
+                            static const char *const kSubDirs[] = {"cache", "topology", "regs"};
+                            for (const char *sd : kSubDirs) {
+                                std::snprintf(s_in, sizeof(s_in), "%s/%s", real_cpu_dir, sd);
+                                std::snprintf(s_out, sizeof(s_out), "%s/%s", cpu_stage_dirs[i], sd);
+                                snapshot_sysfs_subdir_shallow(s_in, s_out, is_force_ctx, 0);
+                            }
+
+                            // 写入目标拓扑叶节点
+                            std::snprintf(s_out, sizeof(s_out), "%s/online", cpu_stage_dirs[i]);
+                            write_vfs_small_file(s_out, "1\n", 2, is_force_ctx);
+
+                            if (tc.capacity > 0) {
+                                char cap_s[32];
+                                int cn = std::snprintf(cap_s, sizeof(cap_s), "%d\n", tc.capacity);
+                                if (cn > 0) {
+                                    std::snprintf(s_out, sizeof(s_out), "%s/cpu_capacity", cpu_stage_dirs[i]);
+                                    write_vfs_small_file(s_out, cap_s, static_cast<size_t>(cn), is_force_ctx);
+                                }
+                            }
+
+                            char topo_dir[220];
+                            std::snprintf(topo_dir, sizeof(topo_dir), "%s/topology", cpu_stage_dirs[i]);
+                            if (mkdir_vfs_labeled(topo_dir, is_force_ctx)) {
+                                char val_s[64];
+                                int vn = std::snprintf(val_s, sizeof(val_s), "%d\n", tc.core_id);
+                                if (vn > 0) {
+                                    std::snprintf(s_out, sizeof(s_out), "%s/core_id", topo_dir);
+                                    write_vfs_small_file(s_out, val_s, static_cast<size_t>(vn), is_force_ctx);
+                                }
+                                vn = std::snprintf(val_s, sizeof(val_s), "%d\n", tc.first_core);
+                                if (vn > 0) {
+                                    std::snprintf(s_out, sizeof(s_out), "%s/cluster_id", topo_dir);
+                                    write_vfs_small_file(s_out, val_s, static_cast<size_t>(vn), is_force_ctx);
+                                }
+                                std::snprintf(s_out, sizeof(s_out), "%s/physical_package_id", topo_dir);
+                                write_vfs_small_file(s_out, "0\n", 2, is_force_ctx);
+
+                                if (tc.first_core == tc.last_core) {
+                                    vn = std::snprintf(val_s, sizeof(val_s), "%d\n", tc.first_core);
+                                } else {
+                                    vn = std::snprintf(val_s, sizeof(val_s), "%d-%d\n", tc.first_core, tc.last_core);
+                                }
+                                if (vn > 0) {
+                                    std::snprintf(s_out, sizeof(s_out), "%s/core_cpus_list", topo_dir);
+                                    write_vfs_small_file(s_out, val_s, static_cast<size_t>(vn), is_force_ctx);
+                                    std::snprintf(s_out, sizeof(s_out), "%s/core_siblings_list", topo_dir);
+                                    write_vfs_small_file(s_out, val_s, static_cast<size_t>(vn), is_force_ctx);
+                                }
+                                if (topo_total_cores > 0) {
+                                    vn = std::snprintf(val_s, sizeof(val_s), "0-%u\n", topo_total_cores - 1u);
+                                    if (vn > 0) {
+                                        std::snprintf(s_out, sizeof(s_out), "%s/package_cpus_list", topo_dir);
+                                        write_vfs_small_file(s_out, val_s, static_cast<size_t>(vn), is_force_ctx);
+                                    }
+                                }
+                            }
+
+                            if (!tc.midr_el1.empty()) {
+                                char regs_dir[220], id_dir[240];
+                                std::snprintf(regs_dir, sizeof(regs_dir), "%s/regs", cpu_stage_dirs[i]);
+                                std::snprintf(id_dir, sizeof(id_dir), "%s/regs/identification", cpu_stage_dirs[i]);
+                                if (mkdir_vfs_labeled(regs_dir, is_force_ctx) && mkdir_vfs_labeled(id_dir, is_force_ctx)) {
+                                    std::string m_val = tc.midr_el1 + "\n";
+                                    std::snprintf(s_out, sizeof(s_out), "%s/midr_el1", id_dir);
+                                    write_vfs_small_file(s_out, m_val.data(), m_val.size(), is_force_ctx);
+                                }
+                            }
+
+                            // 关键解耦：为错位核心创建指向目标集群的独立 cpufreq 符号链接
+                            char lnk_path[220], lnk_tgt[64];
+                            std::snprintf(lnk_path, sizeof(lnk_path), "%s/cpufreq", cpu_stage_dirs[i]);
+                            std::snprintf(lnk_tgt, sizeof(lnk_tgt), "../cpufreq/policy%d", tc.policy_id);
+                            if (symlink(lnk_tgt, lnk_path) == 0 &&
+                                apply_vfs_readable_selinux_label(lnk_path, is_force_ctx)) {
+                                cpu_stage_ready[i] = 1;
+                            }
+                        }
+
+                        // 2b. 构建目标 /sys/devices/system/cpu/cpufreq 合成目录（含各簇 policy* 与活体频点）
+                        char cpufreq_stage[180];
+                        std::snprintf(cpufreq_stage, sizeof(cpufreq_stage), "%s/cpufreq", pid_stage_dir);
+                        if (mkdir_vfs_labeled(cpufreq_stage, is_force_ctx)) {
+                            uint8_t built_pols = 0;
+                            for (uint32_t i = 0; i < topo_pol_cnt; ++i) {
+                                const auto &tp = topo_policies[i];
+                                char pol_dir[210], stats_dir[230], fpath[256], num_s[64];
+                                std::snprintf(pol_dir, sizeof(pol_dir), "%s/policy%d", cpufreq_stage, tp.policy_id);
+                                if (!mkdir_vfs_labeled(pol_dir, is_force_ctx)) continue;
+
+                                int max_n = std::snprintf(num_s, sizeof(num_s), "%d\n", tp.max_freq_khz);
+                                if (max_n > 0) {
+                                    std::snprintf(fpath, sizeof(fpath), "%s/cpuinfo_max_freq", pol_dir);
+                                    write_vfs_small_file(fpath, num_s, static_cast<size_t>(max_n), is_force_ctx);
+                                    std::snprintf(fpath, sizeof(fpath), "%s/scaling_max_freq", pol_dir);
+                                    write_vfs_small_file(fpath, num_s, static_cast<size_t>(max_n), is_force_ctx);
+                                }
+
+                                int min_n = std::snprintf(num_s, sizeof(num_s), "%d\n", tp.min_freq_khz);
+                                if (min_n > 0) {
+                                    std::snprintf(fpath, sizeof(fpath), "%s/cpuinfo_min_freq", pol_dir);
+                                    write_vfs_small_file(fpath, num_s, static_cast<size_t>(min_n), is_force_ctx);
+                                    std::snprintf(fpath, sizeof(fpath), "%s/scaling_min_freq", pol_dir);
+                                    write_vfs_small_file(fpath, num_s, static_cast<size_t>(min_n), is_force_ctx);
+                                }
+
+                                // 活体 scaling_cur_freq + 同 inode 硬链接 cpuinfo_cur_freq
+                                std::snprintf(fpath, sizeof(fpath), "%s/scaling_cur_freq", pol_dir);
+                                int cur_fd = open(fpath, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0444);
+                                if (cur_fd >= 0) {
+                                    int mid_f = tp.min_freq_khz + ((tp.max_freq_khz - tp.min_freq_khz) / 2);
+                                    int cn = std::snprintf(num_s, sizeof(num_s), "%d\n", mid_f);
+                                    if (cn > 0) {
+                                        ssize_t wr = write(cur_fd, num_s, static_cast<size_t>(cn));
+                                        (void)wr;
+                                    }
+                                    chmod(fpath, 0444);
+                                    apply_vfs_readable_selinux_label(fpath, is_force_ctx);
+
+                                    char cur2[256];
+                                    std::snprintf(cur2, sizeof(cur2), "%s/cpuinfo_cur_freq", pol_dir);
+                                    if (link(fpath, cur2) != 0 && cn > 0) {
+                                        write_vfs_small_file(cur2, num_s, static_cast<size_t>(cn), is_force_ctx);
+                                    }
+
+                                    if (rep.live_count < kMaxLiveUpdateNodes) {
+                                        uint8_t slot = rep.live_count++;
+                                        live_fds[slot] = cur_fd;
+                                        rep.live_kinds[slot] = LIVE_NODE_CPUFREQ;
+                                        rep.live_param_a[slot] = tp.min_freq_khz;
+                                        rep.live_param_b[slot] = tp.max_freq_khz;
+                                    } else {
+                                        close(cur_fd);
+                                    }
+                                }
+
+                                // related_cpus / affected_cpus
+                                char cpus_buf[128];
+                                size_t cpos = 0;
+                                for (int c = tp.first_core; c <= tp.last_core && cpos + 8 < sizeof(cpus_buf); ++c) {
+                                    int w = std::snprintf(cpus_buf + cpos, sizeof(cpus_buf) - cpos,
+                                                          c == tp.first_core ? "%d" : " %d", c);
+                                    if (w > 0) cpos += static_cast<size_t>(w);
+                                }
+                                if (cpos + 2 < sizeof(cpus_buf)) {
+                                    cpus_buf[cpos++] = '\n';
+                                    cpus_buf[cpos] = '\0';
+                                }
+                                std::snprintf(fpath, sizeof(fpath), "%s/related_cpus", pol_dir);
+                                write_vfs_small_file(fpath, cpus_buf, cpos, is_force_ctx);
+                                std::snprintf(fpath, sizeof(fpath), "%s/affected_cpus", pol_dir);
+                                write_vfs_small_file(fpath, cpus_buf, cpos, is_force_ctx);
+
+                                if (!tp.opp_freqs.empty()) {
+                                    std::snprintf(fpath, sizeof(fpath), "%s/scaling_available_frequencies", pol_dir);
+                                    write_vfs_small_file(fpath, tp.opp_freqs.data(), tp.opp_freqs.size(), is_force_ctx);
+                                }
+                                if (gov_len > 0) {
+                                    std::snprintf(fpath, sizeof(fpath), "%s/scaling_governor", pol_dir);
+                                    write_vfs_small_file(fpath, host_gov, gov_len, is_force_ctx);
+                                }
+                                if (agov_len > 0) {
+                                    std::snprintf(fpath, sizeof(fpath), "%s/scaling_available_governors", pol_dir);
+                                    write_vfs_small_file(fpath, host_avail_gov, agov_len, is_force_ctx);
+                                }
+                                if (drv_len > 0) {
+                                    std::snprintf(fpath, sizeof(fpath), "%s/scaling_driver", pol_dir);
+                                    write_vfs_small_file(fpath, host_drv, drv_len, is_force_ctx);
+                                }
+                                if (lat_len > 0) {
+                                    std::snprintf(fpath, sizeof(fpath), "%s/cpuinfo_transition_latency", pol_dir);
+                                    write_vfs_small_file(fpath, host_lat, lat_len, is_force_ctx);
+                                }
+
+                                if (!tp.time_in_state.empty()) {
+                                    std::snprintf(stats_dir, sizeof(stats_dir), "%s/stats", pol_dir);
+                                    if (mkdir_vfs_labeled(stats_dir, is_force_ctx)) {
+                                        std::snprintf(fpath, sizeof(fpath), "%s/time_in_state", stats_dir);
+                                        write_vfs_small_file(fpath, tp.time_in_state.data(), tp.time_in_state.size(), is_force_ctx);
+                                    }
+                                }
+                                ++built_pols;
+                            }
+
+                            if (built_pols > 0 &&
+                                mount(cpufreq_stage, "/sys/devices/system/cpu/cpufreq", nullptr, MS_BIND, nullptr) == 0) {
+                                mount(nullptr, "/sys/devices/system/cpu/cpufreq", nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+                                rep.topo_policy_mounted = built_pols;
+
+                                // 2c. 绑定挂载全部错位核心目录，完成与原 policy 的物理隔离
+                                for (uint32_t i = 0; i < topo_core_cnt; ++i) {
+                                    if (!cpu_stage_ready[i]) continue;
+                                    char tgt_cpu[128];
+                                    std::snprintf(tgt_cpu, sizeof(tgt_cpu), "/sys/devices/system/cpu/cpu%d", topo_cores[i].core_id);
+                                    if (mount(cpu_stage_dirs[i], tgt_cpu, nullptr, MS_BIND, nullptr) == 0) {
+                                        mount(nullptr, tgt_cpu, nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+                                        ++rep.topo_core_mounted;
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     if (need_umount) umount2(pid_stage_dir, MNT_DETACH);
@@ -1429,6 +1867,11 @@ inline MountNsExecSummary companion_handle_vfs_mount_ns_sync(int vfs_fd, int32_t
         vfs_results[i] = rep.vfs_results[i];
         if (vfs_results[i] == 1) ++summary.vfs_mounted;
     }
+    topo_pol_mounted  = rep.topo_policy_mounted;
+    topo_core_mounted = rep.topo_core_mounted;
+    if (topo_pol_mounted > 0) {
+        summary.vfs_mounted += 1u + static_cast<uint32_t>(topo_core_mounted);
+    }
 
     if (recv_fd_cnt > 0 && rep.live_count > 0 &&
         g_active_live_threads.load(std::memory_order_relaxed) < 24) {
@@ -1460,11 +1903,20 @@ inline MountNsExecSummary companion_handle_vfs_mount_ns_sync(int vfs_fd, int32_t
     const char *mode_name = (rep.mode == 1) ? "tmpfs-xattr" :
                             (rep.mode == 2) ? "tmpfs-ctx" :
                             (rep.mode == 3) ? "data-xattr" : "none";
-    char diag_buf[192];
+    char diag_buf[224];
     if (summary.vfs_mounted > 0) {
-        std::snprintf(diag_buf, sizeof(diag_buf),
-                      "post_vfs_mode=%s mounted=%u/%u live=%u",
-                      mode_name, summary.vfs_mounted, vfs_count, summary.live_nodes);
+        if (topo_pol_mounted > 0) {
+            std::snprintf(diag_buf, sizeof(diag_buf),
+                          "post_vfs_mode=%s mounted=%u/%u topo=%up+%uc live=%u",
+                          mode_name, summary.vfs_mounted, summary.vfs_requested,
+                          static_cast<unsigned>(topo_pol_mounted),
+                          static_cast<unsigned>(topo_core_mounted),
+                          summary.live_nodes);
+        } else {
+            std::snprintf(diag_buf, sizeof(diag_buf),
+                          "post_vfs_mode=%s mounted=%u/%u live=%u",
+                          mode_name, summary.vfs_mounted, summary.vfs_requested, summary.live_nodes);
+        }
     } else {
         std::snprintf(diag_buf, sizeof(diag_buf),
                       "post_vfs_fallback stage=%u mode=%s errno=%d",
