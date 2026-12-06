@@ -4,9 +4,12 @@
 
 #pragma once
 
-#include <ctime>
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -31,32 +34,63 @@ inline std::vector<int> build_opp_steps(int min_khz, int max_khz) {
     return steps;
 }
 
-// 严格零捏造：仅按用户显式配置的 CPU_CLUSTERS 解析集群，不再凭空脑补骁龙/天玑拓扑
+// 解析 CPU_CLUSTERS：
+// 标准格式: start-end:min_khz:max_khz
+// 可选扩展: start-end:min_khz:max_khz[:cpu_part[:cpu_implementer]]
+// 严格零捏造：未显式填写 cpu_part/implementer 时保持 0（原地保留宿主机原值）
 inline void init_vfs_clusters_lightweight() {
     g_cfg.vfs.clusters.clear();
     if (!g_cfg.vfs.enable_cpu && !g_cfg.vfs.enable_vfs_nodes) return;
     if (g_cfg.vfs.cpu_clusters_spec.empty()) return;
 
     auto segs = split_str(g_cfg.vfs.cpu_clusters_spec, ';');
+    int global_max_freq = 0;
+
     for (const auto &seg : segs) {
         auto parts = split_str(seg, ':');
         if (parts.size() >= 3) {
             auto range = split_str(parts[0], '-');
+            if (range.empty()) continue;
             int c_start = std::atoi(range[0].c_str());
             int c_end = (range.size() >= 2) ? std::atoi(range[1].c_str()) : c_start;
             int f_min = std::atoi(parts[1].c_str());
             int f_max = std::atoi(parts[2].c_str());
-            if (c_start >= 0 && c_end >= c_start && f_max > 0) {
-                CpuClusterSpec cl;
+            if (c_start >= 0 && c_end >= c_start && c_end < 32 && f_max > 0) {
+                CpuClusterSpec cl{};
                 cl.first_core = c_start;
                 cl.last_core = c_end;
                 cl.min_freq_khz = (f_min > 0 && f_min <= f_max) ? f_min : (f_max / 4);
                 cl.max_freq_khz = f_max;
-                cl.cpu_part = (c_end >= 6) ? 0xd87 : 0xd85;
-                cl.capacity = (c_end >= 6) ? 1024 : 768;
+
+                // 高 16 位存可选 implementer，低 16 位存可选 cpu_part；未配均为 0
+                uint32_t part_val = 0;
+                uint32_t impl_val = 0;
+                if (parts.size() >= 4 && !parts[3].empty()) {
+                    part_val = static_cast<uint32_t>(std::strtoul(parts[3].c_str(), nullptr, 0)) & 0xFFFFu;
+                }
+                if (parts.size() >= 5 && !parts[4].empty()) {
+                    impl_val = static_cast<uint32_t>(std::strtoul(parts[4].c_str(), nullptr, 0)) & 0xFFu;
+                }
+                cl.cpu_part = (impl_val << 16) | part_val;
                 cl.opp_freqs_khz = build_opp_steps(cl.min_freq_khz, cl.max_freq_khz);
-                g_cfg.vfs.clusters.push_back(cl);
+
+                if (f_max > global_max_freq) global_max_freq = f_max;
+                g_cfg.vfs.clusters.push_back(std::move(cl));
             }
+        }
+    }
+
+    std::sort(g_cfg.vfs.clusters.begin(), g_cfg.vfs.clusters.end(),
+              [](const CpuClusterSpec &a, const CpuClusterSpec &b) {
+                  return a.first_core < b.first_core;
+              });
+
+    if (global_max_freq > 0) {
+        for (auto &cl : g_cfg.vfs.clusters) {
+            long cap = (static_cast<long>(cl.max_freq_khz) * 1024L) / static_cast<long>(global_max_freq);
+            if (cap < 128L) cap = 128L;
+            if (cap > 1024L) cap = 1024L;
+            cl.capacity = static_cast<int>(cap);
         }
     }
 }
@@ -84,7 +118,26 @@ inline int sample_live_core_freq_khz(int core_idx) noexcept {
     return cl->opp_freqs_khz[idx];
 }
 
-// 仅伪造与已配置集群直接相关的频点/关联核心节点；scaling_driver / scaling_governor 透传原生
+inline std::string format_cluster_opp_freqs(const CpuClusterSpec &cl) {
+    std::ostringstream ss;
+    for (size_t i = 0; i < cl.opp_freqs_khz.size(); ++i) {
+        if (i > 0) ss << " ";
+        ss << cl.opp_freqs_khz[i];
+    }
+    ss << "\n";
+    return ss.str();
+}
+
+inline std::string format_cluster_related_cpus(const CpuClusterSpec &cl) {
+    std::ostringstream ss;
+    for (int c = cl.first_core; c <= cl.last_core; ++c) {
+        if (c > cl.first_core) ss << " ";
+        ss << c;
+    }
+    ss << "\n";
+    return ss.str();
+}
+
 inline bool synthesize_cpufreq_leaf(int core_id, const char *leaf, std::string *out_content, int *out_dyn_core) {
     const CpuClusterSpec *cl = find_cluster_for_core(core_id);
     if (!cl || !leaf || !out_content) return false;
@@ -106,23 +159,11 @@ inline bool synthesize_cpufreq_leaf(int core_id, const char *leaf, std::string *
         return true;
     }
     if (std::strcmp(leaf, "scaling_available_frequencies") == 0) {
-        std::ostringstream ss;
-        for (size_t i = 0; i < cl->opp_freqs_khz.size(); ++i) {
-            if (i > 0) ss << " ";
-            ss << cl->opp_freqs_khz[i];
-        }
-        ss << "\n";
-        *out_content = ss.str();
+        *out_content = format_cluster_opp_freqs(*cl);
         return true;
     }
     if (std::strcmp(leaf, "related_cpus") == 0 || std::strcmp(leaf, "affected_cpus") == 0) {
-        std::ostringstream ss;
-        for (int c = cl->first_core; c <= cl->last_core; ++c) {
-            if (c > cl->first_core) ss << " ";
-            ss << c;
-        }
-        ss << "\n";
-        *out_content = ss.str();
+        *out_content = format_cluster_related_cpus(*cl);
         return true;
     }
     if (std::strcmp(leaf, "stats/time_in_state") == 0) {
@@ -147,36 +188,134 @@ inline int resolve_configured_cpu_cores() noexcept {
     return (max_core >= 0 && max_core < 32) ? (max_core + 1) : 0;
 }
 
-inline bool synthesize_cpu_vfs_node(const std::string &norm, std::string *out_content, int *out_dyn_core) {
-    const int cores = resolve_configured_cpu_cores();
+inline bool cpuinfo_line_key_is(const std::string &line, const char *key) noexcept {
+    size_t klen = std::strlen(key);
+    if (line.size() <= klen || std::memcmp(line.data(), key, klen) != 0) return false;
+    char next = line[klen];
+    return next == ':' || next == ' ' || next == '\t';
+}
 
-    // 严格 0 改动：/proc/cpuinfo 仅在 enable_cpu 开启且已显式配置核数或 Hardware 时生效
+// 读取宿主机真实 /proc/cpuinfo 做原地最小修补：
+// 绝不凭空捏造 BogoMIPS (38.40)、Features、0x41 或 0xd85/0xd87
+inline bool patch_host_cpuinfo_in_place(std::string *out_content) {
+    if (!out_content) return false;
+    const int target_cores = resolve_configured_cpu_cores();
+    const bool has_hw = !g_cfg.vfs.cpu_hardware.empty();
+    bool has_part_override = false;
+    for (const auto &cl : g_cfg.vfs.clusters) {
+        if (cl.cpu_part != 0) {
+            has_part_override = true;
+            break;
+        }
+    }
+    if (target_cores <= 0 && !has_hw && !has_part_override) {
+        return false;
+    }
+
+    FILE *fp = orig_fopen ? orig_fopen("/proc/cpuinfo", "r") : std::fopen("/proc/cpuinfo", "r");
+    if (!fp) return false;
+
+    std::vector<std::string> header_lines;
+    std::vector<std::vector<std::string>> proc_blocks;
+    std::vector<std::string> footer_lines;
+    bool in_proc_block = false;
+
+    char raw[1024];
+    while (std::fgets(raw, sizeof(raw), fp)) {
+        std::string line(raw);
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            in_proc_block = false;
+            continue;
+        }
+        if (cpuinfo_line_key_is(line, "processor")) {
+            proc_blocks.emplace_back();
+            proc_blocks.back().push_back(std::move(line));
+            in_proc_block = true;
+            continue;
+        }
+        if (in_proc_block) {
+            if (cpuinfo_line_key_is(line, "Hardware") ||
+                cpuinfo_line_key_is(line, "Serial") ||
+                cpuinfo_line_key_is(line, "Model")) {
+                in_proc_block = false;
+                footer_lines.push_back(std::move(line));
+            } else {
+                proc_blocks.back().push_back(std::move(line));
+            }
+        } else {
+            if (proc_blocks.empty()) {
+                header_lines.push_back(std::move(line));
+            } else {
+                footer_lines.push_back(std::move(line));
+            }
+        }
+    }
+    if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
+
+    if (proc_blocks.empty()) return false;
+
+    if (target_cores > 0) {
+        if (static_cast<int>(proc_blocks.size()) > target_cores) {
+            proc_blocks.resize(static_cast<size_t>(target_cores));
+        } else {
+            while (static_cast<int>(proc_blocks.size()) < target_cores) {
+                proc_blocks.push_back(proc_blocks.back());
+            }
+        }
+    }
+
+    std::ostringstream ss;
+    for (const auto &hl : header_lines) {
+        ss << hl << "\n";
+    }
+
+    for (size_t i = 0; i < proc_blocks.size(); ++i) {
+        const CpuClusterSpec *cl = find_cluster_for_core(static_cast<int>(i));
+        uint32_t part_val = cl ? (cl->cpu_part & 0xFFFFu) : 0u;
+        uint32_t impl_val = cl ? ((cl->cpu_part >> 16) & 0xFFu) : 0u;
+
+        for (const auto &line : proc_blocks[i]) {
+            if (cpuinfo_line_key_is(line, "processor")) {
+                ss << "processor\t: " << i << "\n";
+            } else if (part_val != 0 && cpuinfo_line_key_is(line, "CPU part")) {
+                ss << "CPU part\t: 0x" << std::hex << part_val << std::dec << "\n";
+            } else if (impl_val != 0 && cpuinfo_line_key_is(line, "CPU implementer")) {
+                ss << "CPU implementer\t: 0x" << std::hex << impl_val << std::dec << "\n";
+            } else {
+                ss << line << "\n";
+            }
+        }
+        ss << "\n";
+    }
+
+    bool replaced_hw = false;
+    for (const auto &fl : footer_lines) {
+        if (has_hw && cpuinfo_line_key_is(fl, "Hardware")) {
+            ss << "Hardware\t: " << g_cfg.vfs.cpu_hardware << "\n";
+            replaced_hw = true;
+        } else {
+            ss << fl << "\n";
+        }
+    }
+    if (has_hw && !replaced_hw) {
+        ss << "Hardware\t: " << g_cfg.vfs.cpu_hardware << "\n";
+    }
+
+    *out_content = ss.str();
+    return true;
+}
+
+inline bool synthesize_cpu_vfs_node(const std::string &norm, std::string *out_content, int *out_dyn_core) {
     if (norm == "/proc/cpuinfo") {
         if (!g_cfg.vfs.enable_cpu) return false;
-        if (cores <= 0 && g_cfg.vfs.cpu_hardware.empty()) return false;
-        int eff_cores = cores > 0 ? cores : 8;
-        std::ostringstream ss;
-        ss << "Processor\t: AArch64 Processor rev 1 (aarch64)\n";
-        for (int i = 0; i < eff_cores; ++i) {
-            const CpuClusterSpec *cl = find_cluster_for_core(i);
-            uint32_t part_id = cl ? cl->cpu_part : (i < 6 ? 0xd85 : 0xd87);
-            ss << "processor\t: " << i << "\n"
-               << "BogoMIPS\t: 38.40\n"
-               << "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm ssbs sb paca pacg dcpodp sve2 sveaes svepmull svebitperm svesha3 svesm4 flagm2 frint svei8mm svebf16 i8mm bf16 dgh bti\n"
-               << "CPU implementer\t: 0x41\n"
-               << "CPU architecture: 8\n"
-               << "CPU variant\t: 0x1\n"
-               << "CPU part\t: 0x" << std::hex << part_id << std::dec << "\n"
-               << "CPU revision\t: 1\n\n";
-        }
-        if (!g_cfg.vfs.cpu_hardware.empty()) {
-            ss << "Hardware\t: " << g_cfg.vfs.cpu_hardware << "\n";
-        }
-        *out_content = ss.str();
-        return true;
+        return patch_host_cpuinfo_in_place(out_content);
     }
 
     if (!g_cfg.vfs.enable_vfs_nodes) return false;
+    const int cores = resolve_configured_cpu_cores();
 
     const char *cpu_sub = nullptr;
     if (norm.rfind("/sys/devices/system/cpu/", 0) == 0) {

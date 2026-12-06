@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -251,6 +252,40 @@ inline bool verify_vfs_sentinel_as_app(const std::string &path, size_t expected_
     return ok;
 }
 
+inline std::vector<int> parse_host_policy_cores(const std::string &policy_dir, int fallback_core) {
+    std::vector<int> out;
+    std::string p = policy_dir + "/related_cpus";
+    FILE *fp = orig_fopen ? orig_fopen(p.c_str(), "r") : std::fopen(p.c_str(), "r");
+    if (!fp) {
+        p = policy_dir + "/affected_cpus";
+        fp = orig_fopen ? orig_fopen(p.c_str(), "r") : std::fopen(p.c_str(), "r");
+    }
+    if (fp) {
+        char buf[128] = {0};
+        if (std::fgets(buf, sizeof(buf), fp)) {
+            const char *cur = buf;
+            while (*cur) {
+                while (*cur && !std::isdigit(static_cast<unsigned char>(*cur))) ++cur;
+                if (!*cur) break;
+                char *endp = nullptr;
+                int a = static_cast<int>(std::strtol(cur, &endp, 10));
+                if (endp && *endp == '-') {
+                    int b = static_cast<int>(std::strtol(endp + 1, &endp, 10));
+                    for (int c = a; c <= b && c < 32; ++c) out.push_back(c);
+                } else {
+                    if (a >= 0 && a < 32) out.push_back(a);
+                }
+                cur = endp ? endp : (cur + 1);
+            }
+        }
+        if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
+    }
+    if (out.empty() && fallback_core >= 0) {
+        out.push_back(fallback_core);
+    }
+    return out;
+}
+
 // ============================================================================
 // Phase 1 (App 侧，preAppSpecialize)：挂载系统属性区并立即 MAP_SHARED 钉入地址空间
 // ============================================================================
@@ -469,18 +504,16 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
     };
     std::vector<VfsMountJob> vfs_jobs;
     std::unordered_map<std::string, size_t> canonical_to_idx;
-    vfs_jobs.reserve(64);
+    vfs_jobs.reserve(80);
 
-    auto add_vfs_node = [&](const std::string &path, uint8_t live_kind = LIVE_NODE_NONE, int32_t pa = 0, int32_t pb = 0) {
-        std::string content;
-        if (live_kind == LIVE_NODE_MEMINFO && g_cfg.vfs.ram_gb > 0) {
-            content = format_meminfo_fixed_width(g_cfg.vfs.ram_gb, 0);
-        } else {
-            int dyn = -1;
-            if (!synthesize_vfs_node_on_demand(path, &content, &dyn) || content.empty()) {
-                return;
-            }
-        }
+    auto add_vfs_node_explicit = [&](
+        const std::string &path,
+        std::string content,
+        uint8_t live_kind = LIVE_NODE_NONE,
+        int32_t pa = 0,
+        int32_t pb = 0,
+        const std::vector<std::string> &extra_aliases = {}) {
+        if (content.empty()) return;
         if (access(path.c_str(), F_OK) != 0 && errno == ENOENT) {
             return;
         }
@@ -491,12 +524,8 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
         auto it = canonical_to_idx.find(canonical);
         if (it != canonical_to_idx.end()) {
             VfsMountJob &existing = vfs_jobs[it->second];
-            bool compatible = (live_kind == LIVE_NODE_CPUFREQ && existing.live_kind == LIVE_NODE_CPUFREQ &&
-                               existing.param_a == pa && existing.param_b == pb) ||
-                              (live_kind == LIVE_NODE_NONE && existing.content == content);
-            if (compatible && path != canonical) {
-                existing.aliases.push_back(path);
-            }
+            if (path != canonical) existing.aliases.push_back(path);
+            for (const auto &al : extra_aliases) existing.aliases.push_back(al);
             return;
         }
 
@@ -509,12 +538,24 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
         job.param_a = pa;
         job.param_b = pb;
         job.aliases.push_back(canonical);
-        if (path != canonical) {
-            job.aliases.push_back(path);
-        }
+        if (path != canonical) job.aliases.push_back(path);
+        for (const auto &al : extra_aliases) job.aliases.push_back(al);
 
         canonical_to_idx[canonical] = vfs_jobs.size();
         vfs_jobs.push_back(std::move(job));
+    };
+
+    auto add_vfs_node = [&](const std::string &path, uint8_t live_kind = LIVE_NODE_NONE, int32_t pa = 0, int32_t pb = 0) {
+        std::string content;
+        if (live_kind == LIVE_NODE_MEMINFO && g_cfg.vfs.ram_gb > 0) {
+            content = format_meminfo_fixed_width(g_cfg.vfs.ram_gb, 0);
+        } else {
+            int dyn = -1;
+            if (!synthesize_vfs_node_on_demand(path, &content, &dyn) || content.empty()) {
+                return;
+            }
+        }
+        add_vfs_node_explicit(path, std::move(content), live_kind, pa, pb);
     };
 
     if (g_cfg.vfs.enable_cpu) {
@@ -544,24 +585,106 @@ inline MountNsExecSummary request_vfs_mount_ns_in_post_specialize(int vfs_fd) {
         };
         for (const char *p : kSysNodes) add_vfs_node(p);
 
-        int cores = (g_cfg.vfs.cpu_cores > 0 && g_cfg.vfs.cpu_cores <= 16) ? g_cfg.vfs.cpu_cores : 0;
+        // 1. 独立每核拓扑与识别节点（非 cpufreq 符号链接，无冲突）
+        const int cores = resolve_configured_cpu_cores();
         for (int i = 0; i < cores; ++i) {
-            const CpuClusterSpec *cl = find_cluster_for_core(i);
-            int min_f = cl ? cl->min_freq_khz : 614400;
-            int max_f = cl ? cl->max_freq_khz : 3532800;
             std::string pfx = "/sys/devices/system/cpu/cpu" + std::to_string(i) + "/";
             add_vfs_node(pfx + "online");
             add_vfs_node(pfx + "cpu_capacity");
             add_vfs_node(pfx + "regs/identification/midr_el1");
+            add_vfs_node(pfx + "topology/core_id");
+            add_vfs_node(pfx + "topology/cluster_id");
+            add_vfs_node(pfx + "topology/physical_package_id");
             add_vfs_node(pfx + "topology/core_cpus_list");
-            add_vfs_node(pfx + "cpufreq/scaling_cur_freq", LIVE_NODE_CPUFREQ, min_f, max_f);
-            add_vfs_node(pfx + "cpufreq/cpuinfo_cur_freq");
-            add_vfs_node(pfx + "cpufreq/cpuinfo_max_freq");
-            add_vfs_node(pfx + "cpufreq/cpuinfo_min_freq");
-            add_vfs_node(pfx + "cpufreq/scaling_max_freq");
-            add_vfs_node(pfx + "cpufreq/scaling_min_freq");
-            add_vfs_node(pfx + "cpufreq/scaling_governor");
-            add_vfs_node(pfx + "cpufreq/scaling_driver");
+        }
+
+        // 2. cpufreq policy 精准映射（仅在显式配置了 CPU_CLUSTERS 时挂载，0 硬编码兜底）
+        if (!g_cfg.vfs.clusters.empty()) {
+            struct HostPolicyInfo {
+                int policy_idx = 0;
+                std::string dir_path;
+                std::vector<int> host_cores;
+            };
+            std::vector<HostPolicyInfo> host_policies;
+            DIR *pdir = opendir("/sys/devices/system/cpu/cpufreq");
+            if (pdir) {
+                struct dirent *ent = nullptr;
+                while ((ent = readdir(pdir)) != nullptr) {
+                    if (std::strncmp(ent->d_name, "policy", 6) != 0) continue;
+                    if (!std::isdigit(static_cast<unsigned char>(ent->d_name[6]))) continue;
+                    int idx = std::atoi(ent->d_name + 6);
+                    std::string full = std::string("/sys/devices/system/cpu/cpufreq/") + ent->d_name;
+                    host_policies.push_back({idx, full, parse_host_policy_cores(full, idx)});
+                }
+                closedir(pdir);
+            }
+            std::sort(host_policies.begin(), host_policies.end(),
+                      [](const HostPolicyInfo &a, const HostPolicyInfo &b) {
+                          return a.policy_idx < b.policy_idx;
+                      });
+
+            const bool exact_cluster_count = (host_policies.size() == g_cfg.vfs.clusters.size());
+
+            for (size_t k = 0; k < host_policies.size(); ++k) {
+                const auto &hp = host_policies[k];
+                const CpuClusterSpec *chosen = nullptr;
+
+                if (exact_cluster_count) {
+                    chosen = &g_cfg.vfs.clusters[k];
+                } else {
+                    // 簇数不同时，取该 policy 所含核心中目标主频最高的簇，避免吞掉超大核峰值频率
+                    for (int c : hp.host_cores) {
+                        const CpuClusterSpec *cand = find_cluster_for_core(c);
+                        if (cand && (!chosen || cand->max_freq_khz > chosen->max_freq_khz)) {
+                            chosen = cand;
+                        }
+                    }
+                    if (!chosen) {
+                        chosen = &g_cfg.vfs.clusters[std::min(k, g_cfg.vfs.clusters.size() - 1)];
+                    }
+                }
+                if (!chosen) continue;
+
+                auto make_cpu_aliases = [&](const char *leaf) {
+                    std::vector<std::string> al;
+                    for (int c : hp.host_cores) {
+                        al.push_back("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/" + leaf);
+                    }
+                    return al;
+                };
+
+                int init_cur = chosen->opp_freqs_khz.empty()
+                                   ? chosen->max_freq_khz
+                                   : chosen->opp_freqs_khz[chosen->opp_freqs_khz.size() / 2];
+                std::string cur_s = std::to_string(init_cur) + "\n";
+                std::string max_s = std::to_string(chosen->max_freq_khz) + "\n";
+                std::string min_s = std::to_string(chosen->min_freq_khz) + "\n";
+                std::string opp_s = format_cluster_opp_freqs(*chosen);
+
+                add_vfs_node_explicit(hp.dir_path + "/scaling_cur_freq", cur_s,
+                                      LIVE_NODE_CPUFREQ, chosen->min_freq_khz, chosen->max_freq_khz,
+                                      make_cpu_aliases("scaling_cur_freq"));
+                add_vfs_node_explicit(hp.dir_path + "/cpuinfo_cur_freq", cur_s,
+                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("cpuinfo_cur_freq"));
+                add_vfs_node_explicit(hp.dir_path + "/cpuinfo_max_freq", max_s,
+                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("cpuinfo_max_freq"));
+                add_vfs_node_explicit(hp.dir_path + "/scaling_max_freq", max_s,
+                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("scaling_max_freq"));
+                add_vfs_node_explicit(hp.dir_path + "/cpuinfo_min_freq", min_s,
+                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("cpuinfo_min_freq"));
+                add_vfs_node_explicit(hp.dir_path + "/scaling_min_freq", min_s,
+                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("scaling_min_freq"));
+                add_vfs_node_explicit(hp.dir_path + "/scaling_available_frequencies", opp_s,
+                                      LIVE_NODE_NONE, 0, 0, make_cpu_aliases("scaling_available_frequencies"));
+
+                if (exact_cluster_count) {
+                    std::string rel_s = format_cluster_related_cpus(*chosen);
+                    add_vfs_node_explicit(hp.dir_path + "/related_cpus", rel_s,
+                                          LIVE_NODE_NONE, 0, 0, make_cpu_aliases("related_cpus"));
+                    add_vfs_node_explicit(hp.dir_path + "/affected_cpus", rel_s,
+                                          LIVE_NODE_NONE, 0, 0, make_cpu_aliases("affected_cpus"));
+                }
+            }
         }
     }
 
@@ -759,7 +882,6 @@ inline void cleanup_stale_stage_dirs_throttled() {
     closedir(dir);
 }
 
-// 系统属性区：克隆原文件真实 SELinux 标签 (u:object_r:*_prop:s0)
 inline bool apply_cloned_selinux_label(const char *src_path, const char *tgt_path, bool force_ctx_mounted) noexcept {
     if (force_ctx_mounted) return true;
     static constexpr const char *kFallbackCtx = "u:object_r:system_file:s0";
@@ -775,7 +897,6 @@ inline bool apply_cloned_selinux_label(const char *src_path, const char *tgt_pat
     return lsetxattr(src_path, "security.selinux", kFallbackCtx, std::strlen(kFallbackCtx) + 1, 0) == 0;
 }
 
-// VFS 文件节点：直接使用全版本 untrusted_app 必可读的 u:object_r:system_file:s0，避免 tmpfs 贴 proc/sysfs 标签被 SELinux 拒绝
 inline bool apply_vfs_readable_selinux_label(const char *src_path, bool force_ctx_mounted) noexcept {
     if (force_ctx_mounted) return true;
     static constexpr const char *kSysFileCtx = "u:object_r:system_file:s0";
