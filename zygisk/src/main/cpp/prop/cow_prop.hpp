@@ -13,11 +13,15 @@
 namespace mirage {
 
 struct NativePropSpoofStats {
-    uint32_t patched_existing = 0;
-    uint32_t inserted_new     = 0;
-    uint32_t remapped_vmas    = 0;
-    uint32_t verified_ok      = 0;
-    uint32_t skipped_props    = 0;
+    uint32_t patched_existing  = 0;
+    uint32_t inserted_new      = 0;
+    uint32_t remapped_vmas     = 0;
+    uint32_t synthesized_areas = 0;
+    uint32_t verified_ok       = 0;
+    uint32_t skipped_props     = 0;
+    bool used_anon_redirect    = false;
+    bool vma_named_ok          = false;
+    std::string diag;
 };
 
 struct PropAreaVmaInfo {

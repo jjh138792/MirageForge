@@ -90,6 +90,20 @@ MountNsExecSummary request_prop_mount_ns_in_pre_specialize(int fd) {
         }
     }
 
+    // 缺失跨品牌属性存在时，预先触发常规基准键以确保 default_prop / build_prop 等上下文区已懒加载映射
+    if (!missing.empty()) {
+        static const char *const kWarmupKeys[] = {
+            "ro.build.id",
+            "ro.product.model",
+            "ro.build.fingerprint",
+            "ro.hardware",
+            "ro.debuggable",
+        };
+        for (const char *wk : kWarmupKeys) {
+            (void)orig_system_property_find(wk);
+        }
+    }
+
     std::vector<PropAreaVmaInfo> vmas = scan_self_prop_area_vmas(orig_fopen, orig_fclose);
     std::unordered_map<std::string, size_t> ctx_to_idx;
     for (size_t i = 0; i < vmas.size(); ++i) {

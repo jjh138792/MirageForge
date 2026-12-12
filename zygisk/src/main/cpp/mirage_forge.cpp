@@ -173,7 +173,7 @@ public:
             unshare(CLONE_NEWNS);
         }
 
-        // 2. 系统属性三引擎自适应执行与降级：MountNS -> 纯 COW -> Hook
+        // 2. 系统属性三引擎自适应执行与降级：MountNS -> 匿名重定向 COW / 原地 COW -> Hook
         final_prop_verified_ = 0;
         final_prop_inserted_ = 0;
         status_diag_ = prop_ns_sum.diag;
@@ -204,8 +204,12 @@ public:
                     final_prop_verified_ = cow_st.verified_ok;
                     final_prop_inserted_ = cow_st.inserted_new;
                     if (!status_diag_.empty()) status_diag_ += "|";
-                    status_diag_ += "cow_vmas=" + std::to_string(cow_st.remapped_vmas) +
-                                    ",ins=" + std::to_string(cow_st.inserted_new);
+                    if (!cow_st.diag.empty()) {
+                        status_diag_ += cow_st.diag;
+                    } else {
+                        status_diag_ += "cow_vmas=" + std::to_string(cow_st.remapped_vmas) +
+                                        ",ins=" + std::to_string(cow_st.inserted_new);
+                    }
                 } else {
                     g_cfg.build.effective_prop_mode = PropSpoofMode::HOOK;
                     if (!status_diag_.empty()) status_diag_ += "|";
