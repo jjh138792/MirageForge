@@ -3,8 +3,9 @@
 // MirageForge: https://github.com/jjh138792/MirageForge
 
 use crate::daemon::get_running_daemon_pid;
-use crate::fs_atomic::{ensure_dir, is_safe_token, read_file_str, write_file_atomic};
-use crate::models::{DATA_ROOT_DIR, KNOWN_PKGS_DB};
+use crate::db;
+use crate::fs_atomic::{is_safe_token, read_file_str};
+use crate::models::KNOWN_PKGS_DB;
 use crate::store::StoreEngine;
 use std::collections::BTreeSet;
 use std::ffi::CString;
@@ -93,6 +94,11 @@ pub fn parse_installed_user_packages() -> BTreeSet<String> {
 }
 
 fn load_known_packages() -> BTreeSet<String> {
+    if let Ok(conn) = db::open_db() {
+        if let Some(set) = db::load_known_pkgs(&conn) {
+            return set;
+        }
+    }
     let mut known = BTreeSet::new();
     let raw = read_file_str(KNOWN_PKGS_DB);
     for line in raw.lines() {
@@ -105,14 +111,9 @@ fn load_known_packages() -> BTreeSet<String> {
 }
 
 fn save_known_packages(pkgs: &BTreeSet<String>) {
-    ensure_dir(DATA_ROOT_DIR, 0o700);
-    let mut out = String::with_capacity(pkgs.len() * 28 + 48);
-    out.push_str("# MirageForge Known User Packages Snapshot\n");
-    for p in pkgs {
-        out.push_str(p);
-        out.push('\n');
+    if let Ok(conn) = db::open_db() {
+        let _ = db::save_known_pkgs(&conn, pkgs);
     }
-    write_file_atomic(KNOWN_PKGS_DB, &out, 0o600);
 }
 
 fn is_excluded_package(pkg: &str, user_excludes: &[String]) -> bool {
@@ -141,7 +142,7 @@ fn is_excluded_package(pkg: &str, user_excludes: &[String]) -> bool {
 
 /// 执行单次包名快照比对：
 /// - init_only = true 或尚未建立基线时：仅写入当前存量应用快照，不触发自动伪装
-/// - 检测到新安装且未排除的应用时：热读取 auto_spoof.json 与 StoreEngine，原子写入并编译 .conf
+/// - 检测到新安装且未排除的应用时：热读取 SQLite 中的 auto_spoof 与 StoreEngine，原子写入并编译 .conf
 pub fn scan_once(init_only: bool) -> usize {
     let mut current = parse_installed_user_packages();
     if current.is_empty() {

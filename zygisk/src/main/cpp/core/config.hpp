@@ -25,6 +25,7 @@ constexpr const char *CLI_BIN_PATH        = "/data/adb/modules/mirage_forge/bin/
 constexpr const char *DATA_ROOT_DIR       = "/data/adb/mirage_forge";
 constexpr const char *ROUTES_DB_PATH      = "/data/adb/mirage_forge/routes.db";
 constexpr const char *APPS_CONF_DIR       = "/data/adb/mirage_forge/apps";
+constexpr const char *SYNC_STAMP_PATH     = "/data/adb/mirage_forge/apps/.sync_stamp";
 constexpr const char *LAUNCH_LOG_PATH     = "/data/adb/mirage_forge/launch_history.log";
 constexpr const char *RUNTIME_STATUS_PATH = "/data/adb/mirage_forge/runtime_status.json";
 

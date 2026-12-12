@@ -2,7 +2,7 @@
 // Copyright (c) 2025-2026 jjh138792
 // MirageForge: https://github.com/jjh138792/MirageForge
 
-use crate::fs_atomic::{ensure_dir, is_safe_token, write_file_atomic};
+use crate::fs_atomic::{is_safe_token, write_file_atomic};
 use crate::models::*;
 use crate::store::StoreEngine;
 use serde::{Deserialize, Serialize};
@@ -152,17 +152,10 @@ pub fn import_backup_from_json(
             auto_cfg.enabled = false;
         }
         store.auto_spoof = auto_cfg;
-        ensure_dir(DATA_ROOT_DIR, 0o700);
-        let auto_payload =
-            serde_json::to_string_pretty(&store.auto_spoof).unwrap_or_else(|_| "{}".into()) + "\n";
-        let _ = write_file_atomic(AUTO_SPOOF_JSON, &auto_payload, 0o600);
         auto_imported = true;
     } else if replace_mode && !store.templates.contains_key(&store.auto_spoof.tpl_id) {
         store.auto_spoof.enabled = false;
         store.auto_spoof.tpl_id.clear();
-        let auto_payload =
-            serde_json::to_string_pretty(&store.auto_spoof).unwrap_or_else(|_| "{}".into()) + "\n";
-        let _ = write_file_atomic(AUTO_SPOOF_JSON, &auto_payload, 0o600);
     }
 
     let saved = store.save_all_and_compile();

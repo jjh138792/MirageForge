@@ -54,7 +54,11 @@ impl DaemonState {
     }
 
     fn current_routes_mtime() -> Option<SystemTime> {
-        fs::metadata(ROUTES_DB).ok()?.modified().ok()
+        fs::metadata(SYNC_STAMP_FILE)
+            .or_else(|_| fs::metadata(ROUTES_DB))
+            .ok()?
+            .modified()
+            .ok()
     }
 
     pub fn reload_from_disk(&mut self) {
@@ -132,11 +136,8 @@ impl DaemonState {
                 self.runtime_status.remove(&oldest_key);
             }
         }
+        StoreEngine::upsert_runtime_status(&pkg, &rec);
         self.runtime_status.insert(pkg, rec);
-        let payload =
-            serde_json::to_string_pretty(&self.runtime_status).unwrap_or_else(|_| "{}".into());
-        ensure_dir(DATA_ROOT_DIR, 0o700);
-        write_file_atomic(RUNTIME_STATUS_FILE, &(payload + "\n"), 0o600);
     }
 
     fn clear_runtime_status(&mut self) {

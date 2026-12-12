@@ -8,8 +8,10 @@ use std::fs;
 
 pub const MODULE_PROP_PATH: &str = "/data/adb/modules/mirage_forge/module.prop";
 pub const DATA_ROOT_DIR: &str = "/data/adb/mirage_forge";
+pub const MIRAGE_DB: &str = "/data/adb/mirage_forge/mirage.db";
 pub const TPL_DIR: &str = "/data/adb/mirage_forge/templates";
 pub const APPS_DIR: &str = "/data/adb/mirage_forge/apps";
+pub const SYNC_STAMP_FILE: &str = "/data/adb/mirage_forge/apps/.sync_stamp";
 pub const ROUTES_DB: &str = "/data/adb/mirage_forge/routes.db";
 pub const CONFIG_JSON: &str = "/data/adb/mirage_forge/config.json";
 pub const AUTO_SPOOF_JSON: &str = "/data/adb/mirage_forge/auto_spoof.json";
@@ -55,7 +57,7 @@ pub fn read_module_meta() -> ModuleMeta {
         version = env!("CARGO_PKG_VERSION").to_string();
     }
     if version_code == 0 {
-        version_code = 140;
+        version_code = 150;
     }
 
     ModuleMeta {
@@ -626,7 +628,7 @@ pub struct RuntimeStatusEntry {
 }
 
 // ============================================================================
-// v1.4.0 私有 UDS JSON-RPC 协议与飞行记录仪基础数据模型
+// 私有 UDS JSON-RPC 协议与飞行记录仪基础数据模型
 // ============================================================================
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {

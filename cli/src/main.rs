@@ -7,6 +7,7 @@ mod audit;
 mod backup;
 mod compiler;
 mod daemon;
+mod db;
 mod device_info;
 mod fs_atomic;
 mod ipc;

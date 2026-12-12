@@ -503,7 +503,7 @@ struct CompanionCache {
             cached_version = read_module_prop_version();
         }
         struct stat db_st{};
-        if (stat(ROUTES_DB_PATH, &db_st) != 0) {
+        if (stat(SYNC_STAMP_PATH, &db_st) != 0 && stat(ROUTES_DB_PATH, &db_st) != 0) {
             pkg_configs.clear();
             last_sec = 0;
             last_nsec = 0;

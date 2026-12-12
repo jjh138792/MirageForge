@@ -3,14 +3,17 @@
 // MirageForge: https://github.com/jjh138792/MirageForge
 
 use crate::compiler::compile_modular_conf;
+use crate::db;
 use crate::fs_atomic::{
     ensure_dir, ensure_empty_log_file, is_safe_token, read_file_str, write_file_atomic,
 };
 use crate::ipc;
 use crate::models::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
+use std::path::Path;
 use std::process::{self, Command};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct StoreEngine {
     pub meta: ModuleMeta,
@@ -37,13 +40,22 @@ impl StoreEngine {
             == Some(process::id())
     }
 
+    pub fn touch_sync_stamp() {
+        ensure_dir(APPS_DIR, 0o700);
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        write_file_atomic(SYNC_STAMP_FILE, &format!("{}\n", stamp), 0o600);
+    }
+
     pub fn init_storage(&mut self, seed_defaults: bool) {
         ensure_dir(DATA_ROOT_DIR, 0o700);
-        ensure_dir(TPL_DIR, 0o700);
         ensure_dir(APPS_DIR, 0o700);
         ensure_empty_log_file(PROBE_LOG_FILE, 0o600);
         ensure_empty_log_file(CRASH_LOG_FILE, 0o600);
 
+        self.migrate_legacy_if_needed();
         self.load_all();
         if seed_defaults && self.templates.is_empty() {
             self.seed_flagship_presets();
@@ -51,11 +63,27 @@ impl StoreEngine {
         }
     }
 
-    pub fn load_all(&mut self) {
-        self.meta = read_module_meta();
-        self.templates.clear();
-        self.routes.clear();
-        self.auto_spoof = Self::load_auto_spoof_file();
+    /// 首次检测到 mirage.db 为空且存在 v1.4.x 文本/JSON 存储文件时，单事务无损迁入 SQLite
+    fn migrate_legacy_if_needed(&mut self) {
+        let mut conn = match db::open_db() {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        if !db::is_db_empty(&conn) {
+            return;
+        }
+
+        let has_legacy = Path::new(ROUTES_DB).exists()
+            || Path::new(TPL_DIR).exists()
+            || Path::new(CONFIG_JSON).exists()
+            || Path::new(AUTO_SPOOF_JSON).exists();
+        if !has_legacy {
+            return;
+        }
+
+        let mut legacy_tpls = BTreeMap::new();
+        let mut legacy_routes = BTreeMap::new();
+        let mut legacy_auto = Self::load_legacy_auto_spoof_file();
 
         if let Ok(entries) = fs::read_dir(TPL_DIR) {
             for entry in entries.flatten() {
@@ -64,7 +92,7 @@ impl StoreEngine {
                     if let Ok(raw) = fs::read_to_string(&path) {
                         if let Some(tpl) = Self::deserialize_tpl(&raw) {
                             if is_safe_token(&tpl.id) {
-                                self.templates.insert(tpl.id.clone(), tpl);
+                                legacy_tpls.insert(tpl.id.clone(), tpl);
                             }
                         }
                     }
@@ -72,24 +100,24 @@ impl StoreEngine {
             }
         }
 
-        if self.templates.is_empty() {
+        if legacy_tpls.is_empty() {
             let cfg_raw = read_file_str(CONFIG_JSON);
             if let Ok(parsed) = serde_json::from_str::<FullStateExport>(&cfg_raw) {
                 for (id, tpl) in parsed.templates {
                     if is_safe_token(&id) {
-                        self.templates.insert(id, tpl);
+                        legacy_tpls.insert(id, tpl);
                     }
                 }
                 for (pkg, mut r) in parsed.app_routes {
                     r.pkg_name = pkg.clone();
                     r.normalize();
                     if r.is_any_enabled() {
-                        self.routes.insert(pkg, r);
+                        legacy_routes.insert(pkg, r);
                     }
                 }
-                if self.auto_spoof.tpl_id.is_empty() && !parsed.auto_spoof.tpl_id.is_empty() {
-                    self.auto_spoof = parsed.auto_spoof;
-                    self.auto_spoof.normalize();
+                if legacy_auto.tpl_id.is_empty() && !parsed.auto_spoof.tpl_id.is_empty() {
+                    legacy_auto = parsed.auto_spoof;
+                    legacy_auto.normalize();
                 }
             }
         }
@@ -174,19 +202,78 @@ impl StoreEngine {
                 };
                 r.normalize();
                 if r.is_any_enabled() {
-                    self.routes.insert(r.pkg_name.clone(), r);
+                    legacy_routes.insert(r.pkg_name.clone(), r);
+                }
+            }
+        }
+
+        if !legacy_tpls.is_empty() || !legacy_routes.is_empty() || legacy_auto.enabled {
+            if db::save_all_state(&mut conn, &legacy_tpls, &legacy_routes, &legacy_auto).is_ok() {
+                // 保留旧 routes.db 备份，方便极端情况降级回 v1.4.0
+                if Path::new(ROUTES_DB).exists() {
+                    let bak = format!("{}.v14.bak", ROUTES_DB);
+                    let _ = fs::rename(ROUTES_DB, bak);
+                }
+                Self::touch_sync_stamp();
+            }
+        }
+
+        // 顺带迁移存量应用快照 known_pkgs.db
+        if Path::new(KNOWN_PKGS_DB).exists() {
+            let mut known = BTreeSet::new();
+            for line in read_file_str(KNOWN_PKGS_DB).lines() {
+                let tr = line.trim();
+                if !tr.is_empty() && !tr.starts_with('#') && is_safe_token(tr) {
+                    known.insert(tr.to_string());
+                }
+            }
+            if !known.is_empty() {
+                let _ = db::save_known_pkgs(&conn, &known);
+            }
+        }
+
+        // 顺带迁移运行态状态 runtime_status.json
+        if Path::new(RUNTIME_STATUS_FILE).exists() {
+            let raw = read_file_str(RUNTIME_STATUS_FILE);
+            if let Ok(map) = serde_json::from_str::<BTreeMap<String, RuntimeStatusEntry>>(&raw) {
+                for (pkg, rec) in &map {
+                    if is_safe_token(pkg) {
+                        let _ = db::upsert_runtime_status(&conn, pkg, rec);
+                    }
                 }
             }
         }
     }
 
-    pub fn load_auto_spoof_file() -> AutoSpoofConfig {
+    pub fn load_all(&mut self) {
+        self.meta = read_module_meta();
+        self.templates.clear();
+        self.routes.clear();
+        self.auto_spoof = AutoSpoofConfig::default();
+
+        if let Ok(conn) = db::open_db() {
+            self.templates = db::load_templates(&conn);
+            self.routes = db::load_routes(&conn);
+            self.auto_spoof = db::load_auto_spoof(&conn).unwrap_or_default();
+        }
+    }
+
+    fn load_legacy_auto_spoof_file() -> AutoSpoofConfig {
         let raw = read_file_str(AUTO_SPOOF_JSON);
         if let Ok(mut cfg) = serde_json::from_str::<AutoSpoofConfig>(&raw) {
             cfg.normalize();
             return cfg;
         }
         AutoSpoofConfig::default()
+    }
+
+    pub fn load_auto_spoof_file() -> AutoSpoofConfig {
+        if let Ok(conn) = db::open_db() {
+            if let Some(cfg) = db::load_auto_spoof(&conn) {
+                return cfg;
+            }
+        }
+        Self::load_legacy_auto_spoof_file()
     }
 
     pub fn save_auto_spoof(&mut self, mut cfg: AutoSpoofConfig) -> bool {
@@ -199,10 +286,9 @@ impl StoreEngine {
             }
         }
         self.auto_spoof = cfg.clone();
-        ensure_dir(DATA_ROOT_DIR, 0o700);
-        let payload = serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".into());
-        let ok = write_file_atomic(AUTO_SPOOF_JSON, &(payload + "\n"), 0o600);
-        write_file_atomic(CONFIG_JSON, &self.export_json(false), 0o600);
+        let ok = db::open_db()
+            .and_then(|conn| db::save_auto_spoof(&conn, &cfg))
+            .is_ok();
         if ok && !Self::is_self_daemon_process() {
             let _ = ipc::notify_daemon_reload();
         }
@@ -210,52 +296,46 @@ impl StoreEngine {
     }
 
     pub fn load_runtime_status() -> BTreeMap<String, RuntimeStatusEntry> {
-        let raw = read_file_str(RUNTIME_STATUS_FILE);
-        if raw.trim().is_empty() {
-            return BTreeMap::new();
+        if let Ok(conn) = db::open_db() {
+            return db::load_runtime_status(&conn);
         }
-        serde_json::from_str::<BTreeMap<String, RuntimeStatusEntry>>(&raw).unwrap_or_default()
+        BTreeMap::new()
+    }
+
+    pub fn upsert_runtime_status(pkg: &str, rec: &RuntimeStatusEntry) {
+        if let Ok(conn) = db::open_db() {
+            let _ = db::upsert_runtime_status(&conn, pkg, rec);
+        }
     }
 
     pub fn clear_runtime_status() {
-        ensure_dir(DATA_ROOT_DIR, 0o700);
-        write_file_atomic(RUNTIME_STATUS_FILE, "{}\n", 0o600);
+        if let Ok(conn) = db::open_db() {
+            let _ = db::clear_runtime_status(&conn);
+        }
     }
 
     pub fn save_all_and_compile(&mut self) -> bool {
         self.meta = read_module_meta();
         ensure_dir(DATA_ROOT_DIR, 0o700);
-        ensure_dir(TPL_DIR, 0o700);
         ensure_dir(APPS_DIR, 0o700);
 
-        let mut valid_tpls: HashSet<String> = HashSet::new();
-        for (id, tpl) in &self.templates {
-            if !is_safe_token(id) {
-                continue;
-            }
-            let fname = format!("{}.tpl", id);
-            let path = format!("{}/{}", TPL_DIR, fname);
-            write_file_atomic(&path, &Self::serialize_tpl(tpl), 0o600);
-            valid_tpls.insert(fname);
-        }
-
-        if let Ok(entries) = fs::read_dir(TPL_DIR) {
-            for entry in entries.flatten() {
-                if let Some(fname) = entry.file_name().to_str() {
-                    if fname.ends_with(".tpl") && !valid_tpls.contains(fname) {
-                        let _ = fs::remove_file(entry.path());
-                    }
-                }
-            }
-        }
-
-        let mut valid_confs: HashSet<String> = HashSet::new();
         for r in self.routes.values_mut() {
             r.normalize();
         }
         self.routes
             .retain(|_, r| self.templates.contains_key(&r.tpl_id) && r.is_any_enabled());
 
+        let db_ok = db::open_db()
+            .and_then(|mut conn| {
+                db::save_all_state(&mut conn, &self.templates, &self.routes, &self.auto_spoof)
+            })
+            .is_ok();
+        if !db_ok {
+            return false;
+        }
+
+        // 编译各生效应用的扁平只读缓存 apps/<pkg>.conf（供守护内存加载与 C++ 磁盘兜底）
+        let mut valid_confs: HashSet<String> = HashSet::new();
         for (pkg, r) in &self.routes {
             if !is_safe_token(pkg) {
                 continue;
@@ -279,48 +359,7 @@ impl StoreEngine {
             }
         }
 
-        let mut r_lines = Vec::with_capacity(self.routes.len() + 1);
-        r_lines.push(format!(
-            "# MirageForge v{} Routes Table (v4 19-col)",
-            self.meta.version
-        ));
-        for r in self.routes.values() {
-            let ovr_b64 = if r.overrides.is_empty() {
-                String::new()
-            } else {
-                let j = serde_json::to_string(&r.overrides).unwrap_or_default();
-                base64_url_encode(j.as_bytes())
-            };
-            let rules_b64 = if r.process_rules.is_empty() {
-                String::new()
-            } else {
-                base64_url_encode(r.process_rules.as_bytes())
-            };
-            r_lines.push(format!(
-                "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-                r.pkg_name,
-                r.tpl_id,
-                if r.build { "1" } else { "0" },
-                if r.gl { "1" } else { "0" },
-                if r.vfs { "1" } else { "0" },
-                if r.probe { "1" } else { "0" },
-                if r.sdk_spoof { "1" } else { "0" },
-                sanitize_refresh_rate(r.refresh_rate),
-                if r.mount_ns { "1" } else { "0" },
-                if r.cow_prop { "1" } else { "0" },
-                if r.cpu { "1" } else { "0" },
-                if r.mem { "1" } else { "0" },
-                if r.vfs_nodes { "1" } else { "0" },
-                r.prop_mode,
-                if r.hdr_spoof { "1" } else { "0" },
-                ovr_b64,
-                r.gpu_mode,
-                r.process_scope,
-                rules_b64
-            ));
-        }
-        write_file_atomic(ROUTES_DB, &(r_lines.join("\n") + "\n"), 0o600);
-        write_file_atomic(CONFIG_JSON, &self.export_json(false), 0o600);
+        Self::touch_sync_stamp();
 
         if !Self::is_self_daemon_process() {
             let _ = ipc::notify_daemon_reload();
@@ -346,16 +385,10 @@ impl StoreEngine {
             return false;
         }
         self.templates.remove(id);
-        let _ = fs::remove_file(format!("{}/{}.tpl", TPL_DIR, id));
         self.routes.retain(|_, r| r.tpl_id != id);
         if self.auto_spoof.tpl_id == id {
             self.auto_spoof.enabled = false;
             self.auto_spoof.tpl_id.clear();
-            let _ = write_file_atomic(
-                AUTO_SPOOF_JSON,
-                &(serde_json::to_string_pretty(&self.auto_spoof).unwrap_or_default() + "\n"),
-                0o600,
-            );
         }
         self.save_all_and_compile()
     }
@@ -417,10 +450,6 @@ impl StoreEngine {
             },
         };
         serde_json::to_string_pretty(&state).unwrap_or_else(|_| "{}".into())
-    }
-
-    fn serialize_tpl(t: &DeviceTemplate) -> String {
-        serde_json::to_string_pretty(t).unwrap_or_default()
     }
 
     fn deserialize_tpl(raw: &str) -> Option<DeviceTemplate> {
