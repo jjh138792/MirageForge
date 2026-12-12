@@ -7,6 +7,7 @@ mod audit;
 mod backup;
 mod compiler;
 mod daemon;
+mod db;
 mod device_info;
 mod fs_atomic;
 mod ipc;
@@ -409,7 +410,7 @@ fn main() {
             );
         } else {
             println!(
-                "[MirageForge] Rust CLI v{} initialized ({} templates ready).",
+                "[MirageForge] Rust CLI v{} initialized ({} templates ready, SQLite mirage.db active).",
                 store.meta.version,
                 store.templates.len()
             );
@@ -429,9 +430,10 @@ fn main() {
             let ipc_ready = ping.is_some();
             let buffered_logs = ping.as_ref().map(|p| p.buffered_logs).unwrap_or(0);
             let runtime_map = StoreEngine::load_runtime_status();
+            let (db_ver, db_size) = db::db_schema_and_size();
             if json_mode {
                 println!(
-                    "{{\"ok\":true,\"version\":\"{}\",\"versionCode\":{},\"activeApps\":{},\"templateCount\":{},\"autoSpoofEnabled\":{},\"watcherRunning\":{},\"watcherPid\":{},\"daemonRunning\":{},\"daemonPid\":{},\"ipcReady\":{},\"bufferedLogs\":{},\"runtimeStatusCount\":{}}}",
+                    "{{\"ok\":true,\"version\":\"{}\",\"versionCode\":{},\"activeApps\":{},\"templateCount\":{},\"autoSpoofEnabled\":{},\"watcherRunning\":{},\"watcherPid\":{},\"daemonRunning\":{},\"daemonPid\":{},\"ipcReady\":{},\"bufferedLogs\":{},\"runtimeStatusCount\":{},\"dbSchemaVersion\":{},\"dbSizeBytes\":{}}}",
                     store.meta.version,
                     store.meta.version_code,
                     store.routes.len(),
@@ -443,12 +445,19 @@ fn main() {
                     daemon_pid.unwrap_or(0),
                     ipc_ready,
                     buffered_logs,
-                    runtime_map.len()
+                    runtime_map.len(),
+                    db_ver,
+                    db_size
                 );
             } else {
                 println!("==========================================");
                 println!("  蜃楼工坊 · MirageForge v{} (Rust Core)", store.meta.version);
                 println!("==========================================");
+                println!(
+                    "- SQLite 存储引擎: mirage.db (schema v{}, {} KB)",
+                    db_ver,
+                    (db_size + 1023) / 1024
+                );
                 println!("- 已储备全息模板数: {} 套", store.templates.len());
                 println!("- 当前生效分流应用: {} 款", store.routes.len());
                 println!(

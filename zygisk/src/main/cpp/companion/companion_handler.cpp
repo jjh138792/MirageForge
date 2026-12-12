@@ -493,6 +493,7 @@ void *companion_post_vfs_thread(void *arg) {
 }
 
 struct CompanionCache {
+    ino_t last_ino = 0;
     time_t last_sec = 0;
     long last_nsec = 0;
     std::string cached_version;
@@ -503,13 +504,17 @@ struct CompanionCache {
             cached_version = read_module_prop_version();
         }
         struct stat db_st{};
-        if (stat(ROUTES_DB_PATH, &db_st) != 0) {
+        // 优先检测 WAL 免疫同步戳 apps/.sync_stamp，升级过渡期回退旧 routes.db
+        if (stat(APPS_SYNC_STAMP_PATH, &db_st) != 0 &&
+            stat(ROUTES_DB_PATH, &db_st) != 0) {
             pkg_configs.clear();
+            last_ino = 0;
             last_sec = 0;
             last_nsec = 0;
             return;
         }
-        if (db_st.st_mtim.tv_sec == last_sec &&
+        if (db_st.st_ino == last_ino &&
+            db_st.st_mtim.tv_sec == last_sec &&
             db_st.st_mtim.tv_nsec == last_nsec &&
             !pkg_configs.empty()) {
             return;
@@ -545,6 +550,7 @@ struct CompanionCache {
             }
         }
         closedir(dir);
+        last_ino = db_st.st_ino;
         last_sec = db_st.st_mtim.tv_sec;
         last_nsec = db_st.st_mtim.tv_nsec;
     }

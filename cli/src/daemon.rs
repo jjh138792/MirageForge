@@ -3,6 +3,7 @@
 // MirageForge: https://github.com/jjh138792/MirageForge
 
 use crate::audit;
+use crate::db;
 use crate::fs_atomic::{ensure_dir, is_safe_token, read_file_str, write_file_atomic};
 use crate::ipc::{read_frame, verify_peer_is_root, write_frame};
 use crate::models::*;
@@ -33,7 +34,7 @@ extern "C" {
 
 pub struct DaemonState {
     pub version: String,
-    pub routes_mtime: Option<SystemTime>,
+    pub sync_mtime: Option<SystemTime>,
     pub compiled_apps: BTreeMap<String, Vec<(String, String)>>,
     pub runtime_status: BTreeMap<String, RuntimeStatusEntry>,
     pub log_ring: VecDeque<FlightLogEvent>,
@@ -41,9 +42,10 @@ pub struct DaemonState {
 
 impl DaemonState {
     fn new() -> Self {
+        db::ensure_initialized();
         let mut st = Self {
             version: read_module_meta().version,
-            routes_mtime: None,
+            sync_mtime: None,
             compiled_apps: BTreeMap::new(),
             runtime_status: StoreEngine::load_runtime_status(),
             log_ring: VecDeque::with_capacity(256),
@@ -53,14 +55,18 @@ impl DaemonState {
         st
     }
 
-    fn current_routes_mtime() -> Option<SystemTime> {
-        fs::metadata(ROUTES_DB).ok()?.modified().ok()
+    fn current_sync_mtime() -> Option<SystemTime> {
+        fs::metadata(APPS_SYNC_STAMP)
+            .or_else(|_| fs::metadata(ROUTES_DB))
+            .ok()?
+            .modified()
+            .ok()
     }
 
     pub fn reload_from_disk(&mut self) {
         self.version = read_module_meta().version;
         self.compiled_apps.clear();
-        self.routes_mtime = Self::current_routes_mtime();
+        self.sync_mtime = Self::current_sync_mtime();
 
         let entries = match fs::read_dir(APPS_DIR) {
             Ok(d) => d,
@@ -132,11 +138,8 @@ impl DaemonState {
                 self.runtime_status.remove(&oldest_key);
             }
         }
+        let _ = db::upsert_runtime_status(&pkg, &rec);
         self.runtime_status.insert(pkg, rec);
-        let payload =
-            serde_json::to_string_pretty(&self.runtime_status).unwrap_or_else(|_| "{}".into());
-        ensure_dir(DATA_ROOT_DIR, 0o700);
-        write_file_atomic(RUNTIME_STATUS_FILE, &(payload + "\n"), 0o600);
     }
 
     fn clear_runtime_status(&mut self) {
@@ -347,14 +350,14 @@ fn dispatch_rpc(
                 return RpcResponse::err(req.id, "invalid_pkg");
             }
 
-            let cur_mtime = DaemonState::current_routes_mtime();
+            let cur_mtime = DaemonState::current_sync_mtime();
             let need_reload = state
                 .read()
-                .map(|g| g.routes_mtime != cur_mtime)
+                .map(|g| g.sync_mtime != cur_mtime)
                 .unwrap_or(false);
             if need_reload {
                 if let Ok(mut wg) = state.write() {
-                    if wg.routes_mtime != cur_mtime {
+                    if wg.sync_mtime != cur_mtime {
                         wg.reload_from_disk();
                     }
                 }

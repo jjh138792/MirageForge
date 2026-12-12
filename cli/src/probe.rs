@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 jjh138792
 // MirageForge: https://github.com/jjh138792/MirageForge
 
+use crate::db;
 use crate::device_info::collect_host_device_info;
 use crate::fs_atomic::{is_safe_token, read_file_str, truncate_file, write_file_atomic};
 use crate::ipc;
@@ -575,8 +576,8 @@ impl ProbeDoctor {
                     pkg: parts[1].to_string(),
                     pid: parts[2].parse::<i32>().unwrap_or(0),
                     model: parts[3].to_string(),
-                    gpu: parts.get(4).copied().unwrap_or("Adreno GPU").to_string(),
-                    ram: parts.get(5).copied().unwrap_or("16GB").to_string(),
+                    gpu: parts.get(4).copied().unwrap_or("NativeGPU").to_string(),
+                    ram: parts.get(5).copied().unwrap_or("Native").to_string(),
                 });
                 if list.len() >= limit {
                     break;
@@ -683,6 +684,7 @@ impl ProbeDoctor {
         let crashes = Self::query_crash_logs(30);
         let probes = Self::query_probe_logs("", false, 180);
         let tele = Self::query_telemetry(30);
+        let (db_ver, db_size) = db::db_schema_and_size();
 
         let mut out = String::with_capacity(24576);
         out.push_str(&format!(
@@ -708,8 +710,13 @@ impl ProbeDoctor {
             host.cpu_hardware, host.cpu_cores, host.cpu_clusters, host.gpu_renderer, host.ram_gb
         ));
         out.push_str(&format!(
-            "Root: {} {} | Zygisk: {} {}\n\n",
+            "Root: {} {} | Zygisk: {} {}\n",
             host.root_manager, host.root_version, host.zygisk_impl, host.zygisk_version
+        ));
+        out.push_str(&format!(
+            "Storage: SQLite mirage.db (schema v{}, {} KB)\n\n",
+            db_ver,
+            (db_size + 1023) / 1024
         ));
 
         out.push_str(&format!(
@@ -717,7 +724,45 @@ impl ProbeDoctor {
             store.routes.len(),
             store.templates.len()
         ));
-        out.push_str(&read_file_str(ROUTES_DB));
+        if store.routes.is_empty() {
+            out.push_str("(no active routes)\n");
+        } else {
+            for r in store.routes.values() {
+                let ovr_json = if r.overrides.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " overrides={}",
+                        serde_json::to_string(&r.overrides).unwrap_or_default()
+                    )
+                };
+                let rules_part = if r.process_rules.is_empty() {
+                    String::new()
+                } else {
+                    format!("({})", r.process_rules)
+                };
+                out.push_str(&format!(
+                    "{} -> tpl={} build={}({}) gl={}({}) hdr={} cpu={} mem={} nodes={} mount_ns={} scope={}{} probe={} sdk={} fps={}Hz{}\n",
+                    r.pkg_name,
+                    r.tpl_id,
+                    r.build as u8,
+                    r.prop_mode,
+                    r.gl as u8,
+                    r.gpu_mode,
+                    r.hdr_spoof as u8,
+                    r.cpu as u8,
+                    r.mem as u8,
+                    r.vfs_nodes as u8,
+                    r.mount_ns as u8,
+                    r.process_scope,
+                    rules_part,
+                    r.probe as u8,
+                    r.sdk_spoof as u8,
+                    r.refresh_rate,
+                    ovr_json
+                ));
+            }
+        }
         out.push('\n');
 
         out.push_str(&format!("[FLIGHT RECORDER SESSIONS ({})]\n", sessions.len()));

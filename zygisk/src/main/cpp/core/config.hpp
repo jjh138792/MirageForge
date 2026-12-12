@@ -20,13 +20,14 @@
 
 namespace mirage {
 
-constexpr const char *MODULE_PROP_PATH    = "/data/adb/modules/mirage_forge/module.prop";
-constexpr const char *CLI_BIN_PATH        = "/data/adb/modules/mirage_forge/bin/mirageforge_cli";
-constexpr const char *DATA_ROOT_DIR       = "/data/adb/mirage_forge";
-constexpr const char *ROUTES_DB_PATH      = "/data/adb/mirage_forge/routes.db";
-constexpr const char *APPS_CONF_DIR       = "/data/adb/mirage_forge/apps";
-constexpr const char *LAUNCH_LOG_PATH     = "/data/adb/mirage_forge/launch_history.log";
-constexpr const char *RUNTIME_STATUS_PATH = "/data/adb/mirage_forge/runtime_status.json";
+constexpr const char *MODULE_PROP_PATH     = "/data/adb/modules/mirage_forge/module.prop";
+constexpr const char *CLI_BIN_PATH         = "/data/adb/modules/mirage_forge/bin/mirageforge_cli";
+constexpr const char *DATA_ROOT_DIR        = "/data/adb/mirage_forge";
+constexpr const char *APPS_SYNC_STAMP_PATH = "/data/adb/mirage_forge/apps/.sync_stamp";
+constexpr const char *ROUTES_DB_PATH       = "/data/adb/mirage_forge/routes.db";
+constexpr const char *APPS_CONF_DIR        = "/data/adb/mirage_forge/apps";
+constexpr const char *LAUNCH_LOG_PATH      = "/data/adb/mirage_forge/launch_history.log";
+constexpr const char *RUNTIME_STATUS_PATH  = "/data/adb/mirage_forge/runtime_status.json";
 
 // 公共底层动态符号解析入口（供各图形后端与 Linker 共用，消除跨模块包含）
 using PFN_loader_dlsym = void *(*)(void *handle, const char *symbol, const void *caller_addr);
