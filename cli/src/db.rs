@@ -4,7 +4,7 @@
 
 use crate::fs_atomic::{ensure_dir, is_safe_token, read_file_str, write_file_atomic};
 use crate::models::*;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -37,75 +37,85 @@ fn secure_db_file_perms(db_path: &str) {
 }
 
 fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
+    // 1. 先设置纯连接级无锁 PRAGMA，确保后续任何锁竞争都能正常等待 busy_timeout
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 3000;
          PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 3000;
          PRAGMA temp_store = MEMORY;
          PRAGMA foreign_keys = ON;",
     )?;
 
+    // 2. 先只读查询当前 journal_mode；已是 WAL 时不再赋值，避免只读连接触发写锁争抢
+    let cur_mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+    if !cur_mode.eq_ignore_ascii_case("wal") {
+        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    }
+
+    // 3. 只读检查 user_version；已是最新版本直接返回（零写锁）
     let cur_ver: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if cur_ver < SCHEMA_VERSION {
-        let tx = conn.transaction()?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS templates (
-                 id          TEXT PRIMARY KEY,
-                 name        TEXT NOT NULL,
-                 data_json   TEXT NOT NULL,
-                 updated_at  INTEGER NOT NULL
-             );
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ver_in_tx: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if ver_in_tx < SCHEMA_VERSION {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS templates (
+                     id          TEXT PRIMARY KEY,
+                     name        TEXT NOT NULL,
+                     data_json   TEXT NOT NULL,
+                     updated_at  INTEGER NOT NULL
+                 );
 
-             CREATE TABLE IF NOT EXISTS routes (
-                 pkg              TEXT PRIMARY KEY,
-                 tpl_id           TEXT NOT NULL,
-                 enable_build     INTEGER NOT NULL DEFAULT 1,
-                 prop_mode        TEXT    NOT NULL DEFAULT 'mount_ns',
-                 enable_gl        INTEGER NOT NULL DEFAULT 1,
-                 gpu_mode         TEXT    NOT NULL DEFAULT 'safe',
-                 enable_hdr       INTEGER NOT NULL DEFAULT 0,
-                 enable_cpu       INTEGER NOT NULL DEFAULT 1,
-                 enable_mem       INTEGER NOT NULL DEFAULT 1,
-                 enable_vfs_nodes INTEGER NOT NULL DEFAULT 1,
-                 enable_mount_ns  INTEGER NOT NULL DEFAULT 1,
-                 enable_probe     INTEGER NOT NULL DEFAULT 0,
-                 sdk_spoof        INTEGER NOT NULL DEFAULT 0,
-                 refresh_rate     INTEGER NOT NULL DEFAULT 0,
-                 process_scope    TEXT    NOT NULL DEFAULT 'smart',
-                 process_rules    TEXT    NOT NULL DEFAULT '',
-                 sim_mode         TEXT    NOT NULL DEFAULT 'off',
-                 sim_config_json  TEXT    NOT NULL DEFAULT '{}',
-                 overrides_json   TEXT    NOT NULL DEFAULT '{}',
-                 updated_at       INTEGER NOT NULL
-             );
+                 CREATE TABLE IF NOT EXISTS routes (
+                     pkg              TEXT PRIMARY KEY,
+                     tpl_id           TEXT NOT NULL,
+                     enable_build     INTEGER NOT NULL DEFAULT 1,
+                     prop_mode        TEXT    NOT NULL DEFAULT 'mount_ns',
+                     enable_gl        INTEGER NOT NULL DEFAULT 1,
+                     gpu_mode         TEXT    NOT NULL DEFAULT 'safe',
+                     enable_hdr       INTEGER NOT NULL DEFAULT 0,
+                     enable_cpu       INTEGER NOT NULL DEFAULT 1,
+                     enable_mem       INTEGER NOT NULL DEFAULT 1,
+                     enable_vfs_nodes INTEGER NOT NULL DEFAULT 1,
+                     enable_mount_ns  INTEGER NOT NULL DEFAULT 1,
+                     enable_probe     INTEGER NOT NULL DEFAULT 0,
+                     sdk_spoof        INTEGER NOT NULL DEFAULT 0,
+                     refresh_rate     INTEGER NOT NULL DEFAULT 0,
+                     process_scope    TEXT    NOT NULL DEFAULT 'smart',
+                     process_rules    TEXT    NOT NULL DEFAULT '',
+                     sim_mode         TEXT    NOT NULL DEFAULT 'off',
+                     sim_config_json  TEXT    NOT NULL DEFAULT '{}',
+                     overrides_json   TEXT    NOT NULL DEFAULT '{}',
+                     updated_at       INTEGER NOT NULL
+                 );
 
-             CREATE INDEX IF NOT EXISTS idx_routes_tpl_id ON routes(tpl_id);
+                 CREATE INDEX IF NOT EXISTS idx_routes_tpl_id ON routes(tpl_id);
 
-             CREATE TABLE IF NOT EXISTS runtime_status (
-                 pkg             TEXT PRIMARY KEY,
-                 timestamp       INTEGER NOT NULL,
-                 pid             INTEGER NOT NULL,
-                 prop_req        TEXT    NOT NULL,
-                 prop_eff        TEXT    NOT NULL,
-                 prop_verified   INTEGER NOT NULL,
-                 prop_inserted   INTEGER NOT NULL,
-                 vfs_mounted     INTEGER NOT NULL,
-                 vfs_requested   INTEGER NOT NULL,
-                 live_nodes      INTEGER NOT NULL,
-                 zero_residence  INTEGER NOT NULL,
-                 diag            TEXT    NOT NULL
-             );
+                 CREATE TABLE IF NOT EXISTS runtime_status (
+                     pkg             TEXT PRIMARY KEY,
+                     timestamp       INTEGER NOT NULL,
+                     pid             INTEGER NOT NULL,
+                     prop_req        TEXT    NOT NULL,
+                     prop_eff        TEXT    NOT NULL,
+                     prop_verified   INTEGER NOT NULL,
+                     prop_inserted   INTEGER NOT NULL,
+                     vfs_mounted     INTEGER NOT NULL,
+                     vfs_requested   INTEGER NOT NULL,
+                     live_nodes      INTEGER NOT NULL,
+                     zero_residence  INTEGER NOT NULL,
+                     diag            TEXT    NOT NULL
+                 );
 
-             CREATE INDEX IF NOT EXISTS idx_runtime_status_ts ON runtime_status(timestamp DESC);
+                 CREATE INDEX IF NOT EXISTS idx_runtime_status_ts ON runtime_status(timestamp DESC);
 
-             CREATE TABLE IF NOT EXISTS kv_settings (
-                 key        TEXT PRIMARY KEY,
-                 value_json TEXT NOT NULL,
-                 updated_at INTEGER NOT NULL
-             );
+                 CREATE TABLE IF NOT EXISTS kv_settings (
+                     key        TEXT PRIMARY KEY,
+                     value_json TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
 
-             PRAGMA user_version = 1;",
-        )?;
+                 PRAGMA user_version = 1;",
+            )?;
+        }
         tx.commit()?;
     }
     Ok(())
@@ -297,10 +307,12 @@ pub fn migrate_legacy_files_if_needed(conn: &mut Connection) -> rusqlite::Result
     let now = unix_now_sec();
 
     if tpl_cnt > 0 || route_cnt > 0 {
-        conn.execute(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT OR REPLACE INTO kv_settings (key, value_json, updated_at) VALUES (?1, ?2, ?3)",
             params![KV_MIGRATED_V14, "1", now],
         )?;
+        tx.commit()?;
         return Ok(false);
     }
 
@@ -390,7 +402,20 @@ pub fn migrate_legacy_files_if_needed(conn: &mut Connection) -> rusqlite::Result
         || !known_pkgs.is_empty()
         || !runtime_map.is_empty();
 
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+    // 事务内二次检查，防止并发启动重复迁移
+    let done_in_tx: Option<String> = tx
+        .query_row(
+            "SELECT value_json FROM kv_settings WHERE key = ?1",
+            params![KV_MIGRATED_V14],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if done_in_tx.is_some() {
+        tx.commit()?;
+        return Ok(false);
+    }
 
     {
         let mut stmt = tx.prepare(
@@ -616,7 +641,7 @@ pub fn save_full_state_to_conn(
     auto_spoof: &AutoSpoofConfig,
 ) -> rusqlite::Result<()> {
     let now = unix_now_sec();
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
     tx.execute("DELETE FROM templates", [])?;
     {
@@ -842,7 +867,7 @@ pub fn upsert_runtime_status(pkg: &str, rec: &RuntimeStatusEntry) -> bool {
         Ok(c) => c,
         Err(_) => return false,
     };
-    let tx = match conn.transaction() {
+    let tx = match conn.transaction_with_behavior(TransactionBehavior::Immediate) {
         Ok(t) => t,
         Err(_) => return false,
     };
@@ -904,6 +929,23 @@ mod tests {
             unix_now_sec()
         );
         let mut conn = open_db_at(&tmp).expect("open temp sqlite db");
+
+        // 验证已是 WAL 且重复打开不争抢写锁（即使另一连接正持有 IMMEDIATE 写事务，只读打开也能顺利完成）
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("query journal_mode");
+        assert!(mode.eq_ignore_ascii_case("wal"));
+
+        let writer_tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .expect("begin immediate write tx");
+        let reader_conn = open_db_at(&tmp).expect("concurrent reader open should not need write lock");
+        let reader_ver: i64 = reader_conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("reader query user_version");
+        assert_eq!(reader_ver, SCHEMA_VERSION);
+        drop(reader_conn);
+        writer_tx.commit().expect("commit writer tx");
 
         let mut tpls = BTreeMap::new();
         tpls.insert(
