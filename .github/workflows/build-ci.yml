@@ -134,7 +134,7 @@ jobs:
           zip -r9 "../$ZIP_NAME" . -x "*.DS_Store"
 
       - name: Upload Canary Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: MirageForge-Zygisk-${{ steps.meta.outputs.canary_version }}
           path: ${{ steps.meta.outputs.zip_name }}
