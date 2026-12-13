@@ -40,7 +40,6 @@ void init_raw_dlsym_symbols() noexcept;
 void *raw_dlsym_lookup(void *handle, const char *symbol, const void *caller_addr) noexcept;
 
 extern thread_local bool g_tls_in_hook;
-extern void (*g_on_vulkan_prop_hit)();
 
 struct ErrnoRestorer {
     int saved_errno;

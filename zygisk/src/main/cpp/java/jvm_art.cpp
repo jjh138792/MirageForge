@@ -16,6 +16,150 @@ JavaVM *g_jvm = nullptr;
 std::atomic<bool> g_post_specialized{false};
 std::atomic<bool> g_fps_spoof_applied{false};
 
+bool patch_display_info_object(
+    JNIEnv *env,
+    jobject di,
+    bool *out_fps_patched,
+    bool *out_hdr_patched) {
+    if (out_fps_patched) *out_fps_patched = false;
+    if (out_hdr_patched) *out_hdr_patched = false;
+
+    int target_hz = g_cfg.gl.max_refresh_rate;
+    bool want_fps = (target_hz >= 90 && target_hz <= 240);
+    bool want_hdr = g_cfg.gl.enable_hdr_spoof;
+
+    if ((!g_cfg.build.enabled && !g_cfg.gl.enabled) || (!want_fps && !want_hdr) || !env || !di) {
+        return false;
+    }
+    if (env->ExceptionCheck()) return false;
+
+    jclass di_cls = env->GetObjectClass(di);
+    if (env->ExceptionCheck() || !di_cls) {
+        env->ExceptionClear();
+        return false;
+    }
+
+    // 仅改写内置物理屏 (Display.TYPE_INTERNAL == 1 或未初始化 0)，跳过虚拟/外接/投屏显示
+    jfieldID type_fid = env->GetFieldID(di_cls, "type", "I");
+    if (!env->ExceptionCheck() && type_fid) {
+        jint dtype = env->GetIntField(di, type_fid);
+        if (dtype != 0 && dtype != 1) {
+            env->DeleteLocalRef(di_cls);
+            return false;
+        }
+    } else {
+        env->ExceptionClear();
+    }
+
+    bool fps_patched = false;
+    bool hdr_patched = false;
+
+    if (want_fps) {
+        float fps = static_cast<float>(target_hz);
+        jclass mode_cls = env->FindClass("android/view/Display$Mode");
+        if (env->ExceptionCheck()) { env->ExceptionClear(); mode_cls = nullptr; }
+
+        jfieldID mode_rr_fid = mode_cls ? env->GetFieldID(mode_cls, "mRefreshRate", "F") : nullptr;
+        if (env->ExceptionCheck()) { env->ExceptionClear(); mode_rr_fid = nullptr; }
+
+        jfieldID mode_vsync_fid = mode_cls ? env->GetFieldID(mode_cls, "mVsyncRate", "F") : nullptr;
+        if (env->ExceptionCheck()) { env->ExceptionClear(); mode_vsync_fid = nullptr; }
+
+        jfieldID ovr_fid = env->GetFieldID(di_cls, "refreshRateOverride", "F");
+        if (!env->ExceptionCheck() && ovr_fid) {
+            env->SetFloatField(di, ovr_fid, fps);
+            fps_patched = true;
+        } else {
+            env->ExceptionClear();
+        }
+
+        auto patch_mode_array = [&](const char *arr_name) {
+            if (!mode_rr_fid) return;
+            jfieldID arr_fid = env->GetFieldID(di_cls, arr_name, "[Landroid/view/Display$Mode;");
+            if (env->ExceptionCheck() || !arr_fid) { env->ExceptionClear(); return; }
+            auto arr = static_cast<jobjectArray>(env->GetObjectField(di, arr_fid));
+            if (!env->ExceptionCheck() && arr) {
+                jsize len = env->GetArrayLength(arr);
+                for (jsize i = 0; i < len; ++i) {
+                    jobject m_obj = env->GetObjectArrayElement(arr, i);
+                    if (m_obj) {
+                        env->SetFloatField(m_obj, mode_rr_fid, fps);
+                        if (mode_vsync_fid) env->SetFloatField(m_obj, mode_vsync_fid, fps);
+                        env->DeleteLocalRef(m_obj);
+                        fps_patched = true;
+                    }
+                }
+                env->DeleteLocalRef(arr);
+            } else {
+                env->ExceptionClear();
+            }
+        };
+
+        patch_mode_array("supportedModes");
+        patch_mode_array("appsSupportedModes");
+        if (mode_cls) env->DeleteLocalRef(mode_cls);
+    }
+
+    if (want_hdr) {
+        jfieldID hdr_fid = env->GetFieldID(di_cls, "hdrCapabilities", "Landroid/view/Display$HdrCapabilities;");
+        if (!env->ExceptionCheck() && hdr_fid) {
+            jclass hdr_cls = env->FindClass("android/view/Display$HdrCapabilities");
+            if (!env->ExceptionCheck() && hdr_cls) {
+                static const jint kHdrTypes[4] = {1, 2, 3, 4};
+                jintArray types_arr = env->NewIntArray(4);
+                if (types_arr) {
+                    env->SetIntArrayRegion(types_arr, 0, 4, kHdrTypes);
+
+                    jmethodID ctor = env->GetMethodID(hdr_cls, "<init>", "([IFFF)V");
+                    if (!env->ExceptionCheck() && ctor) {
+                        jobject new_hdr = env->NewObject(hdr_cls, ctor, types_arr, 1600.0f, 800.0f, 0.0005f);
+                        if (!env->ExceptionCheck() && new_hdr) {
+                            env->SetObjectField(di, hdr_fid, new_hdr);
+                            env->DeleteLocalRef(new_hdr);
+                            hdr_patched = true;
+                        } else {
+                            env->ExceptionClear();
+                        }
+                    } else {
+                        env->ExceptionClear();
+                    }
+
+                    if (!hdr_patched) {
+                        jobject existing_hdr = env->GetObjectField(di, hdr_fid);
+                        if (!env->ExceptionCheck() && existing_hdr) {
+                            jfieldID types_fid = env->GetFieldID(hdr_cls, "mSupportedHdrTypes", "[I");
+                            if (!env->ExceptionCheck() && types_fid) {
+                                env->SetObjectField(existing_hdr, types_fid, types_arr);
+                                hdr_patched = true;
+                            } else {
+                                env->ExceptionClear();
+                            }
+                            env->DeleteLocalRef(existing_hdr);
+                        } else {
+                            env->ExceptionClear();
+                        }
+                    }
+                    env->DeleteLocalRef(types_arr);
+                }
+                env->DeleteLocalRef(hdr_cls);
+            } else {
+                env->ExceptionClear();
+            }
+        } else {
+            env->ExceptionClear();
+        }
+    }
+
+    env->DeleteLocalRef(di_cls);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+
+    if (out_fps_patched) *out_fps_patched = fps_patched;
+    if (out_hdr_patched) *out_hdr_patched = hdr_patched;
+    return fps_patched || hdr_patched;
+}
+
 void try_lazy_spoof_display_modes() {
     int target_hz = g_cfg.gl.max_refresh_rate;
     bool want_fps = (target_hz >= 90 && target_hz <= 240);
@@ -55,106 +199,7 @@ void try_lazy_spoof_display_modes() {
     if (get_di) {
         jobject di = env->CallObjectMethod(dmg, get_di, 0);
         if (!env->ExceptionCheck() && di) {
-            jclass di_cls = env->GetObjectClass(di);
-            if (di_cls) {
-                if (want_fps) {
-                    float fps = static_cast<float>(target_hz);
-                    jclass mode_cls = env->FindClass("android/view/Display$Mode");
-                    if (env->ExceptionCheck()) { env->ExceptionClear(); mode_cls = nullptr; }
-
-                    jfieldID mode_rr_fid = mode_cls ? env->GetFieldID(mode_cls, "mRefreshRate", "F") : nullptr;
-                    if (env->ExceptionCheck()) { env->ExceptionClear(); mode_rr_fid = nullptr; }
-
-                    jfieldID mode_vsync_fid = mode_cls ? env->GetFieldID(mode_cls, "mVsyncRate", "F") : nullptr;
-                    if (env->ExceptionCheck()) { env->ExceptionClear(); mode_vsync_fid = nullptr; }
-
-                    jfieldID ovr_fid = env->GetFieldID(di_cls, "refreshRateOverride", "F");
-                    if (!env->ExceptionCheck() && ovr_fid) {
-                        env->SetFloatField(di, ovr_fid, fps);
-                        fps_patched = true;
-                    } else {
-                        env->ExceptionClear();
-                    }
-
-                    auto patch_mode_array = [&](const char *arr_name) {
-                        if (!mode_rr_fid) return;
-                        jfieldID arr_fid = env->GetFieldID(di_cls, arr_name, "[Landroid/view/Display$Mode;");
-                        if (env->ExceptionCheck() || !arr_fid) { env->ExceptionClear(); return; }
-                        auto arr = static_cast<jobjectArray>(env->GetObjectField(di, arr_fid));
-                        if (!env->ExceptionCheck() && arr) {
-                            jsize len = env->GetArrayLength(arr);
-                            for (jsize i = 0; i < len; ++i) {
-                                jobject m_obj = env->GetObjectArrayElement(arr, i);
-                                if (m_obj) {
-                                    env->SetFloatField(m_obj, mode_rr_fid, fps);
-                                    if (mode_vsync_fid) env->SetFloatField(m_obj, mode_vsync_fid, fps);
-                                    env->DeleteLocalRef(m_obj);
-                                    fps_patched = true;
-                                }
-                            }
-                            env->DeleteLocalRef(arr);
-                        } else {
-                            env->ExceptionClear();
-                        }
-                    };
-
-                    patch_mode_array("supportedModes");
-                    patch_mode_array("appsSupportedModes");
-                    if (mode_cls) env->DeleteLocalRef(mode_cls);
-                }
-
-                if (want_hdr) {
-                    jfieldID hdr_fid = env->GetFieldID(di_cls, "hdrCapabilities", "Landroid/view/Display$HdrCapabilities;");
-                    if (!env->ExceptionCheck() && hdr_fid) {
-                        jclass hdr_cls = env->FindClass("android/view/Display$HdrCapabilities");
-                        if (!env->ExceptionCheck() && hdr_cls) {
-                            static const jint kHdrTypes[4] = {1, 2, 3, 4};
-                            jintArray types_arr = env->NewIntArray(4);
-                            if (types_arr) {
-                                env->SetIntArrayRegion(types_arr, 0, 4, kHdrTypes);
-
-                                jmethodID ctor = env->GetMethodID(hdr_cls, "<init>", "([IFFF)V");
-                                if (!env->ExceptionCheck() && ctor) {
-                                    jobject new_hdr = env->NewObject(hdr_cls, ctor, types_arr, 1600.0f, 800.0f, 0.0005f);
-                                    if (!env->ExceptionCheck() && new_hdr) {
-                                        env->SetObjectField(di, hdr_fid, new_hdr);
-                                        env->DeleteLocalRef(new_hdr);
-                                        hdr_patched = true;
-                                    } else {
-                                        env->ExceptionClear();
-                                    }
-                                } else {
-                                    env->ExceptionClear();
-                                }
-
-                                if (!hdr_patched) {
-                                    jobject existing_hdr = env->GetObjectField(di, hdr_fid);
-                                    if (!env->ExceptionCheck() && existing_hdr) {
-                                        jfieldID types_fid = env->GetFieldID(hdr_cls, "mSupportedHdrTypes", "[I");
-                                        if (!env->ExceptionCheck() && types_fid) {
-                                            env->SetObjectField(existing_hdr, types_fid, types_arr);
-                                            hdr_patched = true;
-                                        } else {
-                                            env->ExceptionClear();
-                                        }
-                                        env->DeleteLocalRef(existing_hdr);
-                                    } else {
-                                        env->ExceptionClear();
-                                    }
-                                }
-                                env->DeleteLocalRef(types_arr);
-                            }
-                            env->DeleteLocalRef(hdr_cls);
-                        } else {
-                            env->ExceptionClear();
-                        }
-                    } else {
-                        env->ExceptionClear();
-                    }
-                }
-
-                env->DeleteLocalRef(di_cls);
-            }
+            patch_display_info_object(env, di, &fps_patched, &hdr_patched);
             env->DeleteLocalRef(di);
         } else {
             env->ExceptionClear();
@@ -167,12 +212,14 @@ void try_lazy_spoof_display_modes() {
     env->DeleteLocalRef(dmg_cls);
 
     if (fps_patched || hdr_patched) {
-        g_fps_spoof_applied.store(true, std::memory_order_release);
-        if (fps_patched) {
-            emit_probe("DISPLAY_FPS", "DisplayInfo.supportedModes", std::to_string(target_hz) + "Hz");
-        }
-        if (hdr_patched) {
-            emit_probe("DISPLAY_HDR", "DisplayInfo.hdrCapabilities", "DV/HDR10/HLG/HDR10+");
+        bool was_applied = g_fps_spoof_applied.exchange(true, std::memory_order_acq_rel);
+        if (!was_applied) {
+            if (fps_patched) {
+                emit_probe("DISPLAY_FPS", "DisplayInfo.supportedModes", std::to_string(target_hz) + "Hz");
+            }
+            if (hdr_patched) {
+                emit_probe("DISPLAY_HDR", "DisplayInfo.hdrCapabilities", "DV/HDR10/HLG/HDR10+");
+            }
         }
     }
 }

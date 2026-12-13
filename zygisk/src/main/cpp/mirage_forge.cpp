@@ -42,11 +42,11 @@ std::string compute_residence_blockers() {
     };
     if (needs_prop_plt_hooks()) add("PROP_HOOK");
     if (g_cfg.gl.has_any_graphics_spoof()) add("GL_HOOK");
-    if (needs_display_lazy_hook()) add("DISPLAY_FPS_HDR");
     if (needs_vfs_syscall_plt()) add("VFS_SYSCALL");
     if (needs_legacy_vfs_file_plt()) add("VFS_FILE_PLT");
     if (needs_am_mem_binder_route()) add("BINDER_MEM");
     if (needs_pm_feature_binder_route()) add("BINDER_PM");
+    if (needs_display_binder_route()) add("BINDER_DISPLAY");
     if (g_cfg.probe.enabled) add("PROBE");
     return out.empty() ? "NONE" : out;
 }
@@ -274,11 +274,12 @@ public:
         }
 
         need_resident_hooks_ = pre_resident;
-        if (need_resident_hooks_) {
+        if (needs_any_plt_hooks()) {
             init_linker_symbols();
             scan_and_commit_plt_hooks();
-        } else if (!g_cfg.build.enabled ||
-                   (g_cfg.build.build_map.empty() && g_cfg.build.version_map.empty())) {
+        } else if (!need_resident_hooks_ &&
+                   (!g_cfg.build.enabled ||
+                    (g_cfg.build.build_map.empty() && g_cfg.build.version_map.empty()))) {
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         }
     }
@@ -309,13 +310,13 @@ public:
             need_resident_hooks_ = needs_any_plt_hooks() || will_hook_binder;
             pending_vfs_ns_ = false;
 
-            if (need_resident_hooks_) {
+            if (needs_any_plt_hooks()) {
                 init_linker_symbols();
                 scan_and_commit_plt_hooks();
             }
         }
 
-        // 2. Java 层 Build 反射 / GLES JNI / BinderTxRouter / DisplayInfo 刷新率与 HDR
+        // 2. Java 层 Build 反射 / GLES JNI / BinderTxRouter / DisplayInfo 已有缓存同步
         uint32_t java_build_fields = 0;
         if (g_cfg.build.enabled) {
             java_build_fields = static_cast<uint32_t>(
@@ -329,17 +330,19 @@ public:
         if (will_hook_binder) {
             install_binder_tx_router(api, env);
         }
-        if (needs_display_lazy_hook()) {
+        if (needs_display_binder_route()) {
             try_lazy_spoof_display_modes();
         }
 
         // 3. 汇总 Stage 4 / 5 / 6 精确测量数据
         uint32_t plt_segs = get_hooked_elf_segment_count();
         uint32_t got_libs = get_direct_got_patched_lib_count();
+        bool display_active = g_binder_display_hooked.load(std::memory_order_acquire) ||
+                              g_fps_spoof_applied.load(std::memory_order_acquire);
         uint8_t java_flags =
             (g_java_gles_hooked.load(std::memory_order_acquire) ? kJavaBitGles : 0u) |
             (g_binder_mem_hooked.load(std::memory_order_acquire) ? kJavaBitMem : 0u) |
-            (g_fps_spoof_applied.load(std::memory_order_acquire) ? kJavaBitDisplay : 0u) |
+            (display_active ? kJavaBitDisplay : 0u) |
             (g_binder_pm_hooked.load(std::memory_order_acquire) ? kJavaBitPmFeat : 0u);
 
         bool can_zero_res = !need_resident_hooks_ &&

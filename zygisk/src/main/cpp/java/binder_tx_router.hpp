@@ -14,9 +14,11 @@ namespace mirage {
 extern std::atomic<bool> g_binder_router_hooked;
 extern std::atomic<bool> g_binder_mem_hooked;
 extern std::atomic<bool> g_binder_pm_hooked;
+extern std::atomic<bool> g_binder_display_hooked;
 
 bool needs_am_mem_binder_route() noexcept;
 bool needs_pm_feature_binder_route() noexcept;
+bool needs_display_binder_route() noexcept;
 bool needs_binder_tx_router() noexcept;
 
 bool install_binder_tx_router(zygisk::Api *api, JNIEnv *env);

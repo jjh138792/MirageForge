@@ -23,6 +23,7 @@
 #include "graphics/gles_hook.hpp"
 #include "graphics/opencl_hook.hpp"
 #include "graphics/vulkan_hook.hpp"
+#include "java/binder_tx_router.hpp"
 #include "java/jvm_art.hpp"
 #include "linker/elf_got_patcher.hpp"
 #include "prop/bionic_prop.hpp"
@@ -49,6 +50,7 @@ enum class ElfHookRole : uint8_t {
 };
 
 std::mutex g_maps_mtx;
+std::atomic<bool> g_plt_rescan_pending{false};
 std::set<std::tuple<dev_t, ino_t, uintptr_t>> g_hooked_elf_segments;
 void *g_discard_old_slot = nullptr;
 dev_t g_self_dev = 0;
@@ -326,7 +328,8 @@ void *hook_dlopen(const char *filename, int flags) {
         if (guard) {
             emit_probe("DLOPEN", filename, "Incremental PLT Hook");
             scan_and_commit_plt_hooks();
-            if (needs_display_lazy_hook()) {
+            if (needs_display_binder_route() &&
+                !g_binder_display_hooked.load(std::memory_order_acquire)) {
                 try_lazy_spoof_display_modes();
             }
         }
@@ -344,7 +347,8 @@ void *hook_android_dlopen_ext(const char *filename, int flags, const void *extin
         if (guard) {
             emit_probe("DLOPEN_EXT", filename, "Incremental PLT Hook");
             scan_and_commit_plt_hooks();
-            if (needs_display_lazy_hook()) {
+            if (needs_display_binder_route() &&
+                !g_binder_display_hooked.load(std::memory_order_acquire)) {
                 try_lazy_spoof_display_modes();
             }
         }
@@ -396,113 +400,9 @@ void run_direct_got_patches(const std::vector<ElfAddrRange> &app_exec_ranges) {
     }
 }
 
-} // namespace
-
-// 精确判断是否存在可挂载/可合成的 VFS 文件节点任务（排除仅涉及 uname 系统调用的字段）
-bool has_effective_vfs_file_work() noexcept {
-    if (g_cfg.vfs.enable_cpu &&
-        (g_cfg.vfs.cpu_cores > 0 || !g_cfg.vfs.cpu_hardware.empty() || !g_cfg.vfs.cpu_clusters_spec.empty())) {
-        return true;
-    }
-    if (g_cfg.vfs.enable_mem && (g_cfg.vfs.ram_gb > 0 || !g_cfg.vfs.ddr_type.empty())) {
-        return true;
-    }
-    if (g_cfg.vfs.enable_vfs_nodes) {
-        bool has_gpu_model = g_cfg.gl.enabled &&
-                             (!g_cfg.gl.gl_renderer.empty() || !g_cfg.gl.vk_device_name.empty());
-        if (g_cfg.vfs.cpu_cores > 0 || !g_cfg.vfs.cpu_clusters_spec.empty() ||
-            !g_cfg.vfs.kernel_release.empty() || !g_cfg.vfs.soc_id.empty() ||
-            !g_cfg.vfs.soc_family.empty() || !g_cfg.vfs.soc_machine.empty() ||
-            has_gpu_model) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool needs_display_lazy_hook() noexcept {
-    return (g_cfg.build.enabled || g_cfg.gl.enabled) &&
-           (g_cfg.gl.max_refresh_rate >= 90 || g_cfg.gl.enable_hdr_spoof);
-}
-
-bool needs_vfs_syscall_plt() noexcept {
-    if (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0) return true;
-    if (g_cfg.vfs.enable_cpu &&
-        (g_cfg.vfs.cpu_cores > 0 || !g_cfg.vfs.kernel_release.empty() ||
-         !g_cfg.vfs.kernel_version.empty() || !g_cfg.vfs.cpu_arch.empty())) {
-        return true;
-    }
-    if (g_cfg.vfs.enable_vfs_nodes &&
-        (!g_cfg.vfs.kernel_release.empty() || !g_cfg.vfs.kernel_version.empty())) {
-        return true;
-    }
-    return false;
-}
-
-// 严格 0 改动：仅在实际存在有效 VFS 文件节点任务且未走 MountNS，或传统属性 Hook 模式时挂载文件 I/O PLT
-bool needs_legacy_vfs_file_plt() noexcept {
-    if (has_effective_vfs_file_work() && !g_vfs_ns_mounted.load(std::memory_order_acquire)) {
-        return true;
-    }
-    if (g_cfg.build.enabled &&
-        g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK &&
-        !g_cfg.build.prop_map.empty()) {
-        return true;
-    }
-    return false;
-}
-
-bool should_use_file_io_plt() noexcept {
-    return needs_legacy_vfs_file_plt();
-}
-
-bool needs_dynamic_loader_hooks() noexcept {
-    return g_cfg.gl.has_any_graphics_spoof() ||
-           needs_legacy_vfs_file_plt() ||
-           needs_prop_plt_hooks() ||
-           needs_display_lazy_hook();
-}
-
-bool needs_any_plt_hooks() noexcept {
-    return needs_prop_plt_hooks() ||
-           g_cfg.gl.has_any_graphics_spoof() ||
-           needs_display_lazy_hook() ||
-           needs_vfs_syscall_plt() ||
-           needs_legacy_vfs_file_plt() ||
-           g_cfg.probe.enabled;
-}
-
-void init_linker_symbols() {
-    if (orig_dlopen) return;
-    ErrnoRestorer errno_guard;
-    init_raw_dlsym_symbols();
-
-    orig_dlopen = reinterpret_cast<decltype(orig_dlopen)>(dlsym(RTLD_DEFAULT, "dlopen"));
-    orig_android_dlopen_ext = reinterpret_cast<decltype(orig_android_dlopen_ext)>(dlsym(RTLD_DEFAULT, "android_dlopen_ext"));
-    orig_loader_dlopen = reinterpret_cast<PFN_loader_dlopen>(dlsym(RTLD_DEFAULT, "__loader_dlopen"));
-    orig_loader_android_dlopen_ext = reinterpret_cast<PFN_loader_android_dlopen_ext>(dlsym(RTLD_DEFAULT, "__loader_android_dlopen_ext"));
-
-    Dl_info self_info{};
-    if (dladdr(reinterpret_cast<const void *>(&init_linker_symbols), &self_info) && self_info.dli_fname) {
-        struct stat st{};
-        if (::stat(self_info.dli_fname, &st) == 0) {
-            g_self_dev = st.st_dev;
-            g_self_ino = st.st_ino;
-        }
-    }
-    g_on_vulkan_prop_hit = scan_and_commit_plt_hooks;
-}
-
-void scan_and_commit_plt_hooks() {
-    if (!g_zygisk_api || !needs_any_plt_hooks()) return;
-    ErrnoRestorer errno_guard;
-    if (!g_maps_mtx.try_lock()) return;
-
+void scan_and_commit_plt_hooks_locked() {
     FILE *fp = orig_fopen ? orig_fopen("/proc/self/maps", "r") : std::fopen("/proc/self/maps", "r");
-    if (!fp) {
-        g_maps_mtx.unlock();
-        return;
-    }
+    if (!fp) return;
 
     const bool use_file_plt     = should_use_file_io_plt();
     const bool use_prop_plt     = needs_prop_plt_hooks();
@@ -691,6 +591,121 @@ void scan_and_commit_plt_hooks() {
     }
 
     run_direct_got_patches(app_exec_ranges);
+}
+
+} // namespace
+
+// 精确判断是否存在可挂载/可合成的 VFS 文件节点任务（排除仅涉及 uname 系统调用的字段）
+bool has_effective_vfs_file_work() noexcept {
+    if (g_cfg.vfs.enable_cpu &&
+        (g_cfg.vfs.cpu_cores > 0 || !g_cfg.vfs.cpu_hardware.empty() || !g_cfg.vfs.cpu_clusters_spec.empty())) {
+        return true;
+    }
+    if (g_cfg.vfs.enable_mem && (g_cfg.vfs.ram_gb > 0 || !g_cfg.vfs.ddr_type.empty())) {
+        return true;
+    }
+    if (g_cfg.vfs.enable_vfs_nodes) {
+        bool has_gpu_model = g_cfg.gl.enabled &&
+                             (!g_cfg.gl.gl_renderer.empty() || !g_cfg.gl.vk_device_name.empty());
+        if (g_cfg.vfs.cpu_cores > 0 || !g_cfg.vfs.cpu_clusters_spec.empty() ||
+            !g_cfg.vfs.kernel_release.empty() || !g_cfg.vfs.soc_id.empty() ||
+            !g_cfg.vfs.soc_family.empty() || !g_cfg.vfs.soc_machine.empty() ||
+            has_gpu_model) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool needs_vfs_syscall_plt() noexcept {
+    if (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0) return true;
+    if (g_cfg.vfs.enable_cpu &&
+        (g_cfg.vfs.cpu_cores > 0 || !g_cfg.vfs.kernel_release.empty() ||
+         !g_cfg.vfs.kernel_version.empty() || !g_cfg.vfs.cpu_arch.empty())) {
+        return true;
+    }
+    if (g_cfg.vfs.enable_vfs_nodes &&
+        (!g_cfg.vfs.kernel_release.empty() || !g_cfg.vfs.kernel_version.empty())) {
+        return true;
+    }
+    return false;
+}
+
+// 严格 0 改动：仅在实际存在有效 VFS 文件节点任务且未走 MountNS，或传统属性 Hook 模式时挂载文件 I/O PLT
+bool needs_legacy_vfs_file_plt() noexcept {
+    if (has_effective_vfs_file_work() && !g_vfs_ns_mounted.load(std::memory_order_acquire)) {
+        return true;
+    }
+    if (g_cfg.build.enabled &&
+        g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK &&
+        !g_cfg.build.prop_map.empty()) {
+        return true;
+    }
+    return false;
+}
+
+bool should_use_file_io_plt() noexcept {
+    return needs_legacy_vfs_file_plt();
+}
+
+bool needs_dynamic_loader_hooks() noexcept {
+    return g_cfg.gl.has_any_graphics_spoof() ||
+           needs_legacy_vfs_file_plt() ||
+           needs_prop_plt_hooks();
+}
+
+bool needs_any_plt_hooks() noexcept {
+    return needs_prop_plt_hooks() ||
+           g_cfg.gl.has_any_graphics_spoof() ||
+           needs_vfs_syscall_plt() ||
+           needs_legacy_vfs_file_plt() ||
+           g_cfg.probe.enabled;
+}
+
+void init_linker_symbols() {
+    if (orig_dlopen) return;
+    ErrnoRestorer errno_guard;
+    init_raw_dlsym_symbols();
+
+    orig_dlopen = reinterpret_cast<decltype(orig_dlopen)>(dlsym(RTLD_DEFAULT, "dlopen"));
+    orig_android_dlopen_ext = reinterpret_cast<decltype(orig_android_dlopen_ext)>(dlsym(RTLD_DEFAULT, "android_dlopen_ext"));
+    orig_loader_dlopen = reinterpret_cast<PFN_loader_dlopen>(dlsym(RTLD_DEFAULT, "__loader_dlopen"));
+    orig_loader_android_dlopen_ext = reinterpret_cast<PFN_loader_android_dlopen_ext>(dlsym(RTLD_DEFAULT, "__loader_android_dlopen_ext"));
+
+    Dl_info self_info{};
+    if (dladdr(reinterpret_cast<const void *>(&init_linker_symbols), &self_info) && self_info.dli_fname) {
+        struct stat st{};
+        if (::stat(self_info.dli_fname, &st) == 0) {
+            g_self_dev = st.st_dev;
+            g_self_ino = st.st_ino;
+        }
+    }
+}
+
+void scan_and_commit_plt_hooks() {
+    if (!g_zygisk_api || !needs_any_plt_hooks()) return;
+    ErrnoRestorer errno_guard;
+
+    // 原子置位待复扫标记：持锁线程完成后将顺手复扫，消除多线程并发 dlopen 漏 Hook 窗口且无死锁风险
+    g_plt_rescan_pending.store(true, std::memory_order_seq_cst);
+    if (!g_maps_mtx.try_lock()) {
+        return;
+    }
+
+    constexpr int kMaxRescanPasses = 16;
+    for (int pass = 0; pass < kMaxRescanPasses; ++pass) {
+        g_plt_rescan_pending.store(false, std::memory_order_seq_cst);
+        scan_and_commit_plt_hooks_locked();
+
+        if (!g_plt_rescan_pending.load(std::memory_order_seq_cst)) {
+            g_maps_mtx.unlock();
+            if (g_plt_rescan_pending.load(std::memory_order_seq_cst) && g_maps_mtx.try_lock()) {
+                continue;
+            }
+            return;
+        }
+    }
+
     g_maps_mtx.unlock();
 }
 

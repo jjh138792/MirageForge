@@ -4,6 +4,7 @@
 
 #include "linker/elf_got_patcher.hpp"
 
+#include <atomic>
 #include <cstring>
 #include <elf.h>
 #include <link.h>
@@ -18,6 +19,7 @@ namespace mirage {
 namespace {
 
 std::mutex g_direct_got_mtx;
+std::atomic<bool> g_direct_got_pending{false};
 std::unordered_set<uintptr_t> g_direct_got_bases;
 
 struct DirectGotIterateCtx {
@@ -293,31 +295,52 @@ uint32_t apply_direct_got_patches_all(
     size_t app_range_count) {
     if (!specs || spec_count == 0 || !app_ranges || app_range_count == 0) return 0;
     ErrnoRestorer errno_guard;
-    if (!g_direct_got_mtx.try_lock()) return 0;
+
+    // 原子待复扫标记 + 非阻塞 try_lock：避免与 Bionic g_dl_mutex 交叉锁死，同时消除并发调用漏补丁
+    g_direct_got_pending.store(true, std::memory_order_seq_cst);
+    if (!g_direct_got_mtx.try_lock()) {
+        return 0;
+    }
 
     long psz = sysconf(_SC_PAGESIZE);
     if (psz <= 0) psz = 4096;
 
-    DirectGotIterateCtx ctx{
-        specs,
-        spec_count,
-        app_ranges,
-        app_range_count,
-        static_cast<uintptr_t>(psz),
-        {0, 0},
-        0,
-    };
+    uint64_t char_mask[2] = {0, 0};
     for (size_t i = 0; i < spec_count; ++i) {
         unsigned char c0 = static_cast<unsigned char>(specs[i].symbol[0]);
         if (c0 < 128) {
-            ctx.char_mask[c0 >> 6] |= (1ULL << (c0 & 63));
+            char_mask[c0 >> 6] |= (1ULL << (c0 & 63));
         }
     }
 
-    dl_iterate_phdr(direct_got_phdr_cb, &ctx);
+    uint32_t total_patched = 0;
+    constexpr int kMaxRescanPasses = 8;
+    for (int pass = 0; pass < kMaxRescanPasses; ++pass) {
+        g_direct_got_pending.store(false, std::memory_order_seq_cst);
+
+        DirectGotIterateCtx ctx{
+            specs,
+            spec_count,
+            app_ranges,
+            app_range_count,
+            static_cast<uintptr_t>(psz),
+            {char_mask[0], char_mask[1]},
+            0,
+        };
+        dl_iterate_phdr(direct_got_phdr_cb, &ctx);
+        total_patched += ctx.patched_slots;
+
+        if (!g_direct_got_pending.load(std::memory_order_seq_cst)) {
+            g_direct_got_mtx.unlock();
+            if (g_direct_got_pending.load(std::memory_order_seq_cst) && g_direct_got_mtx.try_lock()) {
+                continue;
+            }
+            return total_patched;
+        }
+    }
 
     g_direct_got_mtx.unlock();
-    return ctx.patched_slots;
+    return total_patched;
 }
 
 uint32_t get_direct_got_patched_lib_count() noexcept {

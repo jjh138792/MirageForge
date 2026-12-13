@@ -13,7 +13,6 @@ namespace mirage {
 extern zygisk::Api *g_zygisk_api;
 
 bool has_effective_vfs_file_work() noexcept;
-bool needs_display_lazy_hook() noexcept;
 bool needs_vfs_syscall_plt() noexcept;
 bool needs_legacy_vfs_file_plt() noexcept;
 bool should_use_file_io_plt() noexcept;

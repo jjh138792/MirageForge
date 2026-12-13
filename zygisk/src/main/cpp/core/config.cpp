@@ -17,7 +17,6 @@ PFN_loader_dlsym orig_loader_dlsym = nullptr;
 PFN_dlsym        orig_dlsym        = nullptr;
 
 thread_local bool g_tls_in_hook = false;
-void (*g_on_vulkan_prop_hit)()  = nullptr;
 
 ModularConfig g_cfg;
 
