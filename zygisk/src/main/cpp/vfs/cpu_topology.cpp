@@ -17,6 +17,35 @@ namespace mirage {
 
 namespace {
 
+uint32_t parse_hex_u32(const std::string &raw) noexcept {
+    const char *s = raw.c_str();
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s == '\0') return 0;
+    char *endp = nullptr;
+    unsigned long val = std::strtoul(s, &endp, 16);
+    if (endp == s) return 0;
+    return static_cast<uint32_t>(val);
+}
+
+std::string format_core_range_str(int first_core, int last_core) {
+    if (first_core >= last_core) {
+        return std::to_string(first_core) + "\n";
+    }
+    return std::to_string(first_core) + "-" + std::to_string(last_core) + "\n";
+}
+
+std::string format_midr_from_cluster(const CpuClusterSpec *cl) {
+    if (!cl || cl->cpu_part == 0) return "";
+    uint32_t part = cl->cpu_part & 0xFFFu;
+    uint32_t impl = (cl->cpu_part >> 16) & 0xFFu;
+    if (part == 0 || impl == 0) return "";
+    // ARM64 MIDR_EL1: [31:24]=Implementer, [23:20]=Variant(0), [19:16]=Arch(0xf), [15:4]=PartNum, [3:0]=Revision(0)
+    uint32_t midr = (impl << 24) | (0xFu << 16) | (part << 4);
+    char buf[32];
+    int n = std::snprintf(buf, sizeof(buf), "0x00000000%08x\n", midr);
+    return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : "";
+}
+
 std::vector<int> build_opp_steps(int min_khz, int max_khz) {
     std::vector<int> steps;
     if (max_khz <= min_khz) {
@@ -101,7 +130,7 @@ bool cpuinfo_line_key_is(const std::string &line, const char *key) noexcept {
 }
 
 // 读取宿主机真实 /proc/cpuinfo 做原地最小修补：
-// 绝不凭空捏造 BogoMIPS、Features 或固定 CPU part/implementer
+// 绝不凭空捏造 BogoMIPS、Features 或未配置的 CPU part/implementer
 bool patch_host_cpuinfo_in_place(std::string *out_content) {
     if (!out_content) return false;
     const int target_cores = resolve_configured_cpu_cores();
@@ -179,16 +208,22 @@ bool patch_host_cpuinfo_in_place(std::string *out_content) {
 
     for (size_t i = 0; i < proc_blocks.size(); ++i) {
         const CpuClusterSpec *cl = find_cluster_for_core(static_cast<int>(i));
-        uint32_t part_val = cl ? (cl->cpu_part & 0xFFFFu) : 0u;
+        uint32_t part_val = cl ? (cl->cpu_part & 0xFFFu) : 0u;
         uint32_t impl_val = cl ? ((cl->cpu_part >> 16) & 0xFFu) : 0u;
 
         for (const auto &line : proc_blocks[i]) {
             if (cpuinfo_line_key_is(line, "processor")) {
                 ss << "processor\t: " << i << "\n";
             } else if (part_val != 0 && cpuinfo_line_key_is(line, "CPU part")) {
-                ss << "CPU part\t: 0x" << std::hex << part_val << std::dec << "\n";
+                // 严格匹配 Linux arch/arm64/kernel/cpuinfo.c 的 0x%03x 格式（如 Oryon 0x001）
+                char hex_buf[16];
+                std::snprintf(hex_buf, sizeof(hex_buf), "0x%03x", part_val);
+                ss << "CPU part\t: " << hex_buf << "\n";
             } else if (impl_val != 0 && cpuinfo_line_key_is(line, "CPU implementer")) {
-                ss << "CPU implementer\t: 0x" << std::hex << impl_val << std::dec << "\n";
+                // 严格匹配 Linux arch/arm64/kernel/cpuinfo.c 的 0x%02x 格式（如 0x41 / 0x51 / 0x48）
+                char hex_buf[16];
+                std::snprintf(hex_buf, sizeof(hex_buf), "0x%02x", impl_val);
+                ss << "CPU implementer\t: " << hex_buf << "\n";
             } else {
                 ss << line << "\n";
             }
@@ -217,7 +252,7 @@ bool patch_host_cpuinfo_in_place(std::string *out_content) {
 
 // 解析 CPU_CLUSTERS：
 // 标准格式: start-end:min_khz:max_khz
-// 可选扩展: start-end:min_khz:max_khz[:cpu_part[:cpu_implementer]]
+// 5 段扩展: start-end:min_khz:max_khz[:cpu_part[:cpu_implementer]]
 void init_vfs_clusters_lightweight() {
     g_cfg.vfs.clusters.clear();
     if (!g_cfg.vfs.enable_cpu && !g_cfg.vfs.enable_vfs_nodes) return;
@@ -242,14 +277,14 @@ void init_vfs_clusters_lightweight() {
                 cl.min_freq_khz = (f_min > 0 && f_min <= f_max) ? f_min : (f_max / 4);
                 cl.max_freq_khz = f_max;
 
-                // 高 16 位存可选 implementer，低 16 位存可选 cpu_part；未配均为 0
+                // 高 16 位存可选 implementer (8-bit)，低 12 位存可选 cpu_part (12-bit)；固定按 16 进制解析避免八进制陷阱
                 uint32_t part_val = 0;
                 uint32_t impl_val = 0;
                 if (parts.size() >= 4 && !parts[3].empty()) {
-                    part_val = static_cast<uint32_t>(std::strtoul(parts[3].c_str(), nullptr, 0)) & 0xFFFFu;
+                    part_val = parse_hex_u32(parts[3]) & 0xFFFu;
                 }
                 if (parts.size() >= 5 && !parts[4].empty()) {
-                    impl_val = static_cast<uint32_t>(std::strtoul(parts[4].c_str(), nullptr, 0)) & 0xFFu;
+                    impl_val = parse_hex_u32(parts[4]) & 0xFFu;
                 }
                 cl.cpu_part = (impl_val << 16) | part_val;
                 cl.opp_freqs_khz = build_opp_steps(cl.min_freq_khz, cl.max_freq_khz);
@@ -329,7 +364,7 @@ bool synthesize_cpu_vfs_node(const std::string &norm, std::string *out_content, 
     if (std::strcmp(cpu_sub, "present") == 0 ||
         std::strcmp(cpu_sub, "possible") == 0 ||
         std::strcmp(cpu_sub, "online") == 0) {
-        *out_content = "0-" + std::to_string(cores - 1) + "\n";
+        *out_content = format_core_range_str(0, cores - 1);
         return true;
     }
     if (std::strcmp(cpu_sub, "offline") == 0) {
@@ -355,15 +390,29 @@ bool synthesize_cpu_vfs_node(const std::string &norm, std::string *out_content, 
                 *out_content = std::to_string(cl->capacity) + "\n";
                 return true;
             }
-            if (std::strcmp(rest, "regs/identification/midr_el1") == 0 && !g_cfg.vfs.cpu_midr_el1.empty()) {
-                *out_content = g_cfg.vfs.cpu_midr_el1 + "\n";
-                return true;
+            if (std::strcmp(rest, "regs/identification/midr_el1") == 0) {
+                if (!g_cfg.vfs.cpu_midr_el1.empty()) {
+                    *out_content = g_cfg.vfs.cpu_midr_el1 + "\n";
+                    return true;
+                }
+                std::string derived = format_midr_from_cluster(cl);
+                if (!derived.empty()) {
+                    *out_content = std::move(derived);
+                    return true;
+                }
+                return false;
             }
             if (std::strcmp(rest, "topology/core_id") == 0) { *out_content = std::to_string(core_id) + "\n"; return true; }
             if (std::strcmp(rest, "topology/cluster_id") == 0 && cl) { *out_content = std::to_string(cl->first_core) + "\n"; return true; }
             if (std::strcmp(rest, "topology/physical_package_id") == 0) { *out_content = "0\n"; return true; }
-            if (std::strcmp(rest, "topology/core_cpus_list") == 0 && cl) {
-                *out_content = std::to_string(cl->first_core) + "-" + std::to_string(cl->last_core) + "\n";
+            if (std::strcmp(rest, "topology/package_cpus_list") == 0) {
+                *out_content = format_core_range_str(0, cores - 1);
+                return true;
+            }
+            if ((std::strcmp(rest, "topology/core_cpus_list") == 0 ||
+                 std::strcmp(rest, "topology/core_siblings_list") == 0 ||
+                 std::strcmp(rest, "topology/cluster_cpus_list") == 0) && cl) {
+                *out_content = format_core_range_str(cl->first_core, std::min(cl->last_core, cores - 1));
                 return true;
             }
         }
@@ -373,7 +422,10 @@ bool synthesize_cpu_vfs_node(const std::string &norm, std::string *out_content, 
         char *endp = nullptr;
         int pol_id = static_cast<int>(std::strtol(cpu_sub + 14, &endp, 10));
         if (pol_id >= 0 && pol_id < cores && endp && *endp == '/') {
-            return synthesize_cpufreq_leaf(pol_id, endp + 1, out_content, out_dyn_core);
+            const CpuClusterSpec *cl = find_cluster_for_core(pol_id);
+            if (cl && cl->first_core == pol_id) {
+                return synthesize_cpufreq_leaf(pol_id, endp + 1, out_content, out_dyn_core);
+            }
         }
     }
 
