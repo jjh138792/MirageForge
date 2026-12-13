@@ -142,30 +142,31 @@ fn inspect_smaps_props(pid: i32) -> (u32, u32, u32, u64) {
     let mut shared = 0u32;
     let mut private = 0u32;
     let mut dirty_kb = 0u64;
-    let mut in_prop_vma = false;
+    let mut in_private_prop_vma = false;
 
     for line in raw.lines() {
         // VMA 头部行格式: "7a000000-7a020000 r--s 00000000 ..."
         let is_vma_hdr = line.as_bytes().first().map(|b| b.is_ascii_hexdigit()).unwrap_or(false)
             && line.contains('-');
         if is_vma_hdr {
+            in_private_prop_vma = false;
             if line.contains("/__properties__/") {
-                in_prop_vma = true;
                 total += 1;
                 if let Some(perms) = line.split_whitespace().nth(1) {
                     if perms.ends_with('s') {
                         shared += 1;
                     } else if perms.ends_with('p') {
                         private += 1;
+                        // 仅统计 MAP_PRIVATE 属性 VMA 的真实 COW 私有脏页，
+                        // 排除 Linux smaps 对 mapcount==1 的 tmpfs r--s 共享页产生的 Private_Dirty 误报
+                        in_private_prop_vma = true;
                     }
                 }
-            } else {
-                in_prop_vma = false;
             }
             continue;
         }
 
-        if in_prop_vma {
+        if in_private_prop_vma {
             if let Some(rest) = line.strip_prefix("Private_Dirty:") {
                 if let Some(num_str) = rest.split_whitespace().next() {
                     if let Ok(kb) = num_str.parse::<u64>() {
@@ -399,27 +400,27 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             .as_ref()
             .map(|r| r.build && r.prop_mode == "mount_ns")
             .unwrap_or(false);
-        let (status, summary, detail) = if mp.prop_dirty_kb == 0 {
+        let (status, summary, detail) = if mp.prop_vma_private == 0 && mp.prop_dirty_kb == 0 {
             (
                 "pass",
                 format!(
-                    "0 KB 脏页 ({} r--s / {} r--p)",
-                    mp.prop_vma_shared, mp.prop_vma_private
+                    "0 KB 私有映射脏页 ({} r--s / 0 r--p)",
+                    mp.prop_vma_shared
                 ),
-                format!("共扫描 {} 个属性区 VMA，保持原生只读零脏页特征", mp.prop_vma_total),
+                format!("共扫描 {} 个属性区 VMA，全部保持原生 r--s 零写时复制痕迹", mp.prop_vma_total),
             )
         } else if want_prop_ns {
-            suggestions.push("期望 MountNS 属性引擎但检测到 Private_Dirty 脏页，可能已降级为 COW 模式，请查看飞行记录仪 Stage 2。".into());
+            suggestions.push("期望 MountNS 属性引擎但检测到属性区私有映射脏页，可能已降级为原地 COW，请查看飞行记录仪 Stage 2。".into());
             (
                 "warn",
-                format!("属性区存在 {} KB 私有脏页", mp.prop_dirty_kb),
-                format!("r--s={} r--p={}，疑似降级为 COW", mp.prop_vma_shared, mp.prop_vma_private),
+                format!("属性区存在 {} KB 私有映射脏页", mp.prop_dirty_kb),
+                format!("r--s={} r--p={}，疑似降级为原地 COW", mp.prop_vma_shared, mp.prop_vma_private),
             )
         } else {
             (
                 "info",
-                format!("COW 私有脏页 {} KB (r--p={})", mp.prop_dirty_kb, mp.prop_vma_private),
-                "纯 COW 模式的正常私有写时复制开销；切至 MountNS 可实现 0 KB 脏页".into(),
+                format!("原地 COW 私有脏页 {} KB (r--p={})", mp.prop_dirty_kb, mp.prop_vma_private),
+                "已触发原地 COW 回退；正常 AArch64 匿名重定向 COW 与 MountNS 均可实现 0 KB 私有映射脏页".into(),
             )
         };
         checks.push(AuditCheckItem {
@@ -461,7 +462,7 @@ pub fn audit_package(pkg: &str) -> AuditReport {
                 format!("VFS MountNS 未生效 (prop={})", mp.prop_mounts),
                 "目标进程 /proc/mountinfo 未见伪装节点挂载".into(),
             )
-        } else if want_prop_ns && mp.prop_mounts == 0 && mp.prop_dirty_kb > 0 {
+        } else if want_prop_ns && mp.prop_mounts == 0 && (mp.prop_dirty_kb > 0 || mp.prop_vma_private > 0) {
             (
                 "warn",
                 format!("VFS 挂载 {} 项，属性 MountNS 未命中", total_vfs_m),
