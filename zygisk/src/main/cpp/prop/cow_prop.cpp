@@ -49,6 +49,11 @@ struct MapRegion {
     std::string path;
 };
 
+struct AddrRange {
+    uintptr_t start = 0;
+    uintptr_t end   = 0;
+};
+
 struct MapsSnapshot {
     std::vector<MapRegion> regions;
 
@@ -197,12 +202,12 @@ struct ClonedPropArea {
 };
 
 struct NodeMutationRecord {
-    uintptr_t node      = 0;
-    uintptr_t orig_pa   = 0;
+    uintptr_t node       = 0;
+    uintptr_t orig_pa    = 0;
     const char *orig_ctx = nullptr;
-    uint8_t orig_na     = 0;
-    bool saved_ctx      = false;
-    bool saved_na       = false;
+    uint8_t orig_na      = 0;
+    bool saved_ctx       = false;
+    bool saved_na        = false;
 };
 
 const char *heap_strdup_forever(const char *s) noexcept {
@@ -237,6 +242,68 @@ bool ends_with_slash_token(const std::string &full, const std::string &token) no
     if (full.size() <= token.size() || token.empty()) return false;
     size_t pos = full.size() - token.size();
     return full[pos - 1] == '/' && full.compare(pos, token.size(), token) == 0;
+}
+
+// 收集 libc.so 自身全部可写区：含文件映射 .data 与紧随其后的匿名 [anon:.bss]
+std::vector<AddrRange> collect_libc_rw_ranges(const MapsSnapshot &snap, uint64_t libc_dev_ino) {
+    std::vector<AddrRange> out;
+    if (libc_dev_ino == 0) return out;
+
+    auto add_range = [&](uintptr_t s, uintptr_t e) {
+        if (e <= s) return;
+        for (const auto &r : out) {
+            if (r.start == s && r.end == e) return;
+        }
+        out.push_back({s, e});
+    };
+
+    uintptr_t libc_min = ~static_cast<uintptr_t>(0);
+    uintptr_t libc_max = 0;
+
+    for (size_t i = 0; i < snap.regions.size(); ++i) {
+        const auto &r = snap.regions[i];
+        if (r.dev_inode != libc_dev_ino) continue;
+
+        if (r.start < libc_min) libc_min = r.start;
+        if (r.end > libc_max) libc_max = r.end;
+
+        if ((r.perms & (kPermR | kPermW)) == (kPermR | kPermW)) {
+            add_range(r.start, r.end);
+        }
+
+        // 向后吞并紧邻的匿名 rw-p 段（Android linker64 将 .bss 映射为 dev=00:00 ino=0 的 [anon:.bss]）
+        uintptr_t tail_end = r.end;
+        for (size_t j = i + 1; j < snap.regions.size(); ++j) {
+            const auto &nr = snap.regions[j];
+            if (nr.start != tail_end) break;
+            if (nr.dev_inode != 0 || (nr.perms & (kPermR | kPermW)) != (kPermR | kPermW)) break;
+            add_range(nr.start, nr.end);
+            tail_end = nr.end;
+            if (nr.end > libc_max) libc_max = nr.end;
+        }
+    }
+
+    // 额外兜底：若中间隔了保护页但仍紧贴 libc 末尾且明确标注 [anon:.bss]
+    if (libc_min < libc_max) {
+        for (const auto &r : snap.regions) {
+            if (r.dev_inode == 0 &&
+                (r.perms & (kPermR | kPermW)) == (kPermR | kPermW) &&
+                r.path == "[anon:.bss]" &&
+                r.start >= libc_min &&
+                r.start <= libc_max + 65536u) {
+                add_range(r.start, r.end);
+            }
+        }
+    }
+
+    return out;
+}
+
+bool is_in_ranges(const std::vector<AddrRange> &ranges, uintptr_t addr) noexcept {
+    for (const auto &r : ranges) {
+        if (addr >= r.start && addr < r.end) return true;
+    }
+    return false;
 }
 
 // 先探针验证内核支持 PR_SET_VMA_ANON_NAME 且在堆常驻名称下不会出现 [anon:<fault>]
@@ -337,24 +404,24 @@ bool is_same_libc_vptr(const MapsSnapshot &snap, uintptr_t vptr, uint64_t libc_d
     return (r->perms & kPermW) == 0 || (r->perms & kPermX) != 0;
 }
 
-// 扫描 AArch64 函数体前 max_insns 条指令，提取 ADRP+ADD / ADRP+LDR / ADR 落点及尾跳转 B 目标
+// 扫描 AArch64 函数体前 max_insns 条指令，提取落入 libc .data/.bss 的全局对象与尾跳转目标
 void scan_arm64_func_for_libc_globals(
     const MapsSnapshot &snap,
     uintptr_t func_addr,
     uint64_t libc_dev_ino,
+    const std::vector<AddrRange> &libc_rw_ranges,
     size_t max_insns,
     std::vector<uintptr_t> *out_libc_rw_addrs,
     std::vector<uintptr_t> *out_branch_targets,
     std::vector<size_t> *out_x0_ldr_offsets) {
-    if (func_addr == 0 || (func_addr & 3u) != 0 || !snap.is_readable(func_addr, max_insns * 4)) {
-        return;
-    }
+    if (func_addr == 0 || (func_addr & 3u) != 0) return;
 
     uintptr_t reg_page[31] = {0};
     bool reg_has_page[31] = {false};
 
     for (size_t i = 0; i < max_insns; ++i) {
         uintptr_t pc = func_addr + i * 4;
+        if (!snap.is_readable(pc, 4)) break;
         uint32_t insn = *reinterpret_cast<const uint32_t *>(pc);
 
         // 1. ADRP Xd, imm
@@ -377,9 +444,7 @@ void scan_arm64_func_for_libc_globals(
             uint64_t immhi = (insn >> 5) & 0x7FFFFu;
             int64_t imm = sign_extend((immhi << 2) | immlo, 21);
             uintptr_t target = static_cast<uintptr_t>(static_cast<int64_t>(pc) + imm);
-            const MapRegion *tr = snap.find(target);
-            if (tr && (tr->perms & (kPermR | kPermW)) == (kPermR | kPermW) &&
-                (libc_dev_ino == 0 || tr->dev_inode == libc_dev_ino)) {
+            if (is_in_ranges(libc_rw_ranges, target)) {
                 push_unique_addr(*out_libc_rw_addrs, target);
             }
             if (rd < 31) reg_has_page[rd] = false;
@@ -395,9 +460,7 @@ void scan_arm64_func_for_libc_globals(
             uintptr_t off = static_cast<uintptr_t>(sh ? (imm12 << 12) : imm12);
             if (rn < 31 && reg_has_page[rn]) {
                 uintptr_t target = reg_page[rn] + off;
-                const MapRegion *tr = snap.find(target);
-                if (tr && (tr->perms & (kPermR | kPermW)) == (kPermR | kPermW) &&
-                    (libc_dev_ino == 0 || tr->dev_inode == libc_dev_ino)) {
+                if (is_in_ranges(libc_rw_ranges, target)) {
                     push_unique_addr(*out_libc_rw_addrs, target);
                 }
             }
@@ -405,13 +468,13 @@ void scan_arm64_func_for_libc_globals(
             continue;
         }
 
-        // 4. LDR Xt, [Xn, #pimm]
+        // 4. LDR Xt, [Xn, #pimm] (64-bit unsigned offset)
         if ((insn & 0xFFC00000u) == 0xF9400000u) {
             uint32_t rt = insn & 0x1Fu;
             uint32_t rn = (insn >> 5) & 0x1Fu;
             uintptr_t uoff = static_cast<uintptr_t>(((insn >> 10) & 0xFFFu) * 8u);
 
-            if (rn == 0 && out_x0_ldr_offsets && uoff <= 0x80) {
+            if (rn == 0 && out_x0_ldr_offsets && uoff <= 0x1000) {
                 if (std::find(out_x0_ldr_offsets->begin(), out_x0_ldr_offsets->end(), uoff) ==
                     out_x0_ldr_offsets->end()) {
                     out_x0_ldr_offsets->push_back(uoff);
@@ -422,14 +485,11 @@ void scan_arm64_func_for_libc_globals(
                 uintptr_t slot = reg_page[rn] + uoff;
                 uint64_t val = 0;
                 if (read_u64_safe(snap, slot, &val)) {
-                    const MapRegion *vr = snap.find(static_cast<uintptr_t>(val));
-                    if (vr && (vr->perms & (kPermR | kPermW)) == (kPermR | kPermW) &&
-                        (libc_dev_ino == 0 || vr->dev_inode == libc_dev_ino)) {
-                        push_unique_addr(*out_libc_rw_addrs, static_cast<uintptr_t>(val));
+                    uintptr_t vaddr = static_cast<uintptr_t>(val);
+                    if (is_in_ranges(libc_rw_ranges, vaddr)) {
+                        push_unique_addr(*out_libc_rw_addrs, vaddr);
                     }
-                    const MapRegion *sr = snap.find(slot);
-                    if (sr && (sr->perms & (kPermR | kPermW)) == (kPermR | kPermW) &&
-                        (libc_dev_ino == 0 || sr->dev_inode == libc_dev_ino)) {
+                    if (is_in_ranges(libc_rw_ranges, slot)) {
                         push_unique_addr(*out_libc_rw_addrs, slot);
                     }
                 }
@@ -521,7 +581,7 @@ int detect_context_field_offset(
         if (best_off < 0 || exact_hits > best_exact) {
             prefer_new = true;
         } else if (exact_hits == best_exact && pa_off >= 8 && coff == pa_off - 8) {
-            prefer_new = true; // 平票优先标准 AOSP 布局 pa_off - 8
+            prefer_new = true;
         }
         if (prefer_new) {
             best_off = static_cast<int>(coff);
@@ -560,7 +620,7 @@ bool validate_context_node_layout(
     const std::unordered_set<uintptr_t> &anchor_pas,
     ContextNodeTable *out_tbl) {
     if (count < 8 || count > 4096 || (array_base & 7u) != 0) return false;
-    if (stride < 0x18 || stride > 0x50 || pa_off < 0x08 || pa_off + 8 > stride) return false;
+    if (stride < 0x18 || stride > 0x50 || pa_off + 8 > stride) return false;
 
     size_t total_bytes = count * stride;
     if (!snap.is_readable(array_base, total_bytes)) return false;
@@ -577,7 +637,7 @@ bool validate_context_node_layout(
 
         uintptr_t pa = static_cast<uintptr_t>(pa_val);
         if (pa_to_ctx_name.find(pa) == pa_to_ctx_name.end()) {
-            return false; // 严格不变量：任一非空 pa_ 必须精确命中 offset==0 的 /__properties__/ VMA
+            return false;
         }
         ++non_null_hits;
         seen_areas.insert(pa);
@@ -607,52 +667,77 @@ bool locate_bionic_context_node_table_cached(
     const prop_info *(*orig_find_fn)(const char *),
     const std::unordered_map<uintptr_t, std::string> &pa_to_ctx_name,
     const std::unordered_set<uintptr_t> &anchor_pas,
-    ContextNodeTable *out_tbl) {
-    if (!orig_find_fn || !out_tbl || pa_to_ctx_name.size() < 2 || anchor_pas.empty()) {
+    ContextNodeTable *out_tbl,
+    std::string *out_fail_reason) {
+    auto fail = [&](const std::string &why) -> bool {
+        if (out_fail_reason) *out_fail_reason = why;
         return false;
-    }
+    };
+
+    if (!orig_find_fn || !out_tbl) return fail("null_args");
+    if (pa_to_ctx_name.size() < 2) return fail("vmas_lt2(" + std::to_string(pa_to_ctx_name.size()) + ")");
+    if (anchor_pas.empty()) return fail("no_anchor");
 
     static bool s_probed = false;
     static bool s_found = false;
     static ContextNodeTable s_cached{};
+    static std::string s_cached_fail;
     if (s_probed) {
         if (s_found && snap.is_writable(s_cached.base, s_cached.count * s_cached.stride)) {
             *out_tbl = s_cached;
             return true;
         }
-        return false;
+        return fail(s_cached_fail.empty() ? "cached_miss" : s_cached_fail);
     }
     s_probed = true;
 
+    auto cache_fail = [&](const std::string &why) -> bool {
+        s_cached_fail = why;
+        return fail(why);
+    };
+
     uintptr_t find_addr = reinterpret_cast<uintptr_t>(orig_find_fn);
     const MapRegion *find_reg = snap.find(find_addr);
-    if (!find_reg || (find_reg->perms & kPermX) == 0) return false;
+    if (!find_reg || (find_reg->perms & kPermX) == 0) {
+        return cache_fail("bad_find_reg");
+    }
     uint64_t libc_dev_ino = find_reg->dev_inode;
+    std::vector<AddrRange> libc_rw_ranges = collect_libc_rw_ranges(snap, libc_dev_ino);
+    if (libc_rw_ranges.empty()) {
+        return cache_fail("no_libc_rw_ranges");
+    }
 
     std::vector<uintptr_t> libc_rw_addrs;
     std::vector<uintptr_t> branch_targets;
     std::vector<size_t> x0_ldr_offsets;
 
     scan_arm64_func_for_libc_globals(
-        snap, find_addr, libc_dev_ino, 32,
+        snap, find_addr, libc_dev_ino, libc_rw_ranges, 48,
         &libc_rw_addrs, &branch_targets, &x0_ldr_offsets);
 
     for (size_t i = 0; i < branch_targets.size() && i < 4; ++i) {
         scan_arm64_func_for_libc_globals(
-            snap, branch_targets[i], libc_dev_ino, 32,
+            snap, branch_targets[i], libc_dev_ino, libc_rw_ranges, 48,
             &libc_rw_addrs, nullptr, &x0_ldr_offsets);
     }
 
-    if (libc_rw_addrs.empty()) return false;
+    if (libc_rw_addrs.empty()) {
+        return cache_fail("no_libc_globals(rng=" + std::to_string(libc_rw_ranges.size()) +
+                          ",br=" + std::to_string(branch_targets.size()) + ")");
+    }
 
-    std::vector<uintptr_t> backends;
-    backends.reserve(32);
+    std::vector<uintptr_t> primary_backends;
+    std::vector<uintptr_t> secondary_backends;
+    primary_backends.reserve(32);
+    secondary_backends.reserve(32);
 
-    auto consider_backend_ptr = [&](uintptr_t cand) {
+    auto classify_backend = [&](uintptr_t cand) {
         uint64_t first_qword = 0;
         if (!read_u64_safe(snap, cand, &first_qword)) return;
         if (is_same_libc_vptr(snap, static_cast<uintptr_t>(first_qword), libc_dev_ino)) {
-            push_unique_addr(backends, cand);
+            push_unique_addr(primary_backends, cand);
+        } else if (snap.is_writable(cand, 0x20)) {
+            push_unique_addr(secondary_backends, cand);
         }
     };
 
@@ -660,66 +745,75 @@ bool locate_bionic_context_node_table_cached(
         for (size_t off : x0_ldr_offsets) {
             uint64_t ptr = 0;
             if (read_u64_safe(snap, g + off, &ptr)) {
-                consider_backend_ptr(static_cast<uintptr_t>(ptr));
+                classify_backend(static_cast<uintptr_t>(ptr));
             }
         }
-        for (size_t off = 0; off <= 0x48; off += 8) {
+        for (size_t off = 0; off <= 0x80; off += 8) {
             uint64_t ptr = 0;
             if (read_u64_safe(snap, g + off, &ptr)) {
-                consider_backend_ptr(static_cast<uintptr_t>(ptr));
+                classify_backend(static_cast<uintptr_t>(ptr));
             }
-            consider_backend_ptr(g + off);
+            classify_backend(g + off);
         }
-        push_unique_addr(backends, g);
+        push_unique_addr(secondary_backends, g);
     }
 
-    for (uintptr_t backend : backends) {
-        if (!snap.is_readable(backend, 0x20)) continue;
+    auto try_scan_backends = [&](const std::vector<uintptr_t> &list) -> bool {
+        for (uintptr_t backend : list) {
+            if (!snap.is_readable(backend, 0x20)) continue;
 
-        for (size_t off = 0; off <= 0x80; off += 8) {
-            uint64_t w0 = 0, w1 = 0;
-            if (!read_u64_safe(snap, backend + off, &w0) ||
-                !read_u64_safe(snap, backend + off + 8, &w1)) {
-                continue;
-            }
+            for (size_t off = 0; off <= 0x80; off += 8) {
+                uint64_t w0 = 0, w1 = 0;
+                if (!read_u64_safe(snap, backend + off, &w0) ||
+                    !read_u64_safe(snap, backend + off + 8, &w1)) {
+                    continue;
+                }
 
-            std::pair<uintptr_t, size_t> pairs[2] = {
-                {static_cast<uintptr_t>(w0), static_cast<size_t>(w1)},
-                {static_cast<uintptr_t>(w1), static_cast<size_t>(w0)},
-            };
+                std::pair<uintptr_t, size_t> pairs[2] = {
+                    {static_cast<uintptr_t>(w0), static_cast<size_t>(w1)},
+                    {static_cast<uintptr_t>(w1), static_cast<size_t>(w0)},
+                };
 
-            for (const auto &pr : pairs) {
-                uintptr_t arr_base = pr.first;
-                size_t cnt = pr.second;
-                if (cnt < 8 || cnt > 4096 || arr_base < 0x10000 || (arr_base & 7u) != 0) continue;
-                if (!snap.is_writable(arr_base, cnt * 0x18)) continue;
+                for (const auto &pr : pairs) {
+                    uintptr_t arr_base = pr.first;
+                    size_t cnt = pr.second;
+                    if (cnt < 8 || cnt > 4096 || arr_base < 0x10000 || (arr_base & 7u) != 0) continue;
+                    if (!snap.is_writable(arr_base, cnt * 0x18)) continue;
 
-                for (size_t stride = 0x18; stride <= 0x50; stride += 8) {
-                    if (!snap.is_writable(arr_base, cnt * stride)) break;
-                    for (size_t pa_off = 0x08; pa_off + 8 <= stride; pa_off += 8) {
-                        ContextNodeTable candidate{};
-                        if (validate_context_node_layout(
-                                snap, arr_base, cnt, stride, pa_off,
-                                pa_to_ctx_name, anchor_pas, &candidate)) {
-                            s_cached = candidate;
-                            s_found = true;
-                            *out_tbl = candidate;
-                            return true;
+                    for (size_t stride = 0x18; stride <= 0x50; stride += 8) {
+                        if (!snap.is_writable(arr_base, cnt * stride)) break;
+                        for (size_t pa_off = 0x00; pa_off + 8 <= stride; pa_off += 8) {
+                            ContextNodeTable candidate{};
+                            if (validate_context_node_layout(
+                                    snap, arr_base, cnt, stride, pa_off,
+                                    pa_to_ctx_name, anchor_pas, &candidate)) {
+                                s_cached = candidate;
+                                s_found = true;
+                                *out_tbl = candidate;
+                                return true;
+                            }
                         }
                     }
                 }
             }
         }
+        return false;
+    };
+
+    if (try_scan_backends(primary_backends) || try_scan_backends(secondary_backends)) {
+        return true;
     }
 
-    return false;
+    return cache_fail("no_table(g=" + std::to_string(libc_rw_addrs.size()) +
+                      ",p=" + std::to_string(primary_backends.size()) +
+                      ",s=" + std::to_string(secondary_backends.size()) +
+                      ",vma=" + std::to_string(pa_to_ctx_name.size()) + ")");
 }
 
 void rollback_anon_mutations(
     const ContextNodeTable &tbl,
     const std::vector<NodeMutationRecord> &mutations,
     const std::vector<ClonedPropArea> &clones) noexcept {
-    // 1. 逆序恢复全部 ContextNode 指针与标志
     for (auto it = mutations.rbegin(); it != mutations.rend(); ++it) {
         const auto &m = *it;
         auto *pa_slot = reinterpret_cast<uintptr_t *>(m.node + tbl.pa_off);
@@ -733,7 +827,6 @@ void rollback_anon_mutations(
             __atomic_store_n(na_slot, m.orig_na, __ATOMIC_RELEASE);
         }
     }
-    // 2. 释放全部匿名克隆页，零内存泄漏
     for (const auto &c : clones) {
         if (c.ptr && c.len > 0) {
             munmap(c.ptr, c.len);
@@ -760,7 +853,8 @@ bool try_apply_anon_redirect_cow(
     int (*orig_get_fn)(const char *, char *),
     FILE *(*orig_fopen_fn)(const char *, const char *),
     int (*orig_fclose_fn)(FILE *),
-    NativePropSpoofStats *out_stats) {
+    NativePropSpoofStats *out_stats,
+    std::string *out_fail_reason) {
     std::unordered_map<uintptr_t, std::string> pa_to_ctx_name;
     pa_to_ctx_name.reserve(vmas.size() * 2);
     for (const auto &v : vmas) {
@@ -769,9 +863,9 @@ bool try_apply_anon_redirect_cow(
         }
     }
 
-    // 预校验并锁定整个 ContextNode[] 布局；失败时零改动直接降级原地 COW
     ContextNodeTable tbl{};
-    if (!locate_bionic_context_node_table_cached(snap, orig_find_fn, pa_to_ctx_name, anchor_pas, &tbl)) {
+    if (!locate_bionic_context_node_table_cached(
+            snap, orig_find_fn, pa_to_ctx_name, anchor_pas, &tbl, out_fail_reason)) {
         return false;
     }
 
@@ -808,7 +902,6 @@ bool try_apply_anon_redirect_cow(
         if (tbl.context_off >= 0 && safe_ctx_name) {
             auto *ctx_slot = reinterpret_cast<const char **>(node + static_cast<size_t>(tbl.context_off));
             const char *cur_ctx = __atomic_load_n(ctx_slot, __ATOMIC_ACQUIRE);
-            // 二次安全校验：仅当当前槽位确实指向可读字符串时才重标，防止误写未知字段
             std::string dummy;
             if (cur_ctx && read_cstr_safe(snap, reinterpret_cast<uintptr_t>(cur_ctx), 192, &dummy)) {
                 rec.orig_ctx = cur_ctx;
@@ -1018,6 +1111,7 @@ bool try_apply_anon_redirect_cow(
     }
 
     if (clones.empty()) {
+        if (out_fail_reason) *out_fail_reason = "no_clones";
         return false;
     }
 
@@ -1057,6 +1151,7 @@ bool try_apply_anon_redirect_cow(
     stats.verified_ok = verify_native_prop_spoof(orig_find_fn, orig_read_cb_fn, orig_get_fn);
     if (stats.verified_ok == 0) {
         rollback_anon_mutations(tbl, mutations, clones);
+        if (out_fail_reason) *out_fail_reason = "verify_0";
         return false;
     }
 
@@ -1087,6 +1182,7 @@ NativePropSpoofStats apply_inplace_cow_fallback(
     const std::vector<std::vector<ExistingMatch>> &vma_existing,
     const std::vector<std::vector<std::pair<std::string, std::string>>> &vma_missing,
     uint32_t prior_skipped,
+    const std::string &anon_fail_reason,
     const prop_info *(*orig_find_fn)(const char *),
     void (*orig_read_cb_fn)(const prop_info *, T_NativeReadCb, void *),
     int (*orig_get_fn)(const char *, char *)) {
@@ -1180,10 +1276,16 @@ NativePropSpoofStats apply_inplace_cow_fallback(
     }
 
     stats.verified_ok = verify_native_prop_spoof(orig_find_fn, orig_read_cb_fn, orig_get_fn);
-    char diag_buf[96];
-    std::snprintf(diag_buf, sizeof(diag_buf),
-                  "cow_inplace(vmas=%u,ins=%u)",
-                  stats.remapped_vmas, stats.inserted_new);
+    char diag_buf[192];
+    if (!anon_fail_reason.empty()) {
+        std::snprintf(diag_buf, sizeof(diag_buf),
+                      "cow_inplace(vmas=%u,ins=%u;anon_fail=%s)",
+                      stats.remapped_vmas, stats.inserted_new, anon_fail_reason.c_str());
+    } else {
+        std::snprintf(diag_buf, sizeof(diag_buf),
+                      "cow_inplace(vmas=%u,ins=%u)",
+                      stats.remapped_vmas, stats.inserted_new);
+    }
     stats.diag = diag_buf;
     return stats;
 }
@@ -1363,25 +1465,28 @@ NativePropSpoofStats apply_cow_prop_spoof(
         unmapped_groups.emplace_back(kv.first, std::move(kv.second));
     }
 
+    std::string anon_fail_reason;
 #if defined(__aarch64__)
     // 3. 优先走新版零脏页匿名克隆 + ContextNode::pa_ 重定向引擎
     NativePropSpoofStats anon_stats{};
     if (try_apply_anon_redirect_cow(
             snap, vmas, anchor_pas, vma_existing, vma_missing, unmapped_groups,
             orig_find_fn, orig_read_cb_fn, orig_get_fn, orig_fopen_fn, orig_fclose_fn,
-            &anon_stats)) {
+            &anon_stats, &anon_fail_reason)) {
         anon_stats.skipped_props += unplaced_existing;
         return anon_stats;
     }
+#else
+    anon_fail_reason = "non_arm64";
 #endif
 
-    // 4. 自动回退：原地 MAP_PRIVATE | MAP_FIXED 重映射
+    // 4. 自动回退：原地 MAP_PRIVATE | MAP_FIXED 重映射，并透传匿名重定向失败原因
     uint32_t fallback_skipped = unplaced_existing;
     for (const auto &grp : unmapped_groups) {
         fallback_skipped += static_cast<uint32_t>(grp.second.size());
     }
     return apply_inplace_cow_fallback(
-        vmas, vma_existing, vma_missing, fallback_skipped,
+        vmas, vma_existing, vma_missing, fallback_skipped, anon_fail_reason,
         orig_find_fn, orig_read_cb_fn, orig_get_fn);
 }
 
