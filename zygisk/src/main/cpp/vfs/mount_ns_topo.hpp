@@ -6,11 +6,17 @@
 
 #include <cstdint>
 #include <string>
-#include <unordered_set>
 #include <vector>
 #include "vfs/mount_ns_common.hpp"
 
 namespace mirage {
+
+constexpr uint32_t kMaxTopoTotalCores = 32;
+
+// 拓扑目录级挂载完成位图
+constexpr uint8_t kTopoFlagCpuDir    = 1u << 0; // /sys/devices/system/cpu 父目录整体绑定生效
+constexpr uint8_t kTopoFlagBusDevs   = 1u << 1; // /sys/bus/cpu/devices 符号链接目录同步生效
+constexpr uint8_t kTopoFlagCpufreqFallback = 1u << 2; // 极端回退：仅绑定 /sys/devices/system/cpu/cpufreq
 
 struct TopoPolicyJob {
     int32_t policy_id    = 0;
@@ -24,7 +30,7 @@ struct TopoPolicyJob {
 
 struct TopoCoreJob {
     int32_t core_id    = 0;
-    int32_t policy_id  = 0;
+    int32_t policy_id  = -1; // < 0 表示该核无配置 cpufreq policy
     int32_t first_core = 0;
     int32_t last_core  = 0;
     int32_t capacity   = 0;
@@ -32,38 +38,47 @@ struct TopoCoreJob {
 };
 
 struct TopoMountPlan {
-    uint32_t total_cores = 0;
+    bool cpu_dir_overlay    = false;
+    bool mount_bus_devices  = false;
+    uint32_t total_cores    = 0;
     std::vector<TopoPolicyJob> policies;
     std::vector<TopoCoreJob> cores;
-    std::unordered_set<int> decoupled_core_set;
 
     bool has_policies() const noexcept { return !policies.empty(); }
+    bool active() const noexcept { return cpu_dir_overlay && total_cores > 0; }
 
     uint32_t requested_units() const noexcept {
-        return (policies.empty() ? 0u : 1u) + static_cast<uint32_t>(cores.size());
+        if (!active()) return 0;
+        return 1u + (mount_bus_devices ? 1u : 0u);
     }
 };
 
 struct TopoMountResult {
+    uint8_t flags            = 0;
     uint8_t policies_mounted = 0;
     uint8_t cores_mounted    = 0;
+
+    bool any_mounted() const noexcept { return flags != 0; }
 };
 
-// App 侧：根据当前集群配置与宿主机 cpufreq 符号链接差异生成解耦计划
+// App 侧：根据目标核心数与集群规划整棵 /sys/devices/system/cpu (+ /sys/bus/cpu/devices) 合成方案
 TopoMountPlan plan_cpu_topo_overlay(int cores);
 
 // App <-> Companion 侧：拓扑计划 IPC 编解码
 bool write_topo_plan_ipc(int fd, const TopoMountPlan &plan) noexcept;
 bool read_topo_plan_ipc(int fd, TopoMountPlan *out_plan);
 
-// Companion Worker 侧：在目标进程 MountNS 中构建 cpufreq 与错位核心目录并只读绑定
+// Companion Worker 侧：在纯 RAM tmpfs 中一次性合成整棵 /sys/devices/system/cpu 与 /sys/bus/cpu/devices 并只读绑定
 TopoMountResult apply_cpu_topo_overlay_in_worker(
     const char *pid_stage_dir,
     const TopoMountPlan &plan,
     bool is_force_ctx,
     LiveFdCollector *live_collector);
 
-// App 侧：将已生效的 policy* 与错位核心路径登记到 g_ns_mounted_paths
-void register_topo_mounted_aliases(const TopoMountPlan &plan, uint32_t *out_alias_count);
+// App 侧：登记已生效的 CPU 父目录与路径别名
+void register_topo_mounted_aliases(
+    const TopoMountPlan &plan,
+    uint8_t mounted_flags,
+    uint32_t *out_alias_count);
 
 } // namespace mirage

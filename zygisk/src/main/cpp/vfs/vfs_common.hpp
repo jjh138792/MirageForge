@@ -30,9 +30,11 @@
 
 namespace mirage {
 
-// 私有 Mount NS 生效状态与已挂载路径表（分别追踪 VFS 节点与系统属性区）
+// 私有 Mount NS 生效状态与已挂载路径表（分别追踪 VFS 节点、CPU 父目录与系统属性区）
 extern std::atomic<bool> g_vfs_ns_mounted;
 extern std::atomic<bool> g_prop_ns_mounted;
+extern std::atomic<bool> g_cpu_dir_ns_mounted;
+extern std::atomic<bool> g_cpu_bus_ns_mounted;
 extern std::unordered_set<std::string> g_ns_mounted_paths;
 extern std::unordered_set<std::string> g_ns_mounted_prop_paths;
 

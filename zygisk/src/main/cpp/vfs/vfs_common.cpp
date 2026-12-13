@@ -15,6 +15,8 @@ namespace mirage {
 
 std::atomic<bool> g_vfs_ns_mounted{false};
 std::atomic<bool> g_prop_ns_mounted{false};
+std::atomic<bool> g_cpu_dir_ns_mounted{false};
+std::atomic<bool> g_cpu_bus_ns_mounted{false};
 std::unordered_set<std::string> g_ns_mounted_paths;
 std::unordered_set<std::string> g_ns_mounted_prop_paths;
 
@@ -59,6 +61,18 @@ long (*orig_sysconf)(int name) = nullptr;
 bool is_ns_mounted_path(const std::string &norm) noexcept {
     if (__builtin_expect(!g_vfs_ns_mounted.load(std::memory_order_acquire), 1)) {
         return false;
+    }
+    if (g_cpu_dir_ns_mounted.load(std::memory_order_acquire)) {
+        if (norm == "/sys/devices/system/cpu" ||
+            norm.rfind("/sys/devices/system/cpu/", 0) == 0) {
+            return true;
+        }
+    }
+    if (g_cpu_bus_ns_mounted.load(std::memory_order_acquire)) {
+        if (norm == "/sys/bus/cpu/devices" ||
+            norm.rfind("/sys/bus/cpu/devices/", 0) == 0) {
+            return true;
+        }
     }
     return g_ns_mounted_paths.find(norm) != g_ns_mounted_paths.end();
 }
