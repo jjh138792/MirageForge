@@ -40,6 +40,14 @@ constexpr uint8_t kPermX = 1u << 2;
 constexpr uint8_t kPermS = 1u << 3;
 constexpr uint8_t kPermP = 1u << 4;
 
+inline uintptr_t untag_addr(uintptr_t addr) noexcept {
+#if defined(__aarch64__)
+    return addr & 0x00FFFFFFFFFFFFFFULL;
+#else
+    return addr;
+#endif
+}
+
 struct MapRegion {
     uintptr_t start    = 0;
     uintptr_t end      = 0;
@@ -57,8 +65,9 @@ struct AddrRange {
 struct MapsSnapshot {
     std::vector<MapRegion> regions;
 
-    const MapRegion *find(uintptr_t addr) const noexcept {
+    const MapRegion *find(uintptr_t raw_addr) const noexcept {
         if (regions.empty()) return nullptr;
+        uintptr_t addr = untag_addr(raw_addr);
         auto it = std::upper_bound(
             regions.begin(), regions.end(), addr,
             [](uintptr_t a, const MapRegion &r) { return a < r.start; });
@@ -67,7 +76,8 @@ struct MapsSnapshot {
         return (addr >= it->start && addr < it->end) ? &(*it) : nullptr;
     }
 
-    bool has_perm_range(uintptr_t addr, size_t len, uint8_t req_perm) const noexcept {
+    bool has_perm_range(uintptr_t raw_addr, size_t len, uint8_t req_perm) const noexcept {
+        uintptr_t addr = untag_addr(raw_addr);
         if (addr == 0 || len == 0) return false;
         uintptr_t end_addr = addr + len;
         if (end_addr < addr) return false;
@@ -192,6 +202,7 @@ struct ContextNodeTable {
     int no_access_off     = -1;
     uint32_t matched_non_null = 0;
     uint32_t distinct_areas   = 0;
+    bool from_vma_name        = false;
 };
 
 struct ClonedPropArea {
@@ -229,7 +240,8 @@ bool read_cstr_safe(const MapsSnapshot &snap, uintptr_t addr, size_t max_len, st
     if (addr == 0 || !out) return false;
     const MapRegion *reg = snap.find(addr);
     if (!reg || (reg->perms & kPermR) == 0) return false;
-    size_t avail = std::min<size_t>(max_len, static_cast<size_t>(reg->end - addr));
+    uintptr_t uaddr = untag_addr(addr);
+    size_t avail = std::min<size_t>(max_len, static_cast<size_t>(reg->end - uaddr));
     if (avail == 0) return false;
     const char *p = reinterpret_cast<const char *>(addr);
     size_t n = strnlen(p, avail);
@@ -271,7 +283,6 @@ std::vector<AddrRange> collect_libc_rw_ranges(const MapsSnapshot &snap, uint64_t
             add_range(r.start, r.end);
         }
 
-        // 向后吞并紧邻的匿名 rw-p 段（Android linker64 将 .bss 映射为 dev=00:00 ino=0 的 [anon:.bss]）
         uintptr_t tail_end = r.end;
         for (size_t j = i + 1; j < snap.regions.size(); ++j) {
             const auto &nr = snap.regions[j];
@@ -283,7 +294,6 @@ std::vector<AddrRange> collect_libc_rw_ranges(const MapsSnapshot &snap, uint64_t
         }
     }
 
-    // 额外兜底：若中间隔了保护页但仍紧贴 libc 末尾且明确标注 [anon:.bss]
     if (libc_min < libc_max) {
         for (const auto &r : snap.regions) {
             if (r.dev_inode == 0 &&
@@ -299,7 +309,8 @@ std::vector<AddrRange> collect_libc_rw_ranges(const MapsSnapshot &snap, uint64_t
     return out;
 }
 
-bool is_in_ranges(const std::vector<AddrRange> &ranges, uintptr_t addr) noexcept {
+bool is_in_ranges(const std::vector<AddrRange> &ranges, uintptr_t raw_addr) noexcept {
+    uintptr_t addr = untag_addr(raw_addr);
     for (const auto &r : ranges) {
         if (addr >= r.start && addr < r.end) return true;
     }
@@ -557,7 +568,7 @@ int detect_context_field_offset(
             }
             ++readable_strs;
 
-            auto it = pa_to_ctx_name.find(static_cast<uintptr_t>(pa_val));
+            auto it = pa_to_ctx_name.find(untag_addr(static_cast<uintptr_t>(pa_val)));
             if (it != pa_to_ctx_name.end() && !it->second.empty()) {
                 if (cs == it->second || ends_with_slash_token(cs, it->second)) {
                     ++exact_hits;
@@ -571,7 +582,6 @@ int detect_context_field_offset(
 
         if (invalid_ptr || readable_strs != non_null_hits) continue;
 
-        // 地面真值验收：与 maps 分区名精确匹配至少 2 项且（精确 + SELinux 特征）覆盖 >= 75% 非空节点
         bool qualified =
             (exact_hits >= 2 && (exact_hits + selinux_hits) * 4 >= non_null_hits * 3) ||
             (exact_hits >= 1 && exact_hits * 2 >= non_null_hits);
@@ -635,7 +645,7 @@ bool validate_context_node_layout(
         uint64_t pa_val = *reinterpret_cast<const uint64_t *>(node + pa_off);
         if (pa_val == 0) continue;
 
-        uintptr_t pa = static_cast<uintptr_t>(pa_val);
+        uintptr_t pa = untag_addr(static_cast<uintptr_t>(pa_val));
         if (pa_to_ctx_name.find(pa) == pa_to_ctx_name.end()) {
             return false;
         }
@@ -660,6 +670,51 @@ bool validate_context_node_layout(
     out_tbl->matched_non_null = non_null_hits;
     out_tbl->distinct_areas = static_cast<uint32_t>(seen_areas.size());
     return true;
+}
+
+// 兜底直达路径：通过 Bionic 原生 VMA 名称 "[anon:System property context nodes]" 定位并过同一不变量校验
+bool locate_context_nodes_by_vma_name(
+    const MapsSnapshot &snap,
+    const std::unordered_map<uintptr_t, std::string> &pa_to_ctx_name,
+    const std::unordered_set<uintptr_t> &anchor_pas,
+    ContextNodeTable *out_tbl) {
+    for (const auto &r : snap.regions) {
+        if ((r.perms & (kPermR | kPermW)) != (kPermR | kPermW)) continue;
+        if (r.path.find("System property context nodes") == std::string::npos) continue;
+
+        size_t region_sz = static_cast<size_t>(r.end - r.start);
+        if (region_sz < 8 * 0x18) continue;
+
+        for (size_t stride = 0x18; stride <= 0x50; stride += 8) {
+            size_t max_slots = std::min<size_t>(4096, region_sz / stride);
+            size_t active_cnt = 0;
+            for (size_t i = 0; i < max_slots; ++i) {
+                const auto *slot_q = reinterpret_cast<const uint64_t *>(r.start + i * stride);
+                bool any_nonzero = false;
+                for (size_t q = 0; q < stride / 8; ++q) {
+                    if (slot_q[q] != 0) {
+                        any_nonzero = true;
+                        break;
+                    }
+                }
+                if (!any_nonzero) break;
+                ++active_cnt;
+            }
+            if (active_cnt < 8) continue;
+
+            for (size_t pa_off = 0x00; pa_off + 8 <= stride; pa_off += 8) {
+                ContextNodeTable candidate{};
+                if (validate_context_node_layout(
+                        snap, r.start, active_cnt, stride, pa_off,
+                        pa_to_ctx_name, anchor_pas, &candidate)) {
+                    candidate.from_vma_name = true;
+                    *out_tbl = candidate;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 bool locate_bionic_context_node_table_cached(
@@ -691,6 +746,12 @@ bool locate_bionic_context_node_table_cached(
     }
     s_probed = true;
 
+    auto cache_ok = [&](const ContextNodeTable &cand) -> bool {
+        s_cached = cand;
+        s_found = true;
+        *out_tbl = cand;
+        return true;
+    };
     auto cache_fail = [&](const std::string &why) -> bool {
         s_cached_fail = why;
         return fail(why);
@@ -699,37 +760,43 @@ bool locate_bionic_context_node_table_cached(
     uintptr_t find_addr = reinterpret_cast<uintptr_t>(orig_find_fn);
     const MapRegion *find_reg = snap.find(find_addr);
     if (!find_reg || (find_reg->perms & kPermX) == 0) {
+        ContextNodeTable vma_cand{};
+        if (locate_context_nodes_by_vma_name(snap, pa_to_ctx_name, anchor_pas, &vma_cand)) {
+            return cache_ok(vma_cand);
+        }
         return cache_fail("bad_find_reg");
     }
+
     uint64_t libc_dev_ino = find_reg->dev_inode;
     std::vector<AddrRange> libc_rw_ranges = collect_libc_rw_ranges(snap, libc_dev_ino);
-    if (libc_rw_ranges.empty()) {
-        return cache_fail("no_libc_rw_ranges");
-    }
-
     std::vector<uintptr_t> libc_rw_addrs;
     std::vector<uintptr_t> branch_targets;
     std::vector<size_t> x0_ldr_offsets;
 
-    scan_arm64_func_for_libc_globals(
-        snap, find_addr, libc_dev_ino, libc_rw_ranges, 48,
-        &libc_rw_addrs, &branch_targets, &x0_ldr_offsets);
-
-    for (size_t i = 0; i < branch_targets.size() && i < 4; ++i) {
+    if (!libc_rw_ranges.empty()) {
         scan_arm64_func_for_libc_globals(
-            snap, branch_targets[i], libc_dev_ino, libc_rw_ranges, 48,
-            &libc_rw_addrs, nullptr, &x0_ldr_offsets);
-    }
+            snap, find_addr, libc_dev_ino, libc_rw_ranges, 48,
+            &libc_rw_addrs, &branch_targets, &x0_ldr_offsets);
 
-    if (libc_rw_addrs.empty()) {
-        return cache_fail("no_libc_globals(rng=" + std::to_string(libc_rw_ranges.size()) +
-                          ",br=" + std::to_string(branch_targets.size()) + ")");
+        for (size_t i = 0; i < branch_targets.size() && i < 4; ++i) {
+            scan_arm64_func_for_libc_globals(
+                snap, branch_targets[i], libc_dev_ino, libc_rw_ranges, 48,
+                &libc_rw_addrs, nullptr, &x0_ldr_offsets);
+        }
     }
 
     std::vector<uintptr_t> primary_backends;
     std::vector<uintptr_t> secondary_backends;
     primary_backends.reserve(32);
     secondary_backends.reserve(32);
+
+    auto classify_vptr_only = [&](uintptr_t cand) {
+        uint64_t first_qword = 0;
+        if (!read_u64_safe(snap, cand, &first_qword)) return;
+        if (is_same_libc_vptr(snap, static_cast<uintptr_t>(first_qword), libc_dev_ino)) {
+            push_unique_addr(primary_backends, cand);
+        }
+    };
 
     auto classify_backend = [&](uintptr_t cand) {
         uint64_t first_qword = 0;
@@ -748,12 +815,21 @@ bool locate_bionic_context_node_table_cached(
                 classify_backend(static_cast<uintptr_t>(ptr));
             }
         }
-        for (size_t off = 0; off <= 0x80; off += 8) {
+        // AOSP SystemProperties 头部含 char property_filename_[1024]，contexts_/contexts_data_ 位于 ~0x408/+0x410
+        for (size_t off = 0; off <= 0x600; off += 8) {
             uint64_t ptr = 0;
             if (read_u64_safe(snap, g + off, &ptr)) {
-                classify_backend(static_cast<uintptr_t>(ptr));
+                if (off <= 0x80) {
+                    classify_backend(static_cast<uintptr_t>(ptr));
+                } else {
+                    classify_vptr_only(static_cast<uintptr_t>(ptr));
+                }
             }
-            classify_backend(g + off);
+            if (off <= 0x80) {
+                classify_backend(g + off);
+            } else {
+                classify_vptr_only(g + off);
+            }
         }
         push_unique_addr(secondary_backends, g);
     }
@@ -777,7 +853,7 @@ bool locate_bionic_context_node_table_cached(
                 for (const auto &pr : pairs) {
                     uintptr_t arr_base = pr.first;
                     size_t cnt = pr.second;
-                    if (cnt < 8 || cnt > 4096 || arr_base < 0x10000 || (arr_base & 7u) != 0) continue;
+                    if (cnt < 8 || cnt > 4096 || untag_addr(arr_base) < 0x10000 || (arr_base & 7u) != 0) continue;
                     if (!snap.is_writable(arr_base, cnt * 0x18)) continue;
 
                     for (size_t stride = 0x18; stride <= 0x50; stride += 8) {
@@ -787,10 +863,7 @@ bool locate_bionic_context_node_table_cached(
                             if (validate_context_node_layout(
                                     snap, arr_base, cnt, stride, pa_off,
                                     pa_to_ctx_name, anchor_pas, &candidate)) {
-                                s_cached = candidate;
-                                s_found = true;
-                                *out_tbl = candidate;
-                                return true;
+                                return cache_ok(candidate);
                             }
                         }
                     }
@@ -800,8 +873,15 @@ bool locate_bionic_context_node_table_cached(
         return false;
     };
 
+    // 1. 优先经由 SystemProperties -> ContextsSerialized 获取精确的 (context_nodes_, num_context_nodes_)
     if (try_scan_backends(primary_backends) || try_scan_backends(secondary_backends)) {
         return true;
+    }
+
+    // 2. 兜底直达：通过 Bionic 原生 VMA 名称 "[anon:System property context nodes]" 定位
+    ContextNodeTable vma_cand{};
+    if (locate_context_nodes_by_vma_name(snap, pa_to_ctx_name, anchor_pas, &vma_cand)) {
+        return cache_ok(vma_cand);
     }
 
     return cache_fail("no_table(g=" + std::to_string(libc_rw_addrs.size()) +
@@ -876,7 +956,7 @@ bool try_apply_anon_redirect_cow(
         uintptr_t node = tbl.base + idx * tbl.stride;
         uint64_t pa_val = *reinterpret_cast<const uint64_t *>(node + tbl.pa_off);
         if (pa_val != 0) {
-            pa_to_nodes[static_cast<uintptr_t>(pa_val)].push_back(idx);
+            pa_to_nodes[untag_addr(static_cast<uintptr_t>(pa_val))].push_back(idx);
         } else {
             null_nodes.push_back(idx);
         }
@@ -1155,12 +1235,14 @@ bool try_apply_anon_redirect_cow(
         return false;
     }
 
-    char diag_buf[192];
+    char diag_buf[224];
     std::snprintf(diag_buf, sizeof(diag_buf),
-                  "cow_anon(vmas=%u,synth=%u,ins=%u,stride=0x%zx,ctx_off=%d,ro=%u/%zu,name=%u/%zu)",
+                  "cow_anon(src=%s,vmas=%u,synth=%u,ins=%u,cnt=%zu,stride=0x%zx,ctx_off=%d,ro=%u/%zu,name=%u/%zu)",
+                  tbl.from_vma_name ? "vma" : "ctx",
                   stats.remapped_vmas,
                   stats.synthesized_areas,
                   stats.inserted_new,
+                  tbl.count,
                   tbl.stride,
                   tbl.context_off,
                   ro_clean_cnt,
