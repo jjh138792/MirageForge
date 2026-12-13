@@ -34,7 +34,7 @@ jobs:
           echo ">>> Preparing Official Release: $VERSION (code: $VERSION_CODE)"
 
       - name: Setup Node.js 20 for WebUI
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
 
