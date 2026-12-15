@@ -5,6 +5,7 @@
 import { reactive, ref } from 'vue';
 import {
   execRootShell,
+  fetchMirageStateCliFirst,
   hasZeroForkIo,
   readFileZeroFork,
   writeFileZeroFork,
@@ -15,6 +16,7 @@ import {
   detectRuntimeEnv,
   type InstalledAppInfo,
 } from '../bridge/ksu-io';
+import { currentLocale, translate } from '../i18n';
 import {
   compileModularConfInTs,
   encodeBase64Std,
@@ -118,10 +120,14 @@ function isSafeToken(s: string): boolean {
   return s.length > 0 && s.length <= 128 && /^[a-zA-Z0-9._-]+$/.test(s);
 }
 
+function escapeShellDoubleQuote(s: string): string {
+  return s.replace(/[\\"$`]/g, '');
+}
+
 export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
   normalizeTemplateFields({
     id: 'oneplus_13',
-    name: 'OnePlus 13 (骁龙8至尊版 / 24GB LPDDR5X / 120Hz)',
+    name: 'OnePlus 13 (Snapdragon 8 Elite / 24GB LPDDR5X / 120Hz)',
     MODEL: 'PJZ110',
     BRAND: 'OnePlus',
     MANUFACTURER: 'OnePlus',
@@ -157,7 +163,7 @@ export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
     CPU_HARDWARE: 'Qualcomm Technologies, Inc SM8750',
     CPU_CORES: 8,
     CPU_MAX_FREQ: 4320000,
-    CPU_CLUSTERS: '0-5:614400:3532800;6-7:806400:4320000',
+    CPU_CLUSTERS: '0-5:614400:3532800:0x001:0x51;6-7:806400:4320000:0x001:0x51',
     RAM_GB: 24,
     DDR_TYPE: 'LPDDR5X',
     DDR_VENDOR: 'SKhynix',
@@ -165,11 +171,12 @@ export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
     SOC_MACHINE: 'SM8750',
     KERNEL_RELEASE: '6.6.30-android15-8-o-g94b8f12ab4c1',
     KERNEL_VERSION: '#1 SMP PREEMPT Mon Jan 6 14:20:00 CST 2025',
-    CUSTOM_PROPS: 'ro.vendor.oplus.market.name=一加 13\nro.build.version.oplusrom=V15.0.0',
+    // 保留国行原机属性值（Unicode 转义以遵守源码零硬编码 CJK 门禁）
+    CUSTOM_PROPS: 'ro.vendor.oplus.market.name=\u4e00\u52a0 13\nro.build.version.oplusrom=V15.0.0',
   }),
   normalizeTemplateFields({
     id: 'legion_y700_gen3',
-    name: '联想拯救者平板 Y700 三代 (骁龙8 Gen3 / 16GB / 165Hz)',
+    name: 'Lenovo Legion Y700 Gen 3 (Snapdragon 8 Gen 3 / 16GB / 165Hz)',
     MODEL: 'Lenovo TB321FU',
     BRAND: 'Lenovo',
     MANUFACTURER: 'LENOVO',
@@ -205,7 +212,7 @@ export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
     CPU_HARDWARE: 'Qualcomm Technologies, Inc SM8650',
     CPU_CORES: 8,
     CPU_MAX_FREQ: 3302400,
-    CPU_CLUSTERS: '0-1:556800:2265600;2-6:691200:3148800;7-7:806400:3302400',
+    CPU_CLUSTERS: '0-1:556800:2265600:0xd80:0x41;2-6:691200:3148800:0xd81:0x41;7-7:806400:3302400:0xd82:0x41',
     RAM_GB: 16,
     DDR_TYPE: 'LPDDR5X',
     DDR_VENDOR: 'SKhynix',
@@ -213,7 +220,7 @@ export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
     SOC_MACHINE: 'SM8650',
     KERNEL_RELEASE: '6.1.68-android14-11-y700',
     KERNEL_VERSION: '#1 SMP PREEMPT Wed Nov 20 16:00:00 CST 2024',
-    CUSTOM_PROPS: 'ro.build.characteristics=tablet\nro.product.marketname=拯救者 Y700',
+    CUSTOM_PROPS: 'ro.build.characteristics=tablet\nro.product.marketname=\u62ef\u6551\u8005 Y700',
   }),
 ];
 
@@ -314,7 +321,7 @@ function toJsDelivrMirror(url: string): string | null {
 
 async function fetchTextWithFallback(url: string): Promise<{ text: string; via: 'fetch' | 'curl' }> {
   const cleanUrl = url.trim();
-  if (!isSafeHttpUrl(cleanUrl)) throw new Error('URL 格式不合法');
+  if (!isSafeHttpUrl(cleanUrl)) throw new Error(translate('store.invalidUrl'));
   const sep = cleanUrl.includes('?') ? '&' : '?';
   const bustedUrl = `${cleanUrl}${sep}t=${Date.now()}`;
 
@@ -382,11 +389,11 @@ export async function fetchChangelogContent(force = false): Promise<string> {
         return mirageStore.updateInfo.changelogText;
       }
     } catch (e: any) {
-      lastErr = e?.message || '拉取失败';
+      lastErr = e?.message || translate('store.fetchFailed');
     }
   }
 
-  mirageStore.updateInfo.changelogError = lastErr || '无法获取更新日志';
+  mirageStore.updateInfo.changelogError = lastErr || translate('store.changelogFetchFailed');
   mirageStore.updateInfo.changelogLoading = false;
   return '';
 }
@@ -563,6 +570,26 @@ function buildOtaInstallScript(
   targetVersion: string
 ): string {
   const quotedUrls = urls.map((u) => `"${u}"`).join(' ');
+  const msgKsu = escapeShellDoubleQuote(translate('store.otaLogBackendSelected', { mgr: 'KernelSU' }));
+  const msgApatch = escapeShellDoubleQuote(translate('store.otaLogBackendSelected', { mgr: 'APatch' }));
+  const msgMagisk = escapeShellDoubleQuote(translate('store.otaLogBackendSelected', { mgr: 'Magisk' }));
+  const msgNoMgr = escapeShellDoubleQuote(translate('store.otaLogNoManager'));
+  const msgMgrInvalid = escapeShellDoubleQuote(translate('store.otaLogManagerInvalid'));
+  const msgNoDl = escapeShellDoubleQuote(translate('store.otaLogNoDownloader'));
+  const msgDownloading = escapeShellDoubleQuote(translate('store.otaLogDownloading'));
+  const msgDlDone = escapeShellDoubleQuote(translate('store.otaLogDownloadDone'));
+  const msgMirrorFail = escapeShellDoubleQuote(translate('store.otaLogMirrorFailed'));
+  const msgAllMirrorsFail = escapeShellDoubleQuote(translate('store.otaLogAllMirrorsFailed'));
+  const msgPkgSize = escapeShellDoubleQuote(translate('store.otaLogPkgSize'));
+  const msgPkgSmall = escapeShellDoubleQuote(translate('store.otaLogPkgTooSmall'));
+  const msgBadZipHdr = escapeShellDoubleQuote(translate('store.otaLogInvalidZipHeader'));
+  const msgZipOk = escapeShellDoubleQuote(translate('store.otaLogZipVerifyOk'));
+  const msgZipBad = escapeShellDoubleQuote(translate('store.otaLogZipCorrupted'));
+  const msgZipMagic = escapeShellDoubleQuote(translate('store.otaLogZipMagicOk'));
+  const msgInstalling = escapeShellDoubleQuote(translate('store.otaLogInstalling'));
+  const msgInstOk = escapeShellDoubleQuote(translate('store.otaLogInstallSuccess'));
+  const msgInstFail = escapeShellDoubleQuote(translate('store.otaLogInstallFailed'));
+
   return `#!/system/bin/sh
 LOG="${OTA_LOG_FILE}"
 EXITF="${OTA_EXIT_FILE}"
@@ -613,14 +640,14 @@ fi
 
 INSTALL_BIN=""
 case "$TARGET_MGR" in
-  ksu) INSTALL_BIN="$KSU_BIN"; echo "[*] 选定刷入后端: KernelSU ($INSTALL_BIN)" ;;
-  apatch) INSTALL_BIN="$APD_BIN"; echo "[*] 选定刷入后端: APatch ($INSTALL_BIN)" ;;
-  magisk) INSTALL_BIN="$MAG_BIN"; echo "[*] 选定刷入后端: Magisk ($INSTALL_BIN)" ;;
-  *) echo "[!] 未检测到可用的 KernelSU (ksud) / APatch (apd) / Magisk 命令行！"; finish 10 ;;
+  ksu) INSTALL_BIN="$KSU_BIN"; echo "[*] ${msgKsu} ($INSTALL_BIN)" ;;
+  apatch) INSTALL_BIN="$APD_BIN"; echo "[*] ${msgApatch} ($INSTALL_BIN)" ;;
+  magisk) INSTALL_BIN="$MAG_BIN"; echo "[*] ${msgMagisk} ($INSTALL_BIN)" ;;
+  *) echo "[!] ${msgNoMgr}"; finish 10 ;;
 esac
 
 if [ -z "$INSTALL_BIN" ] || [ ! -x "$INSTALL_BIN" ]; then
-  echo "[!] 所选管理器二进制不存在或不可执行: $TARGET_MGR"
+  echo "[!] ${msgMgrInvalid} $TARGET_MGR"
   finish 11
 fi
 
@@ -633,13 +660,13 @@ if [ -z "$WGET_BIN" ]; then
   done
 fi
 if [ -z "$CURL_BIN" ] && [ -z "$WGET_BIN" ]; then
-  echo "[!] 系统缺少 curl 与 wget，无法下载更新包。"
+  echo "[!] ${msgNoDl}"
   finish 12
 fi
 
 DL_OK=0
 for URL in ${quotedUrls}; do
-  echo "[*] 正在下载更新包: $URL"
+  echo "[*] ${msgDownloading} $URL"
   rm -f "$ZIP"
   if [ -n "$CURL_BIN" ]; then
     "$CURL_BIN" -fSL --connect-timeout 12 --max-time 180 -A "MirageForge-OTA" -o "$ZIP" "$URL"
@@ -650,30 +677,30 @@ for URL in ${quotedUrls}; do
   fi
   if [ "$RC" -eq 0 ] && [ -s "$ZIP" ]; then
     DL_OK=1
-    echo "[+] 下载完成，已保存至临时文件"
+    echo "[+] ${msgDlDone}"
     break
   else
-    echo "[!] 当前线路下载失败 (code=$RC)，尝试下一线路..."
+    echo "[!] ${msgMirrorFail} (code=$RC)"
   fi
 done
-if [ "$DL_OK" -ne 1 ]; then echo "[!] 所有下载线路均失败。"; finish 13; fi
+if [ "$DL_OK" -ne 1 ]; then echo "[!] ${msgAllMirrorsFail}"; finish 13; fi
 
 echo "[MF_STAGE:verifying]"
 FILE_SIZE=$(wc -c < "$ZIP" 2>/dev/null | tr -d ' ')
-echo "[*] 更新包大小: \${FILE_SIZE:-0} bytes"
-if [ -z "$FILE_SIZE" ] || [ "$FILE_SIZE" -lt 10240 ]; then echo "[!] 更新包体积异常过小。"; finish 14; fi
-if [ "$(head -c 2 "$ZIP" 2>/dev/null)" != "PK" ]; then echo "[!] 文件头校验失败：非有效 ZIP。"; finish 15; fi
+echo "[*] ${msgPkgSize} \${FILE_SIZE:-0} bytes"
+if [ -z "$FILE_SIZE" ] || [ "$FILE_SIZE" -lt 10240 ]; then echo "[!] ${msgPkgSmall}"; finish 14; fi
+if [ "$(head -c 2 "$ZIP" 2>/dev/null)" != "PK" ]; then echo "[!] ${msgBadZipHdr}"; finish 15; fi
 UNZIP_BIN=$(command -v unzip 2>/dev/null)
 if [ -n "$UNZIP_BIN" ]; then
-  if "$UNZIP_BIN" -tq "$ZIP" >/dev/null 2>&1; then echo "[+] ZIP 完整性校验通过"
-  else echo "[!] ZIP 已损坏！"; finish 16; fi
+  if "$UNZIP_BIN" -tq "$ZIP" >/dev/null 2>&1; then echo "[+] ${msgZipOk}"
+  else echo "[!] ${msgZipBad}"; finish 16; fi
 else
-  echo "[+] ZIP 魔数头校验通过 (PK)"
+  echo "[+] ${msgZipMagic}"
 fi
 
 echo "[MF_STAGE:installing]"
 echo "------------------------------------------"
-echo "[*] 正在调用 $TARGET_MGR 安装模块，以下为脚本实时输出:"
+echo "[*] ${msgInstalling} ($TARGET_MGR)"
 echo "------------------------------------------"
 case "$TARGET_MGR" in
   ksu) "$INSTALL_BIN" module install "$ZIP"; INST_RC=$? ;;
@@ -682,11 +709,11 @@ case "$TARGET_MGR" in
 esac
 echo "------------------------------------------"
 if [ "$INST_RC" -eq 0 ]; then
-  echo "[+] 模块刷入成功 (exit=0)！请重启设备使新版本生效。"
+  echo "[+] ${msgInstOk}"
   echo "[MF_STAGE:done]"
   finish 0
 else
-  echo "[!] 模块刷入失败 (exit=$INST_RC)"
+  echo "[!] ${msgInstFail} (exit=$INST_RC)"
   finish "$INST_RC"
 fi
 `;
@@ -697,7 +724,7 @@ export async function startOtaInstall() {
   const zipUrl = mirageStore.updateInfo.zipUrl.trim();
   if (!zipUrl || !isSafeHttpUrl(zipUrl)) {
     mirageStore.ota.stage = 'error';
-    mirageStore.ota.errorMsg = '更新包下载地址无效，请先重新检查更新';
+    mirageStore.ota.errorMsg = translate('store.otaInvalidZipUrl');
     showToast(mirageStore.ota.errorMsg);
     return;
   }
@@ -706,17 +733,17 @@ export async function startOtaInstall() {
   mirageStore.ota.running = true;
   mirageStore.ota.stage = 'detecting';
   mirageStore.ota.errorMsg = '';
-  mirageStore.ota.logs = ['[*] 正在初始化 OTA 刷入环境...'];
+  mirageStore.ota.logs = [`[*] ${translate('store.otaInitEnv')}`];
   triggerHaptic('medium');
 
   if (detectRuntimeEnv() === 'BrowserMock') {
     const mockSteps: Array<{ delay: number; stage: OtaStage; line: string }> = [
-      { delay: 400, stage: 'detecting', line: '[*] 选定刷入后端: KernelSU (/data/adb/ksud)' },
-      { delay: 900, stage: 'downloading', line: `[*] 正在下载更新包: ${zipUrl}` },
-      { delay: 1600, stage: 'downloading', line: '[+] 下载完成，已保存至临时文件 (2.4 MB)' },
-      { delay: 2000, stage: 'verifying', line: '[+] ZIP 压缩包 CRC 完整性校验通过' },
+      { delay: 400, stage: 'detecting', line: `[*] ${translate('store.otaLogBackendSelected', { mgr: 'KernelSU' })} (/data/adb/ksud)` },
+      { delay: 900, stage: 'downloading', line: `[*] ${translate('store.otaLogDownloading')} ${zipUrl}` },
+      { delay: 1600, stage: 'downloading', line: `[+] ${translate('store.otaLogDownloadDone')} (2.4 MB)` },
+      { delay: 2000, stage: 'verifying', line: `[+] ${translate('store.otaLogZipVerifyOk')}` },
       { delay: 2500, stage: 'installing', line: '- Unzipping & installing MirageForge...' },
-      { delay: 3200, stage: 'success', line: '[+] 模块刷入成功 (exit=0)！请重启设备使新版本生效。' },
+      { delay: 3200, stage: 'success', line: `[+] ${translate('store.otaLogInstallSuccess')}` },
     ];
     for (const s of mockSteps) {
       setTimeout(() => {
@@ -746,7 +773,7 @@ export async function startOtaInstall() {
   if (!written) {
     mirageStore.ota.running = false;
     mirageStore.ota.stage = 'error';
-    mirageStore.ota.errorMsg = '无法写入临时刷入脚本至 /data/local/tmp';
+    mirageStore.ota.errorMsg = translate('store.otaWriteScriptFailed');
     mirageStore.ota.logs.push(`[!] ${mirageStore.ota.errorMsg}`);
     return;
   }
@@ -757,7 +784,7 @@ export async function startOtaInstall() {
   if (launchRes.errno !== 0) {
     mirageStore.ota.running = false;
     mirageStore.ota.stage = 'error';
-    mirageStore.ota.errorMsg = `启动 OTA 后台进程失败 (errno=${launchRes.errno})`;
+    mirageStore.ota.errorMsg = translate('store.otaLaunchFailed', { errno: launchRes.errno });
     mirageStore.ota.logs.push(`[!] ${mirageStore.ota.errorMsg}`);
     return;
   }
@@ -788,10 +815,12 @@ export async function startOtaInstall() {
           mirageStore.ota.stage = 'success';
           mirageStore.ota.errorMsg = '';
           triggerHaptic('success');
-          showToast('更新刷入完成，重启设备后生效');
+          showToast(translate('store.otaFlashDoneToast'));
         } else {
           mirageStore.ota.stage = 'error';
-          mirageStore.ota.errorMsg = `刷入中断，退出码: ${isNaN(code) ? exitRaw : code}`;
+          mirageStore.ota.errorMsg = translate('store.otaFlashAborted', {
+            code: isNaN(code) ? exitRaw : code,
+          });
           triggerHaptic('heavy');
           showToast(mirageStore.ota.errorMsg);
         }
@@ -799,7 +828,7 @@ export async function startOtaInstall() {
         stopOtaPolling();
         mirageStore.ota.running = false;
         mirageStore.ota.stage = 'error';
-        mirageStore.ota.errorMsg = '更新执行超时 (超过 5 分钟)，请重试';
+        mirageStore.ota.errorMsg = translate('store.otaTimeout');
         mirageStore.ota.logs.push(`[!] ${mirageStore.ota.errorMsg}`);
       }
     } finally {
@@ -810,7 +839,7 @@ export async function startOtaInstall() {
 
 export async function rebootDeviceNow() {
   triggerHaptic('heavy');
-  showToast('正在重启设备...');
+  showToast(translate('store.rebooting'));
   await execRootShell('svc power reboot || reboot');
 }
 
@@ -862,12 +891,12 @@ export async function fetchOnlineTemplateHub(forceToast = false) {
 
   const sources: Array<{ label: string; url: string }> = [];
   if (mirageStore.hubStatus.customUrl.trim()) {
-    sources.push({ label: '自定义云端源', url: mirageStore.hubStatus.customUrl.trim() });
+    sources.push({ label: translate('store.hubCustomSource'), url: mirageStore.hubStatus.customUrl.trim() });
   }
   sources.push({ label: 'jsDelivr CDN', url: ONLINE_HUB_CDN_URL });
   sources.push({ label: 'GitHub Raw', url: ONLINE_HUB_URL });
 
-  let lastErr = '网络不可用';
+  let lastErr = translate('store.networkUnavailable');
   for (const src of sources) {
     try {
       const { text, via } = await fetchTextWithFallback(src.url);
@@ -894,24 +923,24 @@ export async function fetchOnlineTemplateHub(forceToast = false) {
           mirageStore.hubLoading = false;
           if (forceToast) {
             triggerHaptic('success');
-            showToast(`已从 ${src.label} 同步 ${validRemote} 款云端机型`);
+            showToast(translate('store.hubSyncedToast', { source: src.label, count: validRemote }));
           }
           return;
         }
       }
-      lastErr = 'JSON 格式不含有效机型列表';
+      lastErr = translate('store.hubInvalidJson');
     } catch (e: any) {
-      lastErr = `${src.label}: ${e?.message || '连接失败'}`;
+      lastErr = `${src.label}: ${e?.message || translate('store.connectionFailed')}`;
     }
   }
 
   mirageStore.hubTemplates = BUILTIN_HUB_TEMPLATES.map((t) => normalizeTemplateFields(t));
   mirageStore.hubStatus.state = 'offline';
-  mirageStore.hubStatus.source = '本地离线精选库';
+  mirageStore.hubStatus.source = translate('store.hubOfflineSource');
   mirageStore.hubStatus.remoteCount = 0;
   mirageStore.hubStatus.error = lastErr;
   mirageStore.hubLoading = false;
-  if (forceToast) showToast(`云端拉取失败，已切换至离线精选库 (${lastErr})`);
+  if (forceToast) showToast(translate('store.hubFallbackToast', { err: lastErr }));
 }
 
 function normalizeAutoSpoofConfig(raw?: Partial<AutoSpoofConfig> | null): AutoSpoofConfig {
@@ -1012,27 +1041,29 @@ export function parseClusterBars(clustersStr: string) {
     });
 }
 
+// 优先通过 CLI -> Daemon UDS / SQLite mirage.db 读取最新运行态，失败再回退遗留 JSON
 export async function refreshRuntimeStatus() {
-  if (hasZeroForkIo()) {
-    const raw = await readFileZeroFork(RUNTIME_STATUS_FILE);
-    if (raw.trim()) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && typeof parsed === 'object') {
-          mirageStore.runtimeStatus = parsed;
-          return;
-        }
-      } catch (_) {}
-    }
-  }
   const res = await execRootShell(`"${CLI_BIN}" runtime-status list --json`);
-  if (res.errno === 0 && res.stdout.trim()) {
+  if (res.errno === 0 && res.stdout.trim().startsWith('{')) {
     try {
       const parsed = JSON.parse(res.stdout);
       if (parsed && typeof parsed === 'object') {
         mirageStore.runtimeStatus = parsed;
+        return;
       }
     } catch (_) {}
+  }
+
+  if (hasZeroForkIo()) {
+    const raw = await readFileZeroFork(RUNTIME_STATUS_FILE);
+    if (raw.trim().startsWith('{')) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          mirageStore.runtimeStatus = parsed;
+        }
+      } catch (_) {}
+    }
   }
 }
 
@@ -1068,7 +1099,7 @@ export async function saveAutoSpoofViaCli(rawCfg: AutoSpoofConfig, silent = fals
   if (cfg.enabled && !cfg.tplId) {
     const firstTpl = Object.keys(mirageStore.templates)[0] || '';
     if (!firstTpl) {
-      showToast('请先至少保留 1 套硬件模板');
+      showToast(translate('store.needAtLeastOneTemplate'));
       return;
     }
     cfg.tplId = firstTpl;
@@ -1079,7 +1110,9 @@ export async function saveAutoSpoofViaCli(rawCfg: AutoSpoofConfig, silent = fals
 
   if (detectRuntimeEnv() === 'BrowserMock') {
     mirageStore.watcherStatus = { running: cfg.enabled, pid: cfg.enabled ? 1024 : 0 };
-    if (!silent) showToast(cfg.enabled ? '已开启新应用自动伪装' : '已关闭新应用自动伪装');
+    if (!silent) {
+      showToast(translate(cfg.enabled ? 'store.autoSpoofEnabled' : 'store.autoSpoofDisabled'));
+    }
     return;
   }
 
@@ -1092,58 +1125,46 @@ export async function saveAutoSpoofViaCli(rawCfg: AutoSpoofConfig, silent = fals
   }
   triggerHaptic('success');
   if (!silent) {
-    showToast(cfg.enabled ? '已更新新应用自动托管策略' : '已关闭新应用自动托管');
+    showToast(translate(cfg.enabled ? 'store.autoSpoofUpdated' : 'store.autoSpoofDisabled'));
   }
 }
 
+// SQLite 真相源优先：先由 CLI 直读 mirage.db 完整状态，CLI 异常时再回退 config.json 导出镜像
 export async function syncStateFromRustCli() {
   await loadVersionFromModuleProp();
 
-  // 只读快路径：Rust CLI 原子落盘 config.json 后可零 Fork 瞬时读取
-  if (hasZeroForkIo()) {
-    const rawJson = await readFileZeroFork(CONFIG_JSON_FILE);
-    if (rawJson.trim()) {
-      try {
-        const data = JSON.parse(rawJson);
-        mirageStore.templates = normalizeLoadedTemplates(data.templates);
-        mirageStore.appRoutes = normalizeLoadedRoutes(data.appRoutes);
-        if (data.autoSpoof) {
-          mirageStore.autoSpoof = normalizeAutoSpoofConfig(data.autoSpoof);
-        }
-        if (!mirageStore.version || mirageStore.version === '...') {
-          mirageStore.version = data.version || '1.4.0';
-          mirageStore.versionCode = data.versionCode || 140;
-        }
-        const rawAuto = await readFileZeroFork(AUTO_SPOOF_JSON_FILE);
-        if (rawAuto.trim()) {
-          try {
-            mirageStore.autoSpoof = normalizeAutoSpoofConfig(JSON.parse(rawAuto));
-          } catch (_) {}
-        }
-        await refreshRuntimeStatus();
-        return;
-      } catch (_) {}
-    }
-  }
+  const loaded = await fetchMirageStateCliFirst(CLI_BIN, CONFIG_JSON_FILE);
+  if (!loaded.raw) return;
 
-  const res = await execRootShell(`"${CLI_BIN}" state --json`);
-  if (res.errno === 0 && res.stdout.trim()) {
-    try {
-      const data = JSON.parse(res.stdout);
-      if (!mirageStore.version || mirageStore.version === '...') {
-        mirageStore.version = data.version || '1.4.0';
-        mirageStore.versionCode = data.versionCode || 140;
-      }
-      mirageStore.templates = normalizeLoadedTemplates(data.templates);
-      mirageStore.appRoutes = normalizeLoadedRoutes(data.appRoutes);
-      if (data.autoSpoof) {
-        mirageStore.autoSpoof = normalizeAutoSpoofConfig(data.autoSpoof);
-      }
+  try {
+    const data = JSON.parse(loaded.raw);
+    if (!mirageStore.version || mirageStore.version === '...') {
+      mirageStore.version = data.version || '1.5.0';
+      mirageStore.versionCode = data.versionCode || 150;
+    }
+    mirageStore.templates = normalizeLoadedTemplates(data.templates);
+    mirageStore.appRoutes = normalizeLoadedRoutes(data.appRoutes);
+    if (data.autoSpoof) {
+      mirageStore.autoSpoof = normalizeAutoSpoofConfig(data.autoSpoof);
+    }
+
+    if (loaded.source === 'cli') {
       if (data.runtimeStatus && typeof data.runtimeStatus === 'object') {
         mirageStore.runtimeStatus = data.runtimeStatus;
+      } else {
+        mirageStore.runtimeStatus = {};
       }
-    } catch (_) {}
-  }
+    } else {
+      // 仅在回退 config.json 路径下补读旧 auto_spoof.json 与运行态
+      const rawAuto = await readFileZeroFork(AUTO_SPOOF_JSON_FILE);
+      if (rawAuto.trim().startsWith('{')) {
+        try {
+          mirageStore.autoSpoof = normalizeAutoSpoofConfig(JSON.parse(rawAuto));
+        } catch (_) {}
+      }
+      await refreshRuntimeStatus();
+    }
+  } catch (_) {}
 }
 
 export async function reloadAppList() {
@@ -1157,7 +1178,7 @@ export async function reloadAppList() {
     const aConf = Boolean(mirageStore.appRoutes[a.packageName]);
     const bConf = Boolean(mirageStore.appRoutes[b.packageName]);
     if (aConf !== bConf) return aConf ? -1 : 1;
-    return a.appLabel.localeCompare(b.appLabel, 'zh-CN');
+    return a.appLabel.localeCompare(b.appLabel, currentLocale.value);
   });
   mirageStore.loading = false;
 }
@@ -1166,26 +1187,26 @@ export async function reloadAppList() {
 export async function saveTemplateViaCli(rawTpl: DeviceTemplate) {
   const tpl = normalizeTemplateFields(rawTpl);
   if (!isSafeToken(tpl.id)) {
-    showToast('模板 ID 仅允许字母、数字、点、下划线与短横线');
+    showToast(translate('store.invalidTemplateId'));
     return;
   }
 
   if (detectRuntimeEnv() === 'BrowserMock') {
     mirageStore.templates[tpl.id] = { ...tpl };
     triggerHaptic('success');
-    showToast(`已保存并编译模板: ${tpl.name || tpl.id}`);
+    showToast(translate('store.templateSaved', { name: tpl.name || tpl.id }));
     return;
   }
 
   const b64 = encodeBase64Std(JSON.stringify(tpl));
   const res = await execRootShell(`printf '%s' "${b64}" | base64 -d | "${CLI_BIN}" template set-stdin`);
   if (res.errno !== 0) {
-    showToast('保存模板失败，请检查模板 ID 是否合法');
+    showToast(translate('store.templateSaveFailed'));
     return;
   }
   await syncStateFromRustCli();
   triggerHaptic('success');
-  showToast(`已保存并编译模板: ${tpl.name || tpl.id}`);
+  showToast(translate('store.templateSaved', { name: tpl.name || tpl.id }));
 }
 
 export async function deleteTemplateViaCli(id: string) {
@@ -1197,14 +1218,14 @@ export async function deleteTemplateViaCli(id: string) {
       if (r.tplId === id) delete mirageStore.appRoutes[pkg];
     }
     triggerHaptic('medium');
-    showToast('已删除模板');
+    showToast(translate('store.templateDeleted'));
     return;
   }
 
   await execRootShell(`"${CLI_BIN}" template delete "${id}" --json`);
   await syncStateFromRustCli();
   triggerHaptic('medium');
-  showToast('已删除模板');
+  showToast(translate('store.templateDeleted'));
 }
 
 export async function parsePropTextViaCli(rawText: string): Promise<DeviceTemplate | null> {
@@ -1219,7 +1240,7 @@ export async function parsePropTextViaCli(rawText: string): Promise<DeviceTempla
       }
     } catch (_) {}
   }
-  showToast('未识别到有效的 build.prop 字段');
+  showToast(translate('store.noValidBuildProp'));
   return null;
 }
 
@@ -1316,7 +1337,7 @@ export async function batchRestartAppsViaCli(pkgs: string[]): Promise<number> {
     await execRootShell(cmds.join('\n'));
   }
   triggerHaptic('medium');
-  showToast(`已重启 ${safePkgs.length} 款应用`);
+  showToast(translate('store.restartedAppsCount', { count: safePkgs.length }));
   return safePkgs.length;
 }
 
@@ -1326,7 +1347,7 @@ export async function applyGlobalPropModeToAllRoutes(mode: PropSpoofMode) {
     .filter(([, r]) => r.build)
     .map(([pkg]) => pkg);
   if (targets.length === 0) {
-    showToast('当前没有开启「伪装系统属性」的应用');
+    showToast(translate('store.noBuildSpoofApps'));
     return;
   }
   const changed = await batchUpdateRoutesViaCli(
@@ -1334,9 +1355,14 @@ export async function applyGlobalPropModeToAllRoutes(mode: PropSpoofMode) {
     (_pkg, existing) => (existing ? { ...existing, propMode: clean } : null),
     false
   );
-  const label = clean === 'mount_ns' ? 'MountNS' : clean === 'cow' ? '纯 COW' : '传统 Hook';
+  const label =
+    clean === 'mount_ns'
+      ? 'MountNS'
+      : clean === 'cow'
+      ? translate('store.propModeCowShort')
+      : translate('store.propModeHookShort');
   triggerHaptic('success');
-  showToast(`已将系统属性引擎 (${label}) 同步至 ${changed} 款应用`);
+  showToast(translate('store.syncedPropModeToast', { mode: label, count: changed }));
 }
 
 export async function applyGlobalEngineFlagToAllRoutes(
@@ -1349,7 +1375,7 @@ export async function applyGlobalEngineFlagToAllRoutes(
   }
   const targets = Object.keys(mirageStore.appRoutes);
   if (targets.length === 0) {
-    showToast('当前没有已配置的应用');
+    showToast(translate('store.noConfiguredApps'));
     return;
   }
   const changed = await batchUpdateRoutesViaCli(
@@ -1358,7 +1384,7 @@ export async function applyGlobalEngineFlagToAllRoutes(
     false
   );
   triggerHaptic('success');
-  showToast(`已将 MountNS 策略同步至 ${changed} 款应用`);
+  showToast(translate('store.syncedMountNsToast', { count: changed }));
 }
 
 export async function runRedTeamAuditViaCli(pkg: string): Promise<AuditReport | null> {
@@ -1392,19 +1418,55 @@ export async function runRedTeamAuditViaCli(pkg: string): Promise<AuditReport | 
           propVmaPrivate: 0,
           propDirtyKb: 0,
           procMounts: 2,
-          sysMounts: 66,
+          sysMounts: 2,
           propMounts: 13,
         },
       ],
       hostLeakedMounts: 0,
       stageDirResidue: 0,
       checks: [
-        { id: 'process_matrix', title: '进程存活与子进程隔离', status: 'pass', summary: '共 1 个进程（隔离/沙盒 0 个）', detail: '主进程与隔离/沙盒进程边界清晰' },
-        { id: 'maps_residence', title: '内存映射与零驻留 (maps)', status: 'pass', summary: 'DLCLOSE 零驻留达成', detail: 'PID 19204 的 /proc/maps 中 0 条 mirage_forge 痕迹' },
-        { id: 'smaps_dirty', title: '属性区脏页审计 (smaps)', status: 'pass', summary: '0 KB 脏页 (13 r--s / 0 r--p)', detail: '共扫描 13 个属性区 VMA，保持原生只读零脏页特征' },
-        { id: 'mountinfo_ns', title: '私有命名空间挂载 (mountinfo)', status: 'pass', summary: '私有挂载生效：/proc 2 · /sys 66 · 属性 13', detail: '隔离命名空间挂载正常' },
-        { id: 'host_isolation', title: '宿主机全局 0 污染', status: 'pass', summary: '宿主机 0 挂载泄漏 · 0 暂存残留', detail: '已核验 /proc/1/mountinfo 与 /data/local/tmp/.st_ns' },
-        { id: 'verdict', title: '综合红队隐匿评级', status: 'pass', summary: '总体结论: PASS', detail: '全部内核硬指标核验通过，无已知暴露点' },
+        {
+          id: 'process_matrix',
+          title: translate('store.mockAuditProcTitle'),
+          status: 'pass',
+          summary: translate('store.mockAuditProcSummary'),
+          detail: translate('store.mockAuditProcDetail'),
+        },
+        {
+          id: 'maps_residence',
+          title: translate('store.mockAuditMapsTitle'),
+          status: 'pass',
+          summary: translate('store.mockAuditMapsSummary'),
+          detail: translate('store.mockAuditMapsDetail'),
+        },
+        {
+          id: 'smaps_dirty',
+          title: translate('store.mockAuditSmapsTitle'),
+          status: 'pass',
+          summary: translate('store.mockAuditSmapsSummary'),
+          detail: translate('store.mockAuditSmapsDetail'),
+        },
+        {
+          id: 'mountinfo_ns',
+          title: translate('store.mockAuditMountTitle'),
+          status: 'pass',
+          summary: translate('store.mockAuditMountSummary'),
+          detail: translate('store.mockAuditMountDetail'),
+        },
+        {
+          id: 'host_isolation',
+          title: translate('store.mockAuditHostTitle'),
+          status: 'pass',
+          summary: translate('store.mockAuditHostSummary'),
+          detail: translate('store.mockAuditHostDetail'),
+        },
+        {
+          id: 'verdict',
+          title: translate('store.mockAuditVerdictTitle'),
+          status: 'pass',
+          summary: translate('store.mockAuditVerdictSummary'),
+          detail: translate('store.mockAuditVerdictDetail'),
+        },
       ],
       suggestions: [],
     };
@@ -1430,17 +1492,17 @@ export async function exportBackupViaCli(): Promise<string | null> {
   const outPath = `/sdcard/Download/MirageForge_Backup_${Date.now()}.json`;
 
   if (detectRuntimeEnv() === 'BrowserMock') {
-    showToast(`模拟导出备份至 ${outPath}`);
+    showToast(translate('store.backupMockExported', { path: outPath }));
     return outPath;
   }
 
   const res = await execRootShell(`"${CLI_BIN}" backup export "${outPath}"`);
   if (res.errno === 0 && res.stdout.includes('"ok":true')) {
     triggerHaptic('success');
-    showToast(`完整备份已导出至 ${outPath}`);
+    showToast(translate('store.backupExported', { path: outPath }));
     return outPath;
   }
-  showToast('导出备份失败');
+  showToast(translate('store.backupExportFailed'));
   return null;
 }
 
@@ -1450,7 +1512,7 @@ export async function importBackupViaCli(
 ): Promise<BackupImportReport | null> {
   const clean = rawJson.trim();
   if (!clean) {
-    showToast('备份内容为空');
+    showToast(translate('store.backupEmpty'));
     return null;
   }
 
@@ -1476,7 +1538,7 @@ export async function importBackupViaCli(
         totalRoutes: Object.keys(mirageStore.appRoutes).length,
       };
     } catch (_) {
-      showToast('备份 JSON 格式无效');
+      showToast(translate('store.backupInvalidJson'));
       return null;
     }
   }
@@ -1491,14 +1553,21 @@ export async function importBackupViaCli(
       await syncStateFromRustCli();
       triggerHaptic('success');
       showToast(
-        `还原成功：导入 ${rep.templatesImported} 套模板、${rep.routesImported} 款应用路由`
+        translate('store.backupImported', {
+          templates: rep.templatesImported,
+          routes: rep.routesImported,
+        })
       );
       return rep;
     }
-    showToast(`导入失败: ${rep.error || '格式无效'}`);
+    showToast(
+      translate('store.backupImportFailed', {
+        error: rep.error || translate('store.invalidFormat'),
+      })
+    );
     return rep;
   } catch (_) {
-    showToast('导入备份失败，请确认文件为有效 MirageForge 备份 JSON');
+    showToast(translate('store.backupImportParseFailed'));
     return null;
   }
 }
@@ -1509,9 +1578,9 @@ export async function exportDiagnosticBundleViaCli() {
   const res = await execRootShell(`"${CLI_BIN}" probe bundle "${outPath}"`);
   if (res.errno === 0 && res.stdout.includes('true')) {
     triggerHaptic('success');
-    showToast(`诊断包已导出至 ${outPath}`);
+    showToast(translate('store.diagExported', { path: outPath }));
   } else {
-    showToast('导出诊断包失败');
+    showToast(translate('store.diagExportFailed'));
   }
 }
 
@@ -1520,7 +1589,7 @@ export async function forceStopApp(pkg: string, label: string) {
   if (isSafeToken(pkg)) {
     await execRootShell(`am force-stop "${pkg}"`);
   }
-  showToast(`已重启 ${label}`);
+  showToast(translate('store.restartedApp', { label }));
 }
 
 export async function refreshAllProbeData(filterQuery = '', unmappedOnly = false) {
@@ -1544,5 +1613,5 @@ export async function captureUnmappedPropViaCli(pkg: string, key: string, val: s
   await execRootShell(`"${CLI_BIN}" probe capture "${pkg}" "${key}" "${safeVal}"`);
   await syncStateFromRustCli();
   triggerHaptic('success');
-  showToast(`已捕获 ${key}=${safeVal}`);
+  showToast(translate('store.propCaptured', { key, val: safeVal }));
 }

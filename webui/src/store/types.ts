@@ -179,6 +179,9 @@ export interface AuditCheckItem {
   status: 'pass' | 'warn' | 'fail' | 'info' | string;
   summary: string;
   detail: string;
+  summaryCode?: string;
+  detailCode?: string;
+  params?: Record<string, string | number>;
 }
 
 export interface AuditReport {
@@ -198,6 +201,7 @@ export interface AuditReport {
   stageDirResidue: number;
   checks: AuditCheckItem[];
   suggestions: string[];
+  suggestionCodes?: string[];
 }
 
 export interface BackupImportReport {

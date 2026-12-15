@@ -81,19 +81,19 @@ function getTplSubtitle(tpl: DeviceTemplate): string {
   const head = [tpl.BRAND, tpl.MODEL].filter(Boolean).join(' · ');
   const soc = [tpl.BOARD, tpl.SOC_MODEL].filter(Boolean).join(' / ');
   if (head && soc) return `${head} (${soc})`;
-  return head || soc || '精简局部模板（未填项保持原生）';
+  return head || soc || t('tplView.minimalSub');
 }
 
 function getGpuPillText(tpl: DeviceTemplate): string {
-  return tpl.VK_DEVICE_NAME || tpl.GL_RENDERER || tpl.OCL_DEVICE_NAME || 'GPU 原生';
+  return tpl.VK_DEVICE_NAME || tpl.GL_RENDERER || tpl.OCL_DEVICE_NAME || t('tplView.gpuNative');
 }
 
 function getCpuSpecText(tpl: DeviceTemplate): string {
   const parts: string[] = [];
   if (tpl.VK_API_VERSION) parts.push(`VK ${tpl.VK_API_VERSION}`);
-  if (tpl.CPU_CORES > 0) parts.push(`${tpl.CPU_CORES} 核`);
+  if (tpl.CPU_CORES > 0) parts.push(t('tplView.coresCount', { count: tpl.CPU_CORES }));
   if (tpl.OCL_DEVICE_NAME || tpl.OCL_COMPUTE_UNITS > 0) parts.push('OpenCL');
-  return parts.length > 0 ? parts.join(' · ') : 'CPU / VK 原生';
+  return parts.length > 0 ? parts.join(' · ') : t('tplView.cpuVkNative');
 }
 
 function getMemSpecText(tpl: DeviceTemplate): string {
@@ -104,7 +104,7 @@ function getMemSpecText(tpl: DeviceTemplate): string {
     parts.push(tpl.DDR_TYPE);
   }
   if (tpl.MAX_REFRESH_RATE >= 90) parts.push(`${tpl.MAX_REFRESH_RATE}Hz`);
-  return parts.length > 0 ? parts.join(' · ') : '内存 / 刷新率原生';
+  return parts.length > 0 ? parts.join(' · ') : t('tplView.memFpsNative');
 }
 
 function openNewTemplate() {
@@ -171,7 +171,7 @@ function openTransferCenter() {
 function handleConfirmShareImport() {
   const decoded = decodeTemplateShareCode(shareCodeInput.value);
   if (!decoded) {
-    showToast('分享口令格式无效，请检查是否以 mf:// 开头或为有效 JSON');
+    showToast(t('tplView.invalidShareCode'));
     return;
   }
   showTransferModal.value = false;
@@ -194,7 +194,7 @@ function handlePropFileChange(e: Event) {
 
 async function runPropAlchemy() {
   if (!rawPropText.value.trim()) {
-    showToast('请先导入或粘贴 build.prop 内容');
+    showToast(t('tplView.emptyPropInput'));
     return;
   }
   const tpl = await parsePropTextViaCli(rawPropText.value);
@@ -214,7 +214,7 @@ async function handleCloneHostDevice() {
     showTransferModal.value = false;
     editingIsNew.value = true;
     editingTemplate.value = tpl;
-    showToast('已提取本机真实硬件参数，请确认后保存');
+    showToast(t('tplView.hostClonedToast'));
   }
 }
 
@@ -303,14 +303,22 @@ async function handleExportBackup() {
           </button>
 
           <div class="foot-right-btns">
-            <button class="foot-pill tactile-press" @click="copyShareCode(tpl)" title="复制 mf:// 分享码">
+            <button
+              class="foot-pill tactile-press"
+              :title="t('tplView.copyShareTitle')"
+              @click="copyShareCode(tpl)"
+            >
               <Share2 :size="13" />
             </button>
             <button class="foot-pill edit tactile-press" @click="openEditTemplate(tpl)">
               <Edit3 :size="13" />
               <span>{{ t('templates.editBtn') }}</span>
             </button>
-            <button class="foot-pill danger tactile-press" @click="deleteTemplateViaCli(tpl.id)" title="删除模板">
+            <button
+              class="foot-pill danger tactile-press"
+              :title="t('tplView.deleteTitle')"
+              @click="deleteTemplateViaCli(tpl.id)"
+            >
               <Trash2 :size="13" />
             </button>
           </div>
@@ -337,7 +345,7 @@ async function handleExportBackup() {
         <div v-if="showTransferModal" class="modal-overlay" @click.self="showTransferModal = false">
           <div class="modal-sheet liquid-glass liquid-glass-elevated">
             <div class="modal-header">
-              <h3>导入 / 导出与真机提取</h3>
+              <h3>{{ t('tplView.transferTitle') }}</h3>
               <button class="icon-close tactile-press" @click="showTransferModal = false">
                 <X :size="18" />
               </button>
@@ -349,27 +357,29 @@ async function handleExportBackup() {
                 :class="{ active: transferTab === 'share' }"
                 @click="transferTab = 'share'"
               >
-                mf:// 口令
+                {{ t('tplView.tabShare') }}
               </button>
               <button
                 class="t-tab tactile-press"
                 :class="{ active: transferTab === 'alchemy' }"
                 @click="transferTab = 'alchemy'"
               >
-                属性炼金
+                {{ t('tplView.tabAlchemy') }}
               </button>
               <button
                 class="t-tab tactile-press"
                 :class="{ active: transferTab === 'backup' }"
                 @click="transferTab = 'backup'"
               >
-                克隆与备份
+                {{ t('tplView.tabBackup') }}
               </button>
             </div>
 
             <div class="modal-body">
               <div v-if="transferTab === 'share'" class="transfer-pane">
-                <p class="pane-desc">粘贴 <code>mf://</code> 开头的模板分享码或完整模板 JSON，解析后可二次精细微调。</p>
+                <p class="pane-desc">
+                  {{ t('tplView.shareDescBefore') }}<code>mf://</code>{{ t('tplView.shareDescAfter') }}
+                </p>
                 <textarea
                   v-model="shareCodeInput"
                   rows="6"
@@ -392,13 +402,13 @@ async function handleExportBackup() {
                 />
                 <button class="drop-btn tactile-press" @click="propFileInputRef?.click()">
                   <FileUp :size="18" />
-                  <span>点击导入本地 build.prop 文件</span>
+                  <span>{{ t('tplView.importPropFile') }}</span>
                 </button>
                 <textarea
                   v-model="rawPropText"
                   rows="6"
                   class="liquid-textarea mono-area"
-                  placeholder="或直接粘贴 ro.product.model=... / ro.soc.model=... 属性内容（只写入实采字段）"
+                  :placeholder="t('tplView.propPastePlaceholder')"
                 ></textarea>
                 <button class="btn-liquid tactile-press full-w" @click="runPropAlchemy">
                   <Sparkles :size="15" />
@@ -409,10 +419,8 @@ async function handleExportBackup() {
               <div v-else class="transfer-pane">
                 <div class="tool-card">
                   <div class="tool-copy">
-                    <div class="tool-title">一键克隆当前真机为模板</div>
-                    <div class="tool-desc">
-                      如实采集本机 getprop、每簇 cpufreq 频点表、内存规格与 GLES 三元组，绝不脑补缺失字段。
-                    </div>
+                    <div class="tool-title">{{ t('tplView.cloneHostTitle') }}</div>
+                    <div class="tool-desc">{{ t('tplView.cloneHostDesc') }}</div>
                   </div>
                   <button
                     class="btn-liquid tactile-press"
@@ -420,20 +428,18 @@ async function handleExportBackup() {
                     @click="handleCloneHostDevice"
                   >
                     <Smartphone :size="15" />
-                    <span>{{ cloningHost ? '正在提取...' : '立即克隆' }}</span>
+                    <span>{{ cloningHost ? t('tplView.cloningHost') : t('tplView.cloneNow') }}</span>
                   </button>
                 </div>
 
                 <div class="tool-card">
                   <div class="tool-copy">
-                    <div class="tool-title">导出全部模板、路由与自动托管备份</div>
-                    <div class="tool-desc">
-                      导出标准 JSON 备份至 /sdcard/Download，可在「设置 → 数据备份与还原」一键合并或覆盖还原。
-                    </div>
+                    <div class="tool-title">{{ t('tplView.exportBackupTitle') }}</div>
+                    <div class="tool-desc">{{ t('tplView.exportBackupDesc') }}</div>
                   </div>
                   <button class="btn-liquid-ghost tactile-press" @click="handleExportBackup">
                     <Download :size="15" />
-                    <span>导出备份</span>
+                    <span>{{ t('templates.exportBtn') }}</span>
                   </button>
                 </div>
               </div>
@@ -473,7 +479,7 @@ async function handleExportBackup() {
                   {{ t('templates.hubOnline', { src: mirageStore.hubStatus.source, count: mirageStore.hubStatus.remoteCount }) }}
                 </span>
                 <span v-else>
-                  {{ t('templates.hubOffline', { err: mirageStore.hubStatus.error || '离线模式' }) }}
+                  {{ t('templates.hubOffline', { err: mirageStore.hubStatus.error || t('tplView.offlineMode') }) }}
                 </span>
               </div>
 
@@ -501,7 +507,7 @@ async function handleExportBackup() {
                 <button class="btn-liquid tactile-press" @click="importFromHub(item)">
                   <Check v-if="mirageStore.templates[item.id]" :size="14" />
                   <CloudDownload v-else :size="14" />
-                  <span>{{ mirageStore.templates[item.id] ? '已入库' : t('templates.hubImportBtn') }}</span>
+                  <span>{{ mirageStore.templates[item.id] ? t('tplView.imported') : t('templates.hubImportBtn') }}</span>
                 </button>
               </div>
             </div>

@@ -7,6 +7,7 @@ MirageForge: https://github.com/jjh138792/MirageForge
 <script setup lang="ts">
 import { computed } from 'vue';
 import { X, Zap, Trash2, Layers, ShieldCheck, ExternalLink } from 'lucide-vue-next';
+import { useI18n } from '../i18n';
 import { triggerHaptic, showToast } from '../bridge/ksu-io';
 import {
   mirageStore,
@@ -24,6 +25,8 @@ const emit = defineEmits<{
   (e: 'jump-to-apps'): void;
 }>();
 
+const { t } = useI18n();
+
 const boundApps = computed(() => {
   if (!props.template) return [];
   const tplId = props.template.id;
@@ -36,12 +39,14 @@ const boundApps = computed(() => {
     .map(([pkg, route]) => {
       const info = appInfoMap.get(pkg);
       const flags: string[] = [];
-      if (route.build) flags.push('系统属性');
+      if (route.build) flags.push(t('tplActive.flagProps'));
       if (route.cowProp) flags.push('COW');
       if (route.cpu) flags.push('CPU');
       if (route.gl) flags.push('GPU');
-      if (route.mem) flags.push('内存');
-      if (route.vfsNodes) flags.push(route.mountNs ? '节点·MountNS' : '节点');
+      if (route.mem) flags.push(t('tplActive.flagMem'));
+      if (route.vfsNodes) {
+        flags.push(route.mountNs ? t('tplActive.flagNodesMountNs') : t('tplActive.flagNodes'));
+      }
       return {
         pkg,
         label: info?.appLabel || pkg,
@@ -54,7 +59,7 @@ const boundApps = computed(() => {
 async function unbindApp(pkg: string, label: string) {
   triggerHaptic('medium');
   await updateAppRouteViaCli(pkg, null, false);
-  showToast(`已恢复 ${label} 为原生环境 (0 改动)`);
+  showToast(t('tplActive.restoredNative', { label }));
 }
 </script>
 
@@ -64,8 +69,8 @@ async function unbindApp(pkg: string, label: string) {
       <div class="sheet-box liquid-glass liquid-glass-elevated">
         <div class="sheet-head">
           <div class="head-copy">
-            <h3>生效应用 · {{ template.name }}</h3>
-            <span class="head-sub">共 {{ boundApps.length }} 款应用正在使用此硬件模板</span>
+            <h3>{{ t('templates.activeAppsBtn') }} · {{ template.name }}</h3>
+            <span class="head-sub">{{ t('tplActive.boundCountSub', { count: boundApps.length }) }}</span>
           </div>
           <button class="icon-close tactile-press" @click="emit('close')">
             <X :size="18" />
@@ -75,13 +80,13 @@ async function unbindApp(pkg: string, label: string) {
         <div class="sheet-body">
           <div v-if="boundApps.length === 0" class="empty-state">
             <Layers :size="28" class="empty-ico" />
-            <p>当前还没有应用绑定此模板</p>
+            <p>{{ t('tplActive.emptyText') }}</p>
             <button
               class="btn-liquid tactile-press"
               @click="emit('close'); emit('jump-to-apps')"
             >
               <ExternalLink :size="14" />
-              <span>前往「应用」页绑定</span>
+              <span>{{ t('tplActive.goBindApps') }}</span>
             </button>
           </div>
 
@@ -103,14 +108,14 @@ async function unbindApp(pkg: string, label: string) {
               <div class="row-actions">
                 <button
                   class="mini-btn tactile-press"
-                  title="重启应用"
+                  :title="t('apps.restartBtn')"
                   @click="forceStopApp(item.pkg, item.label)"
                 >
                   <Zap :size="14" />
                 </button>
                 <button
                   class="mini-btn danger tactile-press"
-                  title="移出伪装 (恢复原生)"
+                  :title="t('tplActive.unbindTitle')"
                   @click="unbindApp(item.pkg, item.label)"
                 >
                   <Trash2 :size="14" />
@@ -123,9 +128,11 @@ async function unbindApp(pkg: string, label: string) {
         <div class="sheet-foot">
           <span class="foot-hint">
             <ShieldCheck :size="13" />
-            未绑定的应用始终 0 Hook 并自动卸载
+            {{ t('tplActive.unboundZeroHookHint') }}
           </span>
-          <button class="btn-liquid-ghost tactile-press" @click="emit('close')">关闭</button>
+          <button class="btn-liquid-ghost tactile-press" @click="emit('close')">
+            {{ t('tplActive.closeBtn') }}
+          </button>
         </div>
       </div>
     </div>

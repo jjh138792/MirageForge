@@ -110,87 +110,91 @@ const propModeOptions = computed<
     label: t('apps.propModeHook'),
     short: 'Hook',
     desc: t('apps.propModeHookDesc'),
-    tag: '通用兜底',
+    tag: t('appDetail.tagFallback'),
   },
   {
     key: 'cow',
     label: t('apps.propModeCow'),
-    short: '纯 COW',
+    short: t('appDetail.propModeCowShort'),
     desc: t('apps.propModeCowDesc'),
-    tag: '0 属性 Hook',
+    tag: t('appDetail.tagZeroPropHook'),
   },
   {
     key: 'mount_ns',
     label: t('apps.propModeMountNs'),
     short: 'MountNS',
     desc: t('apps.propModeMountNsDesc'),
-    tag: 'r--s 零脏页',
+    tag: t('appDetail.tagZeroDirty'),
   },
 ]);
 
-const gpuModeOptions: Array<{
-  key: GpuSpoofMode;
-  label: string;
-  short: string;
-  desc: string;
-  tag: string;
-}> = [
+const gpuModeOptions = computed<
+  Array<{
+    key: GpuSpoofMode;
+    label: string;
+    short: string;
+    desc: string;
+    tag: string;
+  }>
+>(() => [
   {
     key: 'safe',
-    label: '安全兼容模式 (推荐)',
-    short: '安全兼容',
-    desc: '仅伪装 OpenGL/Vulkan 型号与驱动描述，向下钳位 API 版本并保留真实 PCI Vendor/Device ID，防止跨厂商游戏闪退',
-    tag: '防闪退',
+    label: t('appDetail.gpuSafeLabel'),
+    short: t('appDetail.gpuSafeShort'),
+    desc: t('appDetail.gpuSafeDesc'),
+    tag: t('appDetail.gpuSafeTag'),
   },
   {
     key: 'full',
-    label: '全量标识模式',
-    short: '全量标识',
-    desc: '在应用边界额外覆写 Vulkan VendorID / DeviceID / DriverVersion 与 GLSL 版本（适合 DevCheck / AIDA64 等深度检测）',
-    tag: '完整 PCI ID',
+    label: t('appDetail.gpuFullLabel'),
+    short: t('appDetail.gpuFullShort'),
+    desc: t('appDetail.gpuFullDesc'),
+    tag: t('appDetail.gpuFullTag'),
   },
-];
+]);
 
-const processScopeOptions: Array<{
-  key: ProcessScope;
-  label: string;
-  desc: string;
-}> = [
+const processScopeOptions = computed<
+  Array<{
+    key: ProcessScope;
+    label: string;
+    desc: string;
+  }>
+>(() => [
   {
     key: 'smart',
-    label: '智能隔离',
-    desc: '放行主进程与常规子进程，自动跳过 isolatedProcess（UID 90000+）与 WebView 沙盒进程，兼顾稳定与省电',
+    label: t('appDetail.scopeSmartLabel'),
+    desc: t('appDetail.scopeSmartDesc'),
   },
   {
     key: 'main_only',
-    label: '仅主进程',
-    desc: '仅当进程名与包名完全一致时生效，:push / :remote 等全部后台子进程保持绝对 0 改动',
+    label: t('appDetail.scopeMainLabel'),
+    desc: t('appDetail.scopeMainDesc'),
   },
   {
     key: 'all',
-    label: '全进程',
-    desc: '包含全部子进程与隔离进程在内统一生效（仅在极少数多进程联动检测场景下使用）',
+    label: t('appDetail.scopeAllLabel'),
+    desc: t('appDetail.scopeAllDesc'),
   },
   {
     key: 'custom',
-    label: '自定义规则',
-    desc: '按进程后缀精确放行(+)或排除(-)，逗号分隔，支持 main 与末尾通配符 *（例如 +:game, -:push, -:remote）',
+    label: t('appDetail.scopeCustomLabel'),
+    desc: t('appDetail.scopeCustomDesc'),
   },
-];
+]);
 
 const currentScopeDesc = computed(() => {
   const sc = currentRoute.value?.processScope || 'smart';
-  return processScopeOptions.find((o) => o.key === sc)?.desc || '';
+  return processScopeOptions.value.find((o) => o.key === sc)?.desc || '';
 });
 
 function propModeShortLabel(mode?: PropSpoofMode): string {
   if (mode === 'mount_ns') return 'MountNS';
-  if (mode === 'cow') return '纯 COW';
+  if (mode === 'cow') return t('appDetail.propModeCowShort');
   return 'Hook';
 }
 
 function gpuModeShortLabel(mode?: GpuSpoofMode): string {
-  return mode === 'full' ? '全量标识' : '安全兼容';
+  return mode === 'full' ? t('appDetail.gpuFullShort') : t('appDetail.gpuSafeShort');
 }
 
 function syncDrafts() {
@@ -243,7 +247,7 @@ async function handleTemplateSelect(tplId: string) {
 
   if (!tplId) {
     await updateAppRouteViaCli(pkg, null, false);
-    showToast(`已恢复 ${props.app.appLabel} 为原生环境 (0 改动)`);
+    showToast(t('appDetail.restoredNative', { label: props.app.appLabel }));
     return;
   }
 
@@ -293,7 +297,7 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       hdrSpoof: false,
       refreshRate: 0,
     };
-    showToast('已应用「极致隐匿」预设（MountNS 属性 + MountNS 节点）');
+    showToast(t('appDetail.presetStealthApplied'));
   } else if (preset === 'gaming') {
     const targetHz = sanitizeRefreshRate(selectedTpl.value?.MAX_REFRESH_RATE || 120) || 120;
     draft = {
@@ -312,7 +316,7 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       refreshRate: targetHz,
     };
     showAdvanced.value = true;
-    showToast(`已应用「游戏高刷」预设（安全 GPU + ${targetHz}Hz + HDR + 纯 COW）`);
+    showToast(t('appDetail.presetGamingApplied', { hz: targetHz }));
   } else {
     draft = {
       ...base,
@@ -329,7 +333,7 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       hdrSpoof: false,
       refreshRate: 0,
     };
-    showToast('已应用「全量伪装」预设（含完整 GPU 标识）');
+    showToast(t('appDetail.presetFullApplied'));
   }
 
   await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
@@ -363,7 +367,7 @@ async function updateSwitch(
   const normalized = normalizeAppRoute(draft);
   if (!isRouteAnyEnabled(normalized)) {
     await updateAppRouteViaCli(pkg, null, false);
-    showToast('全部开关已关闭，已自动解除伪装恢复 0 改动');
+    showToast(t('appDetail.allDisabledRestored'));
     return;
   }
 
@@ -380,7 +384,7 @@ async function selectPropMode(mode: PropSpoofMode) {
   };
   showPropModeModal.value = false;
   await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
-  showToast(`系统属性引擎已切换为 ${propModeShortLabel(mode)}`);
+  showToast(t('appDetail.propModeSwitched', { mode: propModeShortLabel(mode) }));
 }
 
 async function selectGpuMode(mode: GpuSpoofMode) {
@@ -393,7 +397,7 @@ async function selectGpuMode(mode: GpuSpoofMode) {
   };
   showGpuModeModal.value = false;
   await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
-  showToast(`GPU 伪装模式已切换为 ${gpuModeShortLabel(mode)}`);
+  showToast(t('appDetail.gpuModeSwitched', { mode: gpuModeShortLabel(mode) }));
 }
 
 async function selectProcessScope(scope: ProcessScope) {
@@ -418,7 +422,7 @@ async function saveProcessRules() {
     processRules: clean,
   };
   await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
-  showToast(clean ? '已保存自定义进程过滤规则' : '已清空自定义规则（回退智能隔离）');
+  showToast(t(clean ? 'appDetail.customRulesSaved' : 'appDetail.customRulesCleared'));
 }
 
 function clearPropLongPress() {
@@ -546,7 +550,7 @@ async function saveOverrides() {
     overrides: isAppOverridesEmpty(parsed) ? undefined : parsed,
   };
   await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
-  showToast(isAppOverridesEmpty(parsed) ? '已清空本应用局部覆写' : '已保存本应用专属局部覆写');
+  showToast(t(isAppOverridesEmpty(parsed) ? 'appDetail.overridesCleared' : 'appDetail.overridesSaved'));
 }
 
 async function clearOverrides() {
@@ -560,7 +564,7 @@ async function resetToNative() {
   if (!props.app) return;
   triggerHaptic('medium');
   await updateAppRouteViaCli(props.app.packageName, null, false);
-  showToast(`已恢复 ${props.app.appLabel} 为原生环境 (0 改动)`);
+  showToast(t('appDetail.restoredNative', { label: props.app.appLabel }));
 }
 
 function formatRuntimeTime(ts: number): string {
@@ -577,7 +581,11 @@ function formatRuntimeTime(ts: number): string {
       <div v-if="app" class="app-editor-fullscreen">
         <!-- 1. 顶部返回与应用身份栏 -->
         <header class="editor-topbar liquid-glass liquid-glass-elevated">
-          <button class="back-circle tactile-press" @click="emit('close')" aria-label="返回">
+          <button
+            class="back-circle tactile-press"
+            :aria-label="t('app.backBtn')"
+            @click="emit('close')"
+          >
             <ArrowLeft :size="19" />
           </button>
 
@@ -605,7 +613,7 @@ function formatRuntimeTime(ts: number): string {
             @click="forceStopApp(app.packageName, app.appLabel)"
           >
             <Zap :size="14" />
-            <span>重启</span>
+            <span>{{ t('appDetail.restartShort') }}</span>
           </button>
         </header>
 
@@ -616,7 +624,7 @@ function formatRuntimeTime(ts: number): string {
             <div class="sec-head">
               <div class="sec-title">
                 <Layers :size="15" class="accent-ico" />
-                <span>选择伪装模板</span>
+                <span>{{ t('appDetail.selectTemplateTitle') }}</span>
               </div>
               <button
                 v-if="currentRoute"
@@ -624,7 +632,7 @@ function formatRuntimeTime(ts: number): string {
                 @click="resetToNative"
               >
                 <RotateCcw :size="12" />
-                <span>恢复原生</span>
+                <span>{{ t('appDetail.restoreNativeBtn') }}</span>
               </button>
             </div>
 
@@ -660,7 +668,7 @@ function formatRuntimeTime(ts: number): string {
 
             <p v-else class="native-notice">
               <ShieldCheck :size="14" />
-              <span>当前应用处于原生模式：启动时将直接卸载模块，0 Hook、0 内存修改。</span>
+              <span>{{ t('appDetail.nativeNotice') }}</span>
             </p>
           </div>
 
@@ -685,18 +693,23 @@ function formatRuntimeTime(ts: number): string {
                   ok: currentRuntime.propEff === 'mount_ns' || currentRuntime.propEff === 'cow',
                 }"
               >
-                属性: {{ currentRuntime.propEff.toUpperCase() }}
+                {{ t('appDetail.rtPropPrefix') }} {{ currentRuntime.propEff.toUpperCase() }}
                 <template v-if="currentRuntime.propVerified > 0">
                   ({{ currentRuntime.propVerified }}<template v-if="currentRuntime.propInserted > 0">,+{{ currentRuntime.propInserted }}</template>)
                 </template>
               </span>
 
               <span v-if="currentRuntime.vfsRequested > 0" class="rt-pill ok">
-                MountNS 节点: {{ currentRuntime.vfsMounted }}/{{ currentRuntime.vfsRequested }}
+                {{
+                  t('appDetail.rtMountNsNodes', {
+                    mounted: currentRuntime.vfsMounted,
+                    requested: currentRuntime.vfsRequested,
+                  })
+                }}
               </span>
 
               <span v-if="currentRuntime.liveNodes > 0" class="rt-pill cyan">
-                活体波动: {{ currentRuntime.liveNodes }} 项
+                {{ t('appDetail.rtLiveNodes', { count: currentRuntime.liveNodes }) }}
               </span>
 
               <span v-if="currentRuntime.zeroResidence" class="rt-pill emerald">
@@ -708,8 +721,8 @@ function formatRuntimeTime(ts: number): string {
           <!-- 5 大核心细粒度开关（系统属性与 GPU 均支持双击/长按切引擎模式） -->
           <div v-if="currentRoute" class="section-card liquid-glass" v-touch-glass>
             <div class="sec-head">
-              <span class="sec-title-plain">伪装能力开关</span>
-              <span class="sec-hint">未开启的模块保持绝对 0 改动</span>
+              <span class="sec-title-plain">{{ t('appDetail.switchesTitle') }}</span>
+              <span class="sec-hint">{{ t('appDetail.switchesHint') }}</span>
             </div>
 
             <div class="toggle-stack">
@@ -743,7 +756,7 @@ function formatRuntimeTime(ts: number): string {
                         currentRoute.build ? currentRoute.propMode : 'muted',
                       ]"
                     >
-                      {{ currentRoute.build ? propModeShortLabel(currentRoute.propMode) : '未启用' }}
+                      {{ currentRoute.build ? propModeShortLabel(currentRoute.propMode) : t('appDetail.disabledShort') }}
                     </span>
                   </div>
                   <div class="prop-row-desc">{{ t('apps.swBuildHint') }}</div>
@@ -753,7 +766,7 @@ function formatRuntimeTime(ts: number): string {
               <LeftToggleRow
                 :model-value="currentRoute.cpu"
                 :title="t('apps.swCpu')"
-                description="伪装 /proc/cpuinfo、处理器核数 (sysconf) 与 uname 架构信息"
+                :description="t('appDetail.swCpuDesc')"
                 @update:model-value="(v) => updateSwitch('cpu', v)"
               />
 
@@ -787,11 +800,11 @@ function formatRuntimeTime(ts: number): string {
                         currentRoute.gl ? `gpu-${currentRoute.gpuMode}` : 'muted',
                       ]"
                     >
-                      {{ currentRoute.gl ? gpuModeShortLabel(currentRoute.gpuMode) : '未启用' }}
+                      {{ currentRoute.gl ? gpuModeShortLabel(currentRoute.gpuMode) : t('appDetail.disabledShort') }}
                     </span>
                   </div>
                   <div class="prop-row-desc">
-                    零驱动侵入伪装 OpenGL ES / Vulkan 与 MediaDrm；双击或长按此行切换安全兼容 / 全量标识
+                    {{ t('appDetail.swGlDesc') }}
                   </div>
                 </div>
               </div>
@@ -799,7 +812,7 @@ function formatRuntimeTime(ts: number): string {
               <LeftToggleRow
                 :model-value="currentRoute.mem"
                 :title="t('apps.swMem')"
-                description="伪装 /proc/meminfo、sysinfo、getMemoryInfo 可用内存与 DDR 规格"
+                :description="t('appDetail.swMemDesc')"
                 @update:model-value="(v) => updateSwitch('mem', v)"
               />
 
@@ -807,7 +820,7 @@ function formatRuntimeTime(ts: number): string {
                 :model-value="currentRoute.vfsNodes"
                 :title="t('apps.swVfsNodes')"
                 :badge="currentRoute.mountNs ? 'MountNS' : 'PLT'"
-                description="伪装 /sys/devices/system/cpu/*、cpufreq、soc0 与 GPU kgsl 硬件节点"
+                :description="t('appDetail.swVfsNodesDesc')"
                 @update:model-value="(v) => updateSwitch('vfsNodes', v)"
               />
             </div>
@@ -821,7 +834,7 @@ function formatRuntimeTime(ts: number): string {
             >
               <div class="sec-title">
                 <Gauge :size="15" class="accent-ico" />
-                <span>进程隔离、刷新率与高阶选项</span>
+                <span>{{ t('appDetail.advancedSectionTitle') }}</span>
                 <span v-if="currentRoute.processScope !== 'smart'" class="ovr-active-dot">
                   {{ processScopeOptions.find((o) => o.key === currentRoute!.processScope)?.label }}
                 </span>
@@ -833,7 +846,7 @@ function formatRuntimeTime(ts: number): string {
               <div v-if="showAdvanced" class="adv-body">
                 <!-- Per-Process 进程作用范围 -->
                 <div class="fps-card">
-                  <div class="fps-label">进程作用范围 (Per-Process 隔离)</div>
+                  <div class="fps-label">{{ t('appDetail.processScopeTitle') }}</div>
                   <div class="scope-chips">
                     <button
                       v-for="opt in processScopeOptions"
@@ -853,10 +866,10 @@ function formatRuntimeTime(ts: number): string {
                       v-model="processRulesDraft"
                       type="text"
                       class="liquid-input"
-                      placeholder="例如: +:game, -:push, -:remote"
+                      :placeholder="t('appDetail.processRulesPlaceholder')"
                     />
                     <button class="btn-ovr-save mini-save tactile-press" @click="saveProcessRules">
-                      保存规则
+                      {{ t('appDetail.saveRulesBtn') }}
                     </button>
                   </div>
                 </div>
@@ -873,7 +886,7 @@ function formatRuntimeTime(ts: number): string {
                       :class="{ active: (currentRoute.refreshRate || 0) === hz }"
                       @click="setRefreshRate(hz)"
                     >
-                      {{ hz === 0 ? '原生 (0 改动)' : `${hz}Hz` }}
+                      {{ hz === 0 ? t('appDetail.fpsNativeChip') : `${hz}Hz` }}
                     </button>
                   </div>
                 </div>
@@ -882,33 +895,33 @@ function formatRuntimeTime(ts: number): string {
                   <LeftToggleRow
                     :model-value="currentRoute.hdrSpoof"
                     :title="t('apps.swHdr')"
-                    badge="杜比视界/HDR10+"
-                    description="在 DisplayInfo 中补齐 Dolby Vision / HDR10 / HLG / HDR10+ 能力声明，用于解锁流媒体与游戏高画质"
+                    :badge="t('appDetail.hdrBadge')"
+                    :description="t('appDetail.swHdrDesc')"
                     @update:model-value="(v) => updateSwitch('hdrSpoof', v)"
                   />
 
                   <LeftToggleRow
                     :model-value="currentRoute.mountNs"
                     :disabled="!hasAnyVfsEnabled"
-                    title="本应用使用命名空间挂载 (MountNS)"
-                    badge="活体 RAM"
-                    description="挂载成功后自动关闭传统文件 I/O PLT Hook，并支持内存与核心频率后台无截断活体波动"
+                    :title="t('appDetail.swMountNsTitle')"
+                    :badge="t('appDetail.swMountNsBadge')"
+                    :description="t('appDetail.swMountNsDesc')"
                     @update:model-value="(v) => updateSwitch('mountNs', v)"
                   />
 
                   <LeftToggleRow
                     :model-value="currentRoute.probe"
                     :title="t('apps.swProbe')"
-                    description="记录属性查询、未映射属性与 Native 真实崩溃堆栈，排障完成后建议关闭"
+                    :description="t('appDetail.swProbeDesc')"
                     @update:model-value="(v) => updateSwitch('probe', v)"
                   />
 
                   <LeftToggleRow
                     :model-value="currentRoute.sdkSpoof"
                     :title="t('apps.swSdk')"
-                    badge="高风险"
+                    :badge="t('appDetail.highRiskBadge')"
                     danger
-                    description="强制覆写 Build.VERSION.SDK_INT / RELEASE，跨大版本可能导致部分应用闪退"
+                    :description="t('appDetail.swSdkDesc')"
                     @update:model-value="(v) => updateSwitch('sdkSpoof', v)"
                   />
                 </div>
@@ -925,7 +938,7 @@ function formatRuntimeTime(ts: number): string {
               <div class="sec-title">
                 <SlidersHorizontal :size="15" class="accent-ico" />
                 <span>{{ t('apps.overridesTitle') }}</span>
-                <span v-if="hasOverrides" class="ovr-active-dot">已覆写</span>
+                <span v-if="hasOverrides" class="ovr-active-dot">{{ t('appDetail.overriddenDot') }}</span>
               </div>
               <component :is="showOverrides ? ChevronUp : ChevronDown" :size="17" class="chev-ico" />
             </button>
@@ -936,31 +949,39 @@ function formatRuntimeTime(ts: number): string {
 
                 <div class="ovr-grid">
                   <label class="ovr-field">
-                    <span>独立 RAM (GB)</span>
+                    <span>{{ t('appDetail.overrideRamLabel') }}</span>
                     <input
                       v-model="overrideRamStr"
                       type="number"
                       min="1"
                       max="128"
                       class="liquid-input"
-                      :placeholder="selectedTpl ? `跟随模板 (${selectedTpl.RAM_GB}GB)` : '留空跟随模板'"
+                      :placeholder="
+                        selectedTpl
+                          ? t('appDetail.overrideRamFollowTpl', { ram: selectedTpl.RAM_GB })
+                          : t('appDetail.overrideFollowTplBlank')
+                      "
                     />
                   </label>
                   <label class="ovr-field">
-                    <span>独立 CPU 核数</span>
+                    <span>{{ t('appDetail.overrideCoresLabel') }}</span>
                     <input
                       v-model="overrideCoresStr"
                       type="number"
                       min="1"
                       max="32"
                       class="liquid-input"
-                      :placeholder="selectedTpl ? `跟随模板 (${selectedTpl.CPU_CORES}核)` : '留空跟随模板'"
+                      :placeholder="
+                        selectedTpl
+                          ? t('appDetail.overrideCoresFollowTpl', { cores: selectedTpl.CPU_CORES })
+                          : t('appDetail.overrideFollowTplBlank')
+                      "
                     />
                   </label>
                 </div>
 
                 <label class="ovr-field">
-                  <span>本应用追加自定义属性 (每行一条 key=value)</span>
+                  <span>{{ t('appDetail.overrideCustomPropsLabel') }}</span>
                   <textarea
                     v-model="overrideCustomProps"
                     rows="3"
@@ -997,7 +1018,7 @@ function formatRuntimeTime(ts: number): string {
               <div class="sheet-head">
                 <div>
                   <h3>{{ t('apps.propModeTitle') }}</h3>
-                  <p>三模式均同步 Java Build 反射；若底层受限将按 MountNS → COW → Hook 自动安全降级</p>
+                  <p>{{ t('appDetail.propModeSheetDesc') }}</p>
                 </div>
                 <button class="sheet-close tactile-press" @click="showPropModeModal = false">
                   <X :size="16" />
@@ -1041,8 +1062,8 @@ function formatRuntimeTime(ts: number): string {
             <div class="mode-sheet liquid-glass liquid-glass-elevated">
               <div class="sheet-head">
                 <div>
-                  <h3>GPU 伪装模式</h3>
-                  <p>两模式均严守应用层边界隔离，绝对不侵入系统 HWUI / WebView 与底层厂商 GPU 驱动</p>
+                  <h3>{{ t('appDetail.gpuModeSheetTitle') }}</h3>
+                  <p>{{ t('appDetail.gpuModeSheetDesc') }}</p>
                 </div>
                 <button class="sheet-close tactile-press" @click="showGpuModeModal = false">
                   <X :size="16" />

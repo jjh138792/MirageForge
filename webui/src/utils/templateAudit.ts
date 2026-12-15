@@ -2,6 +2,7 @@
 // Copyright (c) 2025-2026 jjh138792
 // MirageForge: https://github.com/jjh138792/MirageForge
 
+import { translate } from '../i18n';
 import type { DeviceTemplate } from '../store/types';
 
 export interface AuditIssue {
@@ -17,7 +18,7 @@ export function auditTemplateConsistency(tpl: DeviceTemplate): AuditIssue[] {
     issues.push({
       level: 'error',
       category: 'system',
-      message: '模板显示名称与手机型号 (MODEL) 不能为空',
+      message: translate('templateAudit.missingNameOrModel'),
     });
   }
 
@@ -46,13 +47,13 @@ export function auditTemplateConsistency(tpl: DeviceTemplate): AuditIssue[] {
     issues.push({
       level: 'warn',
       category: 'gpu',
-      message: '高通骁龙平台却配置了 ARM Mali / Immortalis GPU，建议对齐为 Adreno',
+      message: translate('templateAudit.qcomArmGpuMismatch'),
     });
   } else if (isMtkSoc && isAdrenoGpu) {
     issues.push({
       level: 'warn',
       category: 'gpu',
-      message: '联发科天玑平台却配置了高通 Adreno GPU，建议对齐为 Immortalis / Mali',
+      message: translate('templateAudit.mtkAdrenoGpuMismatch'),
     });
   }
 
@@ -76,7 +77,10 @@ export function auditTemplateConsistency(tpl: DeviceTemplate): AuditIssue[] {
       issues.push({
         level: 'warn',
         category: 'cpu',
-        message: `CPU_CORES (${tpl.CPU_CORES}) 与分簇核心总数 (${totalCores}) 不一致`,
+        message: translate('templateAudit.cpuCoresMismatch', {
+          cores: tpl.CPU_CORES,
+          clusterCores: totalCores,
+        }),
       });
     }
   }
@@ -87,14 +91,18 @@ export function auditTemplateConsistency(tpl: DeviceTemplate): AuditIssue[] {
       issues.push({
         level: 'warn',
         category: 'system',
-        message: `FINGERPRINT 中未包含当前 BUILD_ID (${tpl.BUILD_ID})，可能导致指纹校验穿帮`,
+        message: translate('templateAudit.fingerprintMissingBuildId', {
+          buildId: tpl.BUILD_ID,
+        }),
       });
     }
     if (tpl.RELEASE && !tpl.FINGERPRINT.includes(`:${tpl.RELEASE}/`)) {
       issues.push({
         level: 'warn',
         category: 'system',
-        message: `FINGERPRINT 中的 Android 版本与 RELEASE (${tpl.RELEASE}) 不一致`,
+        message: translate('templateAudit.fingerprintReleaseMismatch', {
+          release: tpl.RELEASE,
+        }),
       });
     }
   }
@@ -104,7 +112,9 @@ export function auditTemplateConsistency(tpl: DeviceTemplate): AuditIssue[] {
     issues.push({
       level: 'warn',
       category: 'memory',
-      message: `物理内存 (${tpl.RAM_GB}GB) 超出常规范围，建议设为 8 / 12 / 16 / 24`,
+      message: translate('templateAudit.ramOutOfRange', {
+        ram: tpl.RAM_GB,
+      }),
     });
   }
 

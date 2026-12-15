@@ -102,41 +102,43 @@ const refractionOptions: Array<{ key: RefractionLevel; labelKey: string }> = [
   { key: 'off', labelKey: 'settings.refractionOff' },
 ];
 
-const propModeOptions: Array<{ key: PropSpoofMode; label: string }> = [
-  { key: 'hook', label: '传统 Hook' },
-  { key: 'cow', label: '纯 COW' },
+const propModeOptions = computed<Array<{ key: PropSpoofMode; label: string }>>(() => [
+  { key: 'hook', label: t('settingsView.propModeHook') },
+  { key: 'cow', label: t('settingsView.propModeCow') },
   { key: 'mount_ns', label: 'MountNS' },
-];
+]);
 
-const gpuModeOptions: Array<{ key: GpuSpoofMode; label: string }> = [
-  { key: 'safe', label: '安全兼容' },
-  { key: 'full', label: '全量标识' },
-];
+const gpuModeOptions = computed<Array<{ key: GpuSpoofMode; label: string }>>(() => [
+  { key: 'safe', label: t('settingsView.gpuModeSafe') },
+  { key: 'full', label: t('settingsView.gpuModeFull') },
+]);
 
-const autoScopeOptions: Array<{ key: ProcessScope; label: string }> = [
-  { key: 'smart', label: '智能隔离' },
-  { key: 'main_only', label: '仅主进程' },
-  { key: 'all', label: '全进程' },
-];
+const autoScopeOptions = computed<Array<{ key: ProcessScope; label: string }>>(() => [
+  { key: 'smart', label: t('settingsView.scopeSmart') },
+  { key: 'main_only', label: t('settingsView.scopeMain') },
+  { key: 'all', label: t('settingsView.scopeAll') },
+]);
 
-const localeOptions: Array<{ key: LocaleCode; label: string }> = [
-  { key: 'zh-CN', label: '简体中文' },
-  { key: 'zh-TW', label: '繁體中文' },
-  { key: 'en-US', label: 'English' },
-];
+const localeOptions = computed<Array<{ key: LocaleCode; label: string }>>(() => [
+  { key: 'zh-CN', label: t('settingsView.localeZhCn') },
+  { key: 'zh-TW', label: t('settingsView.localeZhTw') },
+  { key: 'en-US', label: t('settingsView.localeEnUs') },
+]);
 
-const autoCapSwitches: Array<{
-  key: 'build' | 'gl' | 'cpu' | 'mem' | 'vfsNodes' | 'mountNs' | 'hdrSpoof';
-  label: string;
-}> = [
-  { key: 'build', label: '系统属性' },
+const autoCapSwitches = computed<
+  Array<{
+    key: 'build' | 'gl' | 'cpu' | 'mem' | 'vfsNodes' | 'mountNs' | 'hdrSpoof';
+    label: string;
+  }>
+>(() => [
+  { key: 'build', label: t('settingsView.capBuild') },
   { key: 'gl', label: 'GPU' },
   { key: 'cpu', label: 'CPU' },
-  { key: 'mem', label: '内存' },
-  { key: 'vfsNodes', label: '文件节点' },
+  { key: 'mem', label: t('settingsView.capMem') },
+  { key: 'vfsNodes', label: t('settingsView.capVfsNodes') },
   { key: 'mountNs', label: 'MountNS' },
   { key: 'hdrSpoof', label: 'HDR' },
-];
+]);
 
 function selectLocale(code: LocaleCode) {
   triggerHaptic('light');
@@ -207,7 +209,7 @@ function handleBackupFileSelect(e: Event) {
   const reader = new FileReader();
   reader.onload = (ev) => {
     restoreJsonText.value = String(ev.target?.result || '');
-    showToast(`已载入备份文件: ${file.name}`);
+    showToast(t('settingsView.backupFileLoaded', { name: file.name }));
   };
   reader.readAsText(file);
   target.value = '';
@@ -215,7 +217,7 @@ function handleBackupFileSelect(e: Event) {
 
 async function confirmBackupRestore() {
   if (!restoreJsonText.value.trim()) {
-    showToast('请先选择备份文件或粘贴备份 JSON 内容');
+    showToast(t('settingsView.restoreEmptyToast'));
     return;
   }
   restoreBusy.value = true;
@@ -468,7 +470,7 @@ onMounted(() => {
         </div>
 
         <div class="setting-block">
-          <div class="setting-label">自动托管属性引擎</div>
+          <div class="setting-label">{{ t('settingsView.autoPropModeLabel') }}</div>
           <div class="segmented-row">
             <button
               v-for="opt in propModeOptions"
@@ -483,7 +485,7 @@ onMounted(() => {
         </div>
 
         <div class="setting-block">
-          <div class="setting-label">自动托管 GPU 模式</div>
+          <div class="setting-label">{{ t('settingsView.autoGpuModeLabel') }}</div>
           <div class="segmented-row two-col">
             <button
               v-for="opt in gpuModeOptions"
@@ -498,7 +500,7 @@ onMounted(() => {
         </div>
 
         <div class="setting-block">
-          <div class="setting-label">自动托管进程隔离策略</div>
+          <div class="setting-label">{{ t('settingsView.autoScopeLabel') }}</div>
           <div class="segmented-row">
             <button
               v-for="opt in autoScopeOptions"
@@ -549,14 +551,16 @@ onMounted(() => {
               class="exclude-chip"
             >
               <span>{{ pkg }}</span>
-              <button class="exclude-del" @click="removeExcludePackage(pkg)" aria-label="移除">
+              <button
+                class="exclude-del"
+                :aria-label="t('settingsView.removeBtn')"
+                @click="removeExcludePackage(pkg)"
+              >
                 <X :size="11" />
               </button>
             </span>
           </div>
-          <p class="exclude-note">
-            已内置安全保护：KernelSU / APatch / Magisk / MMRL / KSUWebUI / LSPosed / Termux 始终自动跳过。
-          </p>
+          <p class="exclude-note">{{ t('settingsView.excludeSafetyNote') }}</p>
         </div>
       </template>
     </div>
@@ -565,7 +569,7 @@ onMounted(() => {
     <div class="settings-group liquid-glass" v-touch-glass>
       <div class="group-title">
         <Database :size="15" />
-        <span>数据备份与还原</span>
+        <span>{{ t('settingsView.secBackup') }}</span>
       </div>
 
       <div class="backup-grid">
@@ -574,8 +578,8 @@ onMounted(() => {
             <Download :size="16" />
           </div>
           <div class="row-copy">
-            <div class="row-title">导出全量备份</div>
-            <div class="row-desc">含全部模板、v4 路由与自动托管策略，保存至 Download</div>
+            <div class="row-title">{{ t('settingsView.backupExportTitle') }}</div>
+            <div class="row-desc">{{ t('settingsView.backupExportDesc') }}</div>
           </div>
         </button>
 
@@ -584,8 +588,8 @@ onMounted(() => {
             <Upload :size="16" />
           </div>
           <div class="row-copy">
-            <div class="row-title">导入 / 一键还原</div>
-            <div class="row-desc">支持合并导入或覆盖还原，自动编译并热重载守护中枢</div>
+            <div class="row-title">{{ t('settingsView.backupImportTitle') }}</div>
+            <div class="row-desc">{{ t('settingsView.backupImportDesc') }}</div>
           </div>
         </button>
       </div>
@@ -603,8 +607,8 @@ onMounted(() => {
           <ShieldCheck :size="16" />
         </div>
         <div class="row-copy">
-          <div class="row-title">内核红队自检台</div>
-          <div class="row-desc">实时核验目标进程 maps 零驻留、smaps 属性脏页、mountinfo 与宿主 0 污染</div>
+          <div class="row-title">{{ t('settingsView.auditEntryTitle') }}</div>
+          <div class="row-desc">{{ t('settingsView.auditEntryDesc') }}</div>
         </div>
         <ChevronRight :size="16" class="row-arrow" />
       </button>
@@ -667,7 +671,7 @@ onMounted(() => {
         <div v-if="showRestoreModal" class="modal-overlay" @click.self="showRestoreModal = false">
           <div class="restore-dialog liquid-glass liquid-glass-elevated">
             <div class="dlg-head">
-              <h3>导入 / 一键还原配置</h3>
+              <h3>{{ t('settingsView.restoreModalTitle') }}</h3>
               <button class="icon-close tactile-press" @click="showRestoreModal = false">
                 <X :size="16" />
               </button>
@@ -679,22 +683,22 @@ onMounted(() => {
                 :class="{ active: restoreMode === 'merge' }"
                 @click="restoreMode = 'merge'"
               >
-                合并导入 (推荐)
+                {{ t('settingsView.restoreModeMerge') }}
               </button>
               <button
                 class="seg-btn tactile-press"
                 :class="{ active: restoreMode === 'replace' }"
                 @click="restoreMode = 'replace'"
               >
-                覆盖还原 (清空重建)
+                {{ t('settingsView.restoreModeReplace') }}
               </button>
             </div>
 
             <p class="restore-hint">
               {{
                 restoreMode === 'merge'
-                  ? '保留现有未冲突的模板与应用路由，仅新增或更新备份包中的项。'
-                  : '清空当前全部模板与路由后完整恢复为备份包状态，请谨慎操作。'
+                  ? t('settingsView.restoreHintMerge')
+                  : t('settingsView.restoreHintReplace')
               }}
             </p>
 
@@ -707,24 +711,32 @@ onMounted(() => {
             />
             <button class="drop-btn tactile-press" @click="backupFileInputRef?.click()">
               <FileUp :size="16" />
-              <span>从本地选择 MirageForge_Backup_*.json 文件</span>
+              <span>{{ t('settingsView.restoreSelectFileBtn') }}</span>
             </button>
 
             <textarea
               v-model="restoreJsonText"
               rows="6"
               class="liquid-textarea mono-area"
-              placeholder="或直接粘贴备份 JSON 内容..."
+              :placeholder="t('settingsView.restoreJsonPlaceholder')"
             ></textarea>
 
             <div class="dlg-actions">
-              <button class="btn-liquid-ghost tactile-press" @click="showRestoreModal = false">取消</button>
+              <button class="btn-liquid-ghost tactile-press" @click="showRestoreModal = false">
+                {{ t('settingsView.cancelBtn') }}
+              </button>
               <button
                 class="btn-liquid tactile-press"
                 :disabled="restoreBusy"
                 @click="confirmBackupRestore"
               >
-                {{ restoreBusy ? '正在还原...' : restoreMode === 'replace' ? '确认覆盖还原' : '确认合并导入' }}
+                {{
+                  restoreBusy
+                    ? t('settingsView.restoringBtn')
+                    : restoreMode === 'replace'
+                    ? t('settingsView.confirmReplaceBtn')
+                    : t('settingsView.confirmMergeBtn')
+                }}
               </button>
             </div>
           </div>

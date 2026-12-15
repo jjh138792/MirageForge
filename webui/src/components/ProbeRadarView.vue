@@ -97,6 +97,12 @@ const batchSelected = ref<Record<string, boolean>>({});
 const captureTarget = ref<{ pkg: string; key: string; val: string } | null>(null);
 const batchDialog = ref<{ pkg: string; items: Array<{ key: string; val: string }> } | null>(null);
 
+function getStageLabel(st: FlightStageSummary): string {
+  const key = `probeRadar.stage_${st.phase}`;
+  const translated = t(key);
+  return translated !== key ? translated : st.label;
+}
+
 const filteredSessions = computed(() => {
   const q = filterQuery.value.trim().toLowerCase();
   return flightSessions.value.filter((s) => {
@@ -146,12 +152,12 @@ function buildMockSessions(): FlightSession[] {
       hasWarnings: false,
       hasErrors: false,
       stages: [
-        { phase: '1_config', label: '配置装载', status: 'ok', result: 'UDS_HIT', errno: 0, dtMs: 2, target: 'NX789J', detail: 'ver=1.4.0 gpu=Adreno (TM) 830(safe) ram=24GB prop=mount_ns vfs_ns=1 probe=1' },
-        { phase: '2_prop_engine', label: '属性引擎', status: 'ok', result: 'ACTIVE', errno: 0, dtMs: 5, target: 'mount_ns->mount_ns', detail: 'verified=114 inserted=32 prop_mode=tmpfs-xattr prop_vmas=13/13' },
-        { phase: '3_vfs_mountns', label: 'VFS 挂载', status: 'ok', result: 'MOUNTED', errno: 0, dtMs: 11, target: '/proc+/sys', detail: 'mounted=68/68 live=4 post_vfs_mode=tmpfs-xattr verified=68/68' },
-        { phase: '4_got_plt', label: 'GOT/PLT', status: 'ok', result: 'ACTIVE', errno: 0, dtMs: 13, target: 'elf_boundary', detail: 'plt_segs=18 got_libs=2 file_io_plt=0 gpu_mode=safe' },
-        { phase: '5_java_binder', label: 'Java/Binder', status: 'ok', result: 'APPLIED', errno: 0, dtMs: 14, target: 'Build/GLES/Binder', detail: 'build_fields=24 gles_jni=1 binder_mem=1 display=1' },
-        { phase: '6_verdict', label: '驻留裁决', status: 'info', result: 'RESIDENT', errno: 0, dtMs: 14, target: 'flar2.devcheck', detail: 'total_ms=14 blockers=GL_HOOK,BINDER_MEM,PROBE' },
+        { phase: '1_config', label: t('probeRadar.stage_1_config'), status: 'ok', result: 'UDS_HIT', errno: 0, dtMs: 2, target: 'NX789J', detail: 'ver=1.5.0 gpu=Adreno (TM) 830(safe) ram=24GB prop=mount_ns vfs_ns=1 probe=1' },
+        { phase: '2_prop_engine', label: t('probeRadar.stage_2_prop_engine'), status: 'ok', result: 'ACTIVE', errno: 0, dtMs: 5, target: 'mount_ns->mount_ns', detail: 'verified=114 inserted=32 prop_mode=tmpfs-xattr prop_vmas=13/13' },
+        { phase: '3_vfs_mountns', label: t('probeRadar.stage_3_vfs_mountns'), status: 'ok', result: 'MOUNTED', errno: 0, dtMs: 11, target: '/proc+/sys', detail: 'mounted=4/4 cpu_dir=8c/2p+bus live=3 post_vfs_mode=tmpfs-xattr verified=4/4' },
+        { phase: '4_got_plt', label: t('probeRadar.stage_4_got_plt'), status: 'ok', result: 'ACTIVE', errno: 0, dtMs: 13, target: 'elf_boundary', detail: 'plt_segs=18 got_libs=2 file_io_plt=0 gpu_mode=safe' },
+        { phase: '5_java_binder', label: t('probeRadar.stage_5_java_binder'), status: 'ok', result: 'APPLIED', errno: 0, dtMs: 14, target: 'Build/GLES/Binder', detail: 'build_fields=24 gles_jni=1 binder_mem=1 display=1' },
+        { phase: '6_verdict', label: t('probeRadar.stage_6_verdict'), status: 'info', result: 'RESIDENT', errno: 0, dtMs: 14, target: 'flar2.devcheck', detail: 'total_ms=14 blockers=GL_HOOK,BINDER_MEM,PROBE' },
       ],
       warnings: [],
       unmappedHigh: [
@@ -267,7 +273,7 @@ function selectAllHighForSession(s: FlightSession) {
 function openBatchCaptureDialog(s: FlightSession) {
   const chosen = getSelectedItemsForSession(s);
   if (chosen.length === 0) {
-    showToast('请先勾选至少一条未映射属性');
+    showToast(t('probeRadar.toastSelectOneUnmapped'));
     return;
   }
   triggerHaptic('medium');
@@ -284,7 +290,7 @@ async function confirmBatchCapture() {
   if (!batchDialog.value) return;
   const pkg = batchDialog.value.pkg;
   if (!/^[a-zA-Z0-9._-]+$/.test(pkg)) {
-    showToast('非法包名');
+    showToast(t('probeRadar.toastInvalidPkg'));
     return;
   }
   const validItems = batchDialog.value.items
@@ -292,7 +298,7 @@ async function confirmBatchCapture() {
     .filter((it) => it.key && it.val);
 
   if (validItems.length === 0) {
-    showToast('请填写有效的伪装值');
+    showToast(t('probeRadar.toastInvalidVal'));
     return;
   }
 
@@ -300,12 +306,12 @@ async function confirmBatchCapture() {
   const res = await execRootShell(`printf '%s' '${payload}' | "${CLI_BIN}" probe capture-batch "${pkg}"`);
   if (res.errno === 0) {
     triggerHaptic('success');
-    showToast(`已批量写入 ${validItems.length} 条属性并重编译`);
+    showToast(t('probeRadar.toastBatchCaptured', { count: validItems.length }));
     batchDialog.value = null;
     batchSelected.value = {};
     await handleRefresh();
   } else {
-    showToast('批量捕获失败，请确认应用已绑定模板');
+    showToast(t('probeRadar.toastBatchFailed'));
   }
 }
 
@@ -328,14 +334,14 @@ async function handleClearFlightOnly() {
   await execRootShell(`"${CLI_BIN}" daemon clear-logs`);
   batchSelected.value = {};
   await fetchFlightSessions();
-  showToast('已清空飞行记录仪会话');
+  showToast(t('probeRadar.toastClearedFlight'));
 }
 
 async function handleClearCrashesOnly() {
   triggerHaptic('medium');
   await execRootShell(`"${CLI_BIN}" probe clear-crashes`);
   await handleRefresh();
-  showToast('已仅清空崩溃日志');
+  showToast(t('probeRadar.toastClearedCrashes'));
 }
 
 async function handleClearProbe() {
@@ -343,14 +349,14 @@ async function handleClearProbe() {
   await execRootShell(`"${CLI_BIN}" probe clear`);
   batchSelected.value = {};
   await handleRefresh();
-  showToast('已清空全部飞行记录、探针与崩溃日志');
+  showToast(t('probeRadar.toastClearedAll'));
 }
 
 async function handleClearTelemetry() {
   triggerHaptic('medium');
   await execRootShell(`"${CLI_BIN}" probe clear-telemetry`);
   await handleRefresh();
-  showToast('已清空注入遥测');
+  showToast(t('probeRadar.toastClearedTelemetry'));
 }
 
 function openCaptureDialog(pkg: string, key: string, currentVal: string) {
@@ -380,12 +386,12 @@ onMounted(() => {
     <!-- 顶部一键导出排障诊断包条 -->
     <div class="diag-banner liquid-glass" v-touch-glass>
       <div class="diag-copy">
-        <div class="diag-title">一键排障诊断包</div>
-        <div class="diag-sub">打包设备环境、路由配置、6 阶段飞行记录与崩溃堆栈至 Download 目录</div>
+        <div class="diag-title">{{ t('probeRadar.diagTitle') }}</div>
+        <div class="diag-sub">{{ t('probeRadar.diagSub') }}</div>
       </div>
       <button class="btn-liquid tactile-press" @click="exportDiagnosticBundleViaCli()">
         <FileArchive :size="14" />
-        <span>导出</span>
+        <span>{{ t('probeRadar.exportBtn') }}</span>
       </button>
     </div>
 
@@ -397,7 +403,7 @@ onMounted(() => {
         @click="activeTab = 'flight'; triggerHaptic('light')"
       >
         <Layers :size="14" />
-        <span>飞行管线</span>
+        <span>{{ t('probeRadar.tabFlight') }}</span>
         <span class="tab-pill">{{ flightSessions.length }}</span>
       </button>
       <button
@@ -406,7 +412,7 @@ onMounted(() => {
         @click="activeTab = 'crash'; triggerHaptic('light')"
       >
         <AlertTriangle :size="14" :class="{ 'text-danger': mirageStore.crashEvents.length > 0 }" />
-        <span>崩溃与遥测</span>
+        <span>{{ t('probeRadar.tabCrash') }}</span>
         <span v-if="mirageStore.crashEvents.length > 0" class="tab-pill danger">
           {{ mirageStore.crashEvents.length }}
         </span>
@@ -417,7 +423,7 @@ onMounted(() => {
         @click="activeTab = 'raw'; triggerHaptic('light')"
       >
         <Activity :size="14" />
-        <span>经典探针流</span>
+        <span>{{ t('probeRadar.tabRaw') }}</span>
       </button>
     </div>
 
@@ -427,8 +433,8 @@ onMounted(() => {
     <div v-if="activeTab === 'flight'" class="probe-card liquid-glass" v-touch-glass>
       <div class="card-head">
         <div>
-          <h2>飞行记录仪 · 6 阶段因果账本</h2>
-          <p class="radar-desc">每次冷启动自动记录配置、属性、MountNS、GOT/PLT、Java 与驻留裁决</p>
+          <h2>{{ t('probeRadar.flightTitle') }}</h2>
+          <p class="radar-desc">{{ t('probeRadar.flightDesc') }}</p>
         </div>
       </div>
 
@@ -437,7 +443,7 @@ onMounted(() => {
           v-model="filterQuery"
           type="text"
           class="liquid-input"
-          placeholder="搜索包名、会话 ID、属性名或降级原因..."
+          :placeholder="t('probeRadar.flightSearchPh')"
         />
         <div class="toolbar-btns">
           <button
@@ -445,19 +451,27 @@ onMounted(() => {
             :class="{ 'active-unmapped': warnOnly }"
             @click="warnOnly = !warnOnly; triggerHaptic('light')"
           >
-            仅告警
+            {{ t('probeRadar.warnOnlyBtn') }}
           </button>
-          <button class="btn-liquid-danger tactile-press" @click="handleClearFlightOnly" title="清空飞行记录">
+          <button
+            class="btn-liquid-danger tactile-press"
+            :title="t('probeRadar.clearFlightTitle')"
+            @click="handleClearFlightOnly"
+          >
             <Trash2 :size="14" />
           </button>
-          <button class="btn-liquid tactile-press" @click="handleRefresh" title="刷新">
+          <button
+            class="btn-liquid tactile-press"
+            :title="t('apps.refreshBtn')"
+            @click="handleRefresh"
+          >
             <RefreshCw :size="14" :class="{ spinning: loadingSessions }" />
           </button>
         </div>
       </div>
 
       <div v-if="filteredSessions.length === 0" class="empty-box">
-        暂无飞行记录仪会话。冷启动任意已配置伪装的应用后点击刷新即可查看完整 6 阶段因果链。
+        {{ t('probeRadar.flightEmpty') }}
       </div>
 
       <div v-else class="session-list">
@@ -481,10 +495,10 @@ onMounted(() => {
                 <span class="meta-chip"><Clock :size="11" /> +{{ s.totalMs }}ms</span>
                 <span class="meta-chip" :class="s.zeroResidence ? 'chip-ok' : 'chip-info'">
                   <ShieldCheck :size="11" />
-                  {{ s.zeroResidence ? '零驻留卸载' : '驻留运行' }}
+                  {{ s.zeroResidence ? t('apps.runtimeZeroRes') : t('probeRadar.residentRunning') }}
                 </span>
                 <span v-if="s.noiseCount > 0" class="meta-chip chip-muted">
-                  已折叠 {{ s.noiseCount }} 条噪音
+                  {{ t('probeRadar.noiseFolded', { count: s.noiseCount }) }}
                 </span>
                 <span class="time-stamp">{{ formatTimeShort(s.startedAt) }}</span>
               </div>
@@ -508,7 +522,7 @@ onMounted(() => {
               @click="selectStage(s.sid, stIdx)"
             >
               <span class="stage-dot" />
-              <span class="stage-name">{{ st.label }}</span>
+              <span class="stage-name">{{ getStageLabel(st) }}</span>
               <span class="stage-res">{{ st.result }}</span>
             </button>
           </div>
@@ -519,7 +533,7 @@ onMounted(() => {
             <div v-if="getActiveStage(s)" class="stage-detail-box" :class="`st-box-${getActiveStage(s)!.status}`">
               <div class="stage-detail-top">
                 <span class="stage-detail-title">
-                  {{ getActiveStage(s)!.phase }} · {{ getActiveStage(s)!.label }}
+                  {{ getActiveStage(s)!.phase }} · {{ getStageLabel(getActiveStage(s)!) }}
                 </span>
                 <div class="stage-detail-badges">
                   <span class="badge-tag">{{ getActiveStage(s)!.result }}</span>
@@ -531,10 +545,10 @@ onMounted(() => {
               </div>
               <div class="stage-detail-line">
                 <span class="detail-target">{{ getActiveStage(s)!.target }}</span>
-                <span class="detail-text">{{ getActiveStage(s)!.detail || '(无额外诊断信息)' }}</span>
+                <span class="detail-text">{{ getActiveStage(s)!.detail || t('probeRadar.noExtraDetail') }}</span>
               </div>
               <div v-if="s.blockers.length > 0 && getActiveStage(s)!.phase === '6_verdict'" class="blockers-row">
-                <span class="blocker-label">驻留阻断项:</span>
+                <span class="blocker-label">{{ t('probeRadar.blockersLabel') }}</span>
                 <span v-for="blk in s.blockers" :key="blk" class="blocker-chip">{{ blk }}</span>
               </div>
             </div>
@@ -546,35 +560,35 @@ onMounted(() => {
                 :class="{ active: getInnerTab(s.sid) === 'warnings' }"
                 @click="setInnerTab(s.sid, 'warnings')"
               >
-                告警/降级 ({{ s.warnings.length }})
+                {{ t('probeRadar.innerTabWarnings', { count: s.warnings.length }) }}
               </button>
               <button
                 class="inner-tab"
                 :class="{ active: getInnerTab(s.sid) === 'high' }"
                 @click="setInnerTab(s.sid, 'high')"
               >
-                高价值未映射 ({{ s.unmappedHigh.length }})
+                {{ t('probeRadar.innerTabHigh', { count: s.unmappedHigh.length }) }}
               </button>
               <button
                 class="inner-tab"
                 :class="{ active: getInnerTab(s.sid) === 'other' }"
                 @click="setInnerTab(s.sid, 'other')"
               >
-                其他未映射 ({{ s.unmappedOther.length }})
+                {{ t('probeRadar.innerTabOther', { count: s.unmappedOther.length }) }}
               </button>
               <button
                 class="inner-tab"
                 :class="{ active: getInnerTab(s.sid) === 'runtime' }"
                 @click="setInnerTab(s.sid, 'runtime')"
               >
-                运行时 ({{ s.runtimeEvents.length }})
+                {{ t('probeRadar.innerTabRuntime', { count: s.runtimeEvents.length }) }}
               </button>
             </div>
 
             <!-- 1) 告警与降级 -->
             <div v-if="getInnerTab(s.sid) === 'warnings'" class="inner-list">
               <div v-if="s.warnings.length === 0" class="mini-empty">
-                本次启动 0 告警、0 降级，全部按预期执行。
+                {{ t('probeRadar.warningsEmpty') }}
               </div>
               <div v-for="(ev, i) in s.warnings" :key="i" class="event-item warn-item">
                 <div class="event-top">
@@ -597,7 +611,7 @@ onMounted(() => {
             <div v-else-if="getInnerTab(s.sid) === 'high'" class="inner-list">
               <div v-if="s.unmappedHigh.length > 0" class="batch-bar">
                 <button class="btn-liquid-ghost mini-btn tactile-press" @click="selectAllHighForSession(s)">
-                  全选/取消高价值项
+                  {{ t('probeRadar.toggleAllHighBtn') }}
                 </button>
                 <button
                   class="btn-liquid mini-btn tactile-press"
@@ -605,11 +619,11 @@ onMounted(() => {
                   @click="openBatchCaptureDialog(s)"
                 >
                   <PlusCircle :size="12" />
-                  <span>批量入库 ({{ getSelectedItemsForSession(s).length }})</span>
+                  <span>{{ t('probeRadar.batchCaptureCount', { count: getSelectedItemsForSession(s).length }) }}</span>
                 </button>
               </div>
               <div v-if="s.unmappedHigh.length === 0" class="mini-empty">
-                未发现高价值硬件属性遗漏（需开启该应用的探针开关才采集运行时读取）。
+                {{ t('probeRadar.highEmpty') }}
               </div>
               <div v-for="(ev, i) in s.unmappedHigh" :key="i" class="event-item high-item">
                 <div class="event-top">
@@ -629,7 +643,7 @@ onMounted(() => {
                     @click="openCaptureDialog(s.pkg, ev.target, ev.detail)"
                   >
                     <PlusCircle :size="12" />
-                    <span>捕获</span>
+                    <span>{{ t('probeRadar.captureShortBtn') }}</span>
                   </button>
                 </div>
                 <div v-if="ev.stack" class="stack-box">↳ {{ ev.stack }}</div>
@@ -639,14 +653,16 @@ onMounted(() => {
             <!-- 3) 其他未映射属性 -->
             <div v-else-if="getInnerTab(s.sid) === 'other'" class="inner-list">
               <div v-if="s.unmappedOther.length > 0 && getSelectedItemsForSession(s).length > 0" class="batch-bar">
-                <span class="val-text no-ml">已选 {{ getSelectedItemsForSession(s).length }} 项</span>
+                <span class="val-text no-ml">
+                  {{ t('probeRadar.selectedCount', { count: getSelectedItemsForSession(s).length }) }}
+                </span>
                 <button class="btn-liquid mini-btn tactile-press" @click="openBatchCaptureDialog(s)">
                   <PlusCircle :size="12" />
-                  <span>批量入库</span>
+                  <span>{{ t('probeRadar.batchCaptureShort') }}</span>
                 </button>
               </div>
               <div v-if="s.unmappedOther.length === 0" class="mini-empty">
-                暂无其他未映射属性（已自动折叠 {{ s.noiseCount }} 条常规框架属性噪音）。
+                {{ t('probeRadar.otherEmpty', { count: s.noiseCount }) }}
               </div>
               <div v-for="(ev, i) in s.unmappedOther" :key="i" class="event-item">
                 <div class="event-top">
@@ -666,7 +682,7 @@ onMounted(() => {
                     @click="openCaptureDialog(s.pkg, ev.target, ev.detail)"
                   >
                     <PlusCircle :size="12" />
-                    <span>捕获</span>
+                    <span>{{ t('probeRadar.captureShortBtn') }}</span>
                   </button>
                 </div>
                 <div v-if="ev.stack" class="stack-box">↳ {{ ev.stack }}</div>
@@ -676,7 +692,7 @@ onMounted(() => {
             <!-- 4) 运行时命中明细 -->
             <div v-else class="inner-list">
               <div v-if="s.runtimeEvents.length === 0" class="mini-empty">
-                暂无运行时探针命中（关闭探针时仅记录上方 6 阶段账本以保持零开销）。
+                {{ t('probeRadar.runtimeEmpty') }}
               </div>
               <div v-for="(ev, i) in s.runtimeEvents" :key="i" class="event-item">
                 <div class="event-top">
@@ -708,7 +724,7 @@ onMounted(() => {
           </div>
           <button class="btn-liquid-danger tactile-press" @click="handleClearCrashesOnly">
             <Trash2 :size="13" />
-            <span>清空崩溃</span>
+            <span>{{ t('probeRadar.clearCrashBtn') }}</span>
           </button>
         </div>
 
@@ -799,7 +815,7 @@ onMounted(() => {
       </div>
 
       <div v-if="mirageStore.probeEvents.length === 0" class="empty-box">
-        暂无匹配的探针记录。请先在「应用」编辑页的「高阶选项」中开启「探针与调用栈（trace）」并运行应用。
+        {{ t('probeRadar.rawEmpty') }}
       </div>
       <div v-else class="event-scroll">
         <div v-for="(ev, idx) in mirageStore.probeEvents" :key="idx" class="event-item">
@@ -832,13 +848,21 @@ onMounted(() => {
     <Transition name="view-morph">
       <div v-if="captureTarget" class="modal-overlay" @click.self="captureTarget = null">
         <div class="capture-dialog liquid-glass liquid-glass-elevated">
-          <h3>捕获未映射属性入库</h3>
-          <p class="cap-sub">目标应用: <b>{{ captureTarget.pkg }}</b></p>
-          <p class="cap-sub">属性键名: <code>{{ captureTarget.key }}</code></p>
-          <input v-model="captureTarget.val" class="liquid-input" placeholder="输入伪装值..." />
+          <h3>{{ t('probeRadar.captureModalTitle') }}</h3>
+          <p class="cap-sub">{{ t('probeRadar.targetAppLabel') }} <b>{{ captureTarget.pkg }}</b></p>
+          <p class="cap-sub">{{ t('probeRadar.propKeyLabel') }} <code>{{ captureTarget.key }}</code></p>
+          <input
+            v-model="captureTarget.val"
+            class="liquid-input"
+            :placeholder="t('probeRadar.spoofValPh')"
+          />
           <div class="cap-actions">
-            <button class="btn-liquid-ghost tactile-press" @click="captureTarget = null">取消</button>
-            <button class="btn-liquid tactile-press" @click="confirmCapture">写入模板并重编译</button>
+            <button class="btn-liquid-ghost tactile-press" @click="captureTarget = null">
+              {{ t('templates.cancelBtn') }}
+            </button>
+            <button class="btn-liquid tactile-press" @click="confirmCapture">
+              {{ t('probeRadar.writeAndCompileBtn') }}
+            </button>
           </div>
         </div>
       </div>
@@ -848,17 +872,27 @@ onMounted(() => {
     <Transition name="view-morph">
       <div v-if="batchDialog" class="modal-overlay" @click.self="batchDialog = null">
         <div class="capture-dialog batch-dialog liquid-glass liquid-glass-elevated">
-          <h3>批量捕获未映射属性入库</h3>
-          <p class="cap-sub">目标应用: <b>{{ batchDialog.pkg }}</b>（共 {{ batchDialog.items.length }} 项）</p>
+          <h3>{{ t('probeRadar.batchModalTitle') }}</h3>
+          <p class="cap-sub">
+            {{ t('probeRadar.batchModalSub', { pkg: batchDialog.pkg, count: batchDialog.items.length }) }}
+          </p>
           <div class="batch-edit-scroll">
             <div v-for="(it, idx) in batchDialog.items" :key="it.key" class="batch-edit-row">
               <code class="batch-key">{{ it.key }}</code>
-              <input v-model="batchDialog.items[idx].val" class="liquid-input" placeholder="伪装值..." />
+              <input
+                v-model="batchDialog.items[idx].val"
+                class="liquid-input"
+                :placeholder="t('probeRadar.spoofValShortPh')"
+              />
             </div>
           </div>
           <div class="cap-actions">
-            <button class="btn-liquid-ghost tactile-press" @click="batchDialog = null">取消</button>
-            <button class="btn-liquid tactile-press" @click="confirmBatchCapture">全部写入模板并重编译</button>
+            <button class="btn-liquid-ghost tactile-press" @click="batchDialog = null">
+              {{ t('templates.cancelBtn') }}
+            </button>
+            <button class="btn-liquid tactile-press" @click="confirmBatchCapture">
+              {{ t('probeRadar.writeAllCompileBtn') }}
+            </button>
           </div>
         </div>
       </div>

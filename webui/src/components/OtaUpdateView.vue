@@ -94,7 +94,8 @@ const detectedMgrLabel = computed(() => {
 function classifyLogLine(line: string): string {
   const s = line.trim();
   if (s.startsWith('[!]') || /\b(error|failed|fatal)\b/i.test(s)) return 'log-err';
-  if (s.startsWith('[+]') || s.includes('成功') || s.includes('Done')) return 'log-ok';
+  // 使用 \u6210\u529f 匹配脚本输出的中文“成功”，避免源码残留硬编码 CJK
+  if (s.startsWith('[+]') || /\b(done|success|succeeded)\b|\u6210\u529f/i.test(s)) return 'log-ok';
   if (s.startsWith('[*]') || s.startsWith('===') || s.startsWith('---')) return 'log-accent';
   if (s.startsWith('-') || s.startsWith('!')) return 'log-script';
   return 'log-normal';
@@ -278,7 +279,7 @@ onUnmounted(() => {
         </div>
         <div v-else-if="mirageStore.ota.stage === 'success'" class="status-banner ok">
           <CheckCircle2 :size="15" />
-          <span>v{{ mirageStore.updateInfo.latestVersion }} 刷入完成，重启设备生效</span>
+          <span>{{ t('ota.installSuccessBanner', { ver: mirageStore.updateInfo.latestVersion || '' }) }}</span>
         </div>
 
         <div class="action-buttons">

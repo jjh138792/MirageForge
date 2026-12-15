@@ -103,18 +103,18 @@ function getRouteSummaryBadges(pkg: string): string[] {
   const tags: string[] = [];
   if (r.build) {
     const modeTxt = r.propMode === 'mount_ns' ? 'MountNS' : r.propMode === 'cow' ? 'COW' : 'Hook';
-    tags.push(`属性·${modeTxt}`);
+    tags.push(t('appsView.badgeProp', { mode: modeTxt }));
   }
   if (r.cpu) tags.push('CPU');
-  if (r.gl) tags.push(r.gpuMode === 'full' ? 'GPU·全量' : 'GPU·安全');
-  if (r.mem) tags.push('内存');
-  if (r.vfsNodes) tags.push(r.mountNs ? 'MountNS节点' : '节点');
+  if (r.gl) tags.push(r.gpuMode === 'full' ? t('appsView.badgeGpuFull') : t('appsView.badgeGpuSafe'));
+  if (r.mem) tags.push(t('appsView.badgeMem'));
+  if (r.vfsNodes) tags.push(r.mountNs ? t('appsView.badgeNodesMountNs') : t('appsView.badgeNodes'));
   if (r.hdrSpoof) tags.push('HDR');
   if (r.refreshRate >= 90) tags.push(`${r.refreshRate}Hz`);
-  if (r.processScope === 'main_only') tags.push('仅主进程');
-  else if (r.processScope === 'all') tags.push('全进程');
-  else if (r.processScope === 'custom') tags.push('自定义进程');
-  if (!isAppOverridesEmpty(r.overrides)) tags.push('局部覆写');
+  if (r.processScope === 'main_only') tags.push(t('appsView.badgeScopeMain'));
+  else if (r.processScope === 'all') tags.push(t('appsView.badgeScopeAll'));
+  else if (r.processScope === 'custom') tags.push(t('appsView.badgeScopeCustom'));
+  if (!isAppOverridesEmpty(r.overrides)) tags.push(t('appsView.badgeOverrides'));
   if (r.probe) tags.push('Trace');
   return tags;
 }
@@ -132,7 +132,7 @@ function getRuntimeSummary(pkg: string): { text: string; zeroRes: boolean; degra
     parts.push(`VFS ${st.vfsMounted}/${st.vfsRequested}`);
   }
   if (st.liveNodes > 0) {
-    parts.push(`活体${st.liveNodes}`);
+    parts.push(t('appsView.rtLiveShort', { count: st.liveNodes }));
   }
   if (parts.length === 0) return null;
   const degraded = Boolean(st.propReq && st.propReq !== 'off' && st.propReq !== st.propEff);
@@ -188,11 +188,11 @@ function openAuditForPkg(pkg = '') {
 
 function openBatchBindModal() {
   if (selectedPkgs.value.length === 0) {
-    showToast('请先勾选至少一款应用');
+    showToast(t('appsView.toastSelectAppFirst'));
     return;
   }
   if (templateList.value.length === 0) {
-    showToast('请先在「模板」页保留至少 1 套模板');
+    showToast(t('appsView.toastNeedOneTemplate'));
     return;
   }
   batchTplId.value = templateList.value[0].id;
@@ -230,17 +230,17 @@ async function confirmBatchBindTemplate() {
   batchBusy.value = false;
   showBatchTplModal.value = false;
   triggerHaptic('success');
-  showToast(`已为 ${cnt} 款应用批量绑定模板`);
+  showToast(t('appsView.toastBatchBound', { count: cnt }));
 }
 
 function openBatchPolicyModal() {
   if (selectedPkgs.value.length === 0) {
-    showToast('请先勾选至少一款已配置伪装的应用');
+    showToast(t('appsView.toastSelectConfiguredFirst'));
     return;
   }
   const configuredCount = selectedPkgs.value.filter((p) => Boolean(mirageStore.appRoutes[p])).length;
   if (configuredCount === 0) {
-    showToast('选中的应用尚未绑定模板，请先执行「绑模板」');
+    showToast(t('appsView.toastSelectedUnbound'));
     return;
   }
   batchPropMode.value = 'keep';
@@ -260,7 +260,7 @@ async function confirmBatchPolicy() {
     batchMountNs.value === 'keep' &&
     batchProcessScope.value === 'keep'
   ) {
-    showToast('请至少修改 1 项底层策略');
+    showToast(t('appsView.toastPickOnePolicy'));
     return;
   }
 
@@ -294,12 +294,12 @@ async function confirmBatchPolicy() {
   batchBusy.value = false;
   showBatchPolicyModal.value = false;
   triggerHaptic('success');
-  showToast(`已将底层策略批量同步至 ${cnt} 款应用`);
+  showToast(t('appsView.toastBatchPolicySynced', { count: cnt }));
 }
 
 async function handleBatchRestart() {
   if (selectedPkgs.value.length === 0) {
-    showToast('请先勾选至少一款应用');
+    showToast(t('appsView.toastSelectAppFirst'));
     return;
   }
   batchBusy.value = true;
@@ -310,14 +310,14 @@ async function handleBatchRestart() {
 async function handleBatchRestoreNative() {
   const targets = selectedPkgs.value.filter((p) => Boolean(mirageStore.appRoutes[p]));
   if (targets.length === 0) {
-    showToast('选中的应用均已处于原生模式');
+    showToast(t('appsView.toastAllAlreadyNative'));
     return;
   }
   batchBusy.value = true;
   const cnt = await batchRemoveRoutesViaCli(targets, settingsStore.autoRestartOnSave);
   batchBusy.value = false;
   triggerHaptic('medium');
-  showToast(`已恢复 ${cnt} 款应用为原生 0 改动`);
+  showToast(t('appsView.toastBatchRestoredNative', { count: cnt }));
 }
 
 async function toggleSystemApps() {
@@ -337,7 +337,7 @@ async function toggleSystemApps() {
       <div class="header-right-pills">
         <button class="audit-entry-btn tactile-press" @click="openAuditForPkg('')">
           <ShieldCheck :size="13" />
-          <span>红队体检</span>
+          <span>{{ t('appsView.redTeamAuditBtn') }}</span>
         </button>
         <span class="active-badge">
           <span>{{ t('app.activeBadge', { count: activeCount }) }}</span>
@@ -385,7 +385,7 @@ async function toggleSystemApps() {
           @click="toggleBatchMode"
         >
           <Layers :size="12" />
-          <span>{{ batchMode ? '退出批量' : '批量管理' }}</span>
+          <span>{{ batchMode ? t('appsView.exitBatchBtn') : t('appsView.batchManageBtn') }}</span>
         </button>
         <button class="filter-chip tactile-press" @click="reloadAppList()">
           <RefreshCw :size="12" :class="{ spinning: mirageStore.loading }" />
@@ -395,10 +395,14 @@ async function toggleSystemApps() {
 
       <!-- 批量模式顶部选择状态栏 -->
       <div v-if="batchMode" class="batch-subbar">
-        <span class="batch-count-txt">已选择 <b>{{ selectedPkgs.length }}</b> 款应用</span>
+        <span class="batch-count-txt">{{ t('appsView.batchSelectedCount', { count: selectedPkgs.length }) }}</span>
         <div class="batch-sub-btns">
-          <button class="sub-link tactile-press" @click="selectAllFiltered">全选当前</button>
-          <button class="sub-link tactile-press" @click="clearBatchSelection">清空</button>
+          <button class="sub-link tactile-press" @click="selectAllFiltered">
+            {{ t('appsView.selectAllCurrent') }}
+          </button>
+          <button class="sub-link tactile-press" @click="clearBatchSelection">
+            {{ t('appsView.clearSelection') }}
+          </button>
         </div>
       </div>
     </div>
@@ -465,10 +469,10 @@ async function toggleSystemApps() {
                   :class="{ warn: getRuntimeSummary(app.packageName)?.degraded }"
                 >
                   <Activity :size="10" />
-                  <span>实效: {{ getRuntimeSummary(app.packageName)?.text }}</span>
+                  <span>{{ t('appsView.rtEffectivePrefix') }} {{ getRuntimeSummary(app.packageName)?.text }}</span>
                 </span>
                 <span v-if="getRuntimeSummary(app.packageName)?.zeroRes" class="rt-zero-tag">
-                  零驻留
+                  {{ t('appsView.zeroResShort') }}
                 </span>
               </div>
             </template>
@@ -483,7 +487,7 @@ async function toggleSystemApps() {
           <button
             v-if="mirageStore.appRoutes[app.packageName]"
             class="mini-audit-btn tactile-press"
-            title="内核红队体检"
+            :title="t('appsView.auditBtnTitle')"
             @click.stop="openAuditForPkg(app.packageName)"
           >
             <ShieldCheck :size="14" />
@@ -493,7 +497,7 @@ async function toggleSystemApps() {
       </div>
 
       <div v-if="!mirageStore.loading && filteredApps.length === 0" class="empty-box liquid-glass">
-        未找到匹配的应用，可尝试清空搜索词或开启「系统应用」。
+        {{ t('appsView.emptyBoxText') }}
       </div>
     </div>
 
@@ -507,7 +511,7 @@ async function toggleSystemApps() {
             @click="openBatchBindModal"
           >
             <Layers :size="14" />
-            <span>绑模板</span>
+            <span>{{ t('appsView.batchBindBtn') }}</span>
           </button>
           <button
             class="batch-act tactile-press"
@@ -515,7 +519,7 @@ async function toggleSystemApps() {
             @click="openBatchPolicyModal"
           >
             <Sliders :size="14" />
-            <span>改策略</span>
+            <span>{{ t('appsView.batchPolicyBtn') }}</span>
           </button>
           <button
             class="batch-act tactile-press"
@@ -523,7 +527,7 @@ async function toggleSystemApps() {
             @click="handleBatchRestart"
           >
             <Zap :size="14" />
-            <span>重启</span>
+            <span>{{ t('appsView.batchRestartBtn') }}</span>
           </button>
           <button
             class="batch-act danger tactile-press"
@@ -531,7 +535,7 @@ async function toggleSystemApps() {
             @click="handleBatchRestoreNative"
           >
             <Trash2 :size="14" />
-            <span>恢复原生</span>
+            <span>{{ t('appsView.batchRestoreBtn') }}</span>
           </button>
         </div>
       </Transition>
@@ -543,12 +547,12 @@ async function toggleSystemApps() {
         <div v-if="showBatchTplModal" class="modal-overlay" @click.self="showBatchTplModal = false">
           <div class="batch-dialog liquid-glass liquid-glass-elevated">
             <div class="dlg-head">
-              <h3>批量绑定硬件模板 ({{ selectedPkgs.length }} 款)</h3>
+              <h3>{{ t('appsView.batchBindModalTitle', { count: selectedPkgs.length }) }}</h3>
               <button class="icon-close tactile-press" @click="showBatchTplModal = false">
                 <X :size="16" />
               </button>
             </div>
-            <p class="dlg-sub">已配置应用将仅切换模板并保留原有开关；原生应用将按默认引擎策略启用伪装。</p>
+            <p class="dlg-sub">{{ t('appsView.batchBindModalDesc') }}</p>
             <select v-model="batchTplId" class="liquid-select">
               <option v-for="tpl in templateList" :key="tpl.id" :value="tpl.id">
                 {{ tpl.name || tpl.id }}
@@ -556,12 +560,14 @@ async function toggleSystemApps() {
             </select>
             <label class="dlg-check">
               <input v-model="batchRestartAfter" type="checkbox" />
-              <span>应用后立即 force-stop 重启选中应用</span>
+              <span>{{ t('appsView.batchRestartCheck') }}</span>
             </label>
             <div class="dlg-actions">
-              <button class="btn-liquid-ghost tactile-press" @click="showBatchTplModal = false">取消</button>
+              <button class="btn-liquid-ghost tactile-press" @click="showBatchTplModal = false">
+                {{ t('appsView.cancelBtn') }}
+              </button>
               <button class="btn-liquid tactile-press" :disabled="batchBusy" @click="confirmBatchBindTemplate">
-                {{ batchBusy ? '执行中...' : '确认绑定' }}
+                {{ batchBusy ? t('appsView.runningBtn') : t('appsView.confirmBindBtn') }}
               </button>
             </div>
           </div>
@@ -575,61 +581,63 @@ async function toggleSystemApps() {
         <div v-if="showBatchPolicyModal" class="modal-overlay" @click.self="showBatchPolicyModal = false">
           <div class="batch-dialog liquid-glass liquid-glass-elevated">
             <div class="dlg-head">
-              <h3>批量修改底层策略</h3>
+              <h3>{{ t('appsView.batchPolicyModalTitle') }}</h3>
               <button class="icon-close tactile-press" @click="showBatchPolicyModal = false">
                 <X :size="16" />
               </button>
             </div>
-            <p class="dlg-sub">选为「保持不变」的项将沿用各应用原有配置，仅作用于已绑定模板的选中应用。</p>
+            <p class="dlg-sub">{{ t('appsView.batchPolicyModalDesc') }}</p>
 
             <div class="policy-grid">
               <label class="policy-field">
-                <span>系统属性引擎 (propMode)</span>
+                <span>{{ t('appsView.fieldPropMode') }}</span>
                 <select v-model="batchPropMode" class="liquid-select">
-                  <option value="keep">保持不变</option>
-                  <option value="mount_ns">MountNS（r--s 零脏页）</option>
-                  <option value="cow">纯 COW（0 属性 Hook）</option>
-                  <option value="hook">传统 Hook（通用兜底）</option>
+                  <option value="keep">{{ t('appsView.optKeep') }}</option>
+                  <option value="mount_ns">{{ t('appsView.optPropMountNs') }}</option>
+                  <option value="cow">{{ t('appsView.optPropCow') }}</option>
+                  <option value="hook">{{ t('appsView.optPropHook') }}</option>
                 </select>
               </label>
 
               <label class="policy-field">
-                <span>GPU 伪装模式 (gpuMode)</span>
+                <span>{{ t('appsView.fieldGpuMode') }}</span>
                 <select v-model="batchGpuMode" class="liquid-select">
-                  <option value="keep">保持不变</option>
-                  <option value="safe">安全兼容（防闪退）</option>
-                  <option value="full">全量标识（完整 PCI ID）</option>
+                  <option value="keep">{{ t('appsView.optKeep') }}</option>
+                  <option value="safe">{{ t('appsView.optGpuSafe') }}</option>
+                  <option value="full">{{ t('appsView.optGpuFull') }}</option>
                 </select>
               </label>
 
               <label class="policy-field">
-                <span>VFS 命名空间挂载 (MountNS)</span>
+                <span>{{ t('appsView.fieldMountNs') }}</span>
                 <select v-model="batchMountNs" class="liquid-select">
-                  <option value="keep">保持不变</option>
-                  <option value="on">开启 MountNS</option>
-                  <option value="off">关闭（回退 PLT）</option>
+                  <option value="keep">{{ t('appsView.optKeep') }}</option>
+                  <option value="on">{{ t('appsView.optMountNsOn') }}</option>
+                  <option value="off">{{ t('appsView.optMountNsOff') }}</option>
                 </select>
               </label>
 
               <label class="policy-field">
-                <span>进程作用范围 (Per-Process)</span>
+                <span>{{ t('appsView.fieldProcessScope') }}</span>
                 <select v-model="batchProcessScope" class="liquid-select">
-                  <option value="keep">保持不变</option>
-                  <option value="smart">智能隔离（推荐）</option>
-                  <option value="main_only">仅主进程</option>
-                  <option value="all">全进程</option>
+                  <option value="keep">{{ t('appsView.optKeep') }}</option>
+                  <option value="smart">{{ t('appsView.optScopeSmart') }}</option>
+                  <option value="main_only">{{ t('appsView.optScopeMain') }}</option>
+                  <option value="all">{{ t('appsView.optScopeAll') }}</option>
                 </select>
               </label>
             </div>
 
             <label class="dlg-check">
               <input v-model="batchRestartAfter" type="checkbox" />
-              <span>应用后立即 force-stop 重启选中应用</span>
+              <span>{{ t('appsView.batchRestartCheck') }}</span>
             </label>
             <div class="dlg-actions">
-              <button class="btn-liquid-ghost tactile-press" @click="showBatchPolicyModal = false">取消</button>
+              <button class="btn-liquid-ghost tactile-press" @click="showBatchPolicyModal = false">
+                {{ t('appsView.cancelBtn') }}
+              </button>
               <button class="btn-liquid tactile-press" :disabled="batchBusy" @click="confirmBatchPolicy">
-                {{ batchBusy ? '执行中...' : '批量应用' }}
+                {{ batchBusy ? t('appsView.runningBtn') : t('appsView.applyBatchBtn') }}
               </button>
             </div>
           </div>
@@ -752,8 +760,9 @@ async function toggleSystemApps() {
   color: var(--text-secondary);
 }
 
-.batch-count-txt b {
-  color: var(--accent-primary);
+.batch-count-txt {
+  font-weight: 700;
+  color: var(--text-primary);
 }
 
 .batch-sub-btns {

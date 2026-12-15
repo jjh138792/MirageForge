@@ -5,6 +5,7 @@
 use crate::fs_atomic::{is_safe_token, read_file_str};
 use crate::store::StoreEngine;
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -45,6 +46,12 @@ pub struct AuditCheckItem {
     pub status: String, // "pass" | "warn" | "fail" | "info"
     pub summary: String,
     pub detail: String,
+    #[serde(rename = "summaryCode", skip_serializing_if = "Option::is_none")]
+    pub summary_code: Option<String>,
+    #[serde(rename = "detailCode", skip_serializing_if = "Option::is_none")]
+    pub detail_code: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +79,16 @@ pub struct AuditReport {
     pub stage_dir_residue: u32,
     pub checks: Vec<AuditCheckItem>,
     pub suggestions: Vec<String>,
+    #[serde(rename = "suggestionCodes", default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestion_codes: Vec<String>,
+}
+
+fn make_params(pairs: &[(&str, String)]) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for (k, v) in pairs {
+        m.insert((*k).to_string(), v.clone());
+    }
+    m
 }
 
 fn read_proc_uid(pid: i32) -> u32 {
@@ -299,6 +316,7 @@ pub fn audit_package(pkg: &str) -> AuditReport {
     let main_proc = processes.iter().find(|p| p.is_main).or_else(|| processes.first());
     let mut checks = Vec::with_capacity(6);
     let mut suggestions = Vec::new();
+    let mut suggestion_codes = Vec::new();
 
     // 1. 进程存活与隔离矩阵
     if !running {
@@ -308,8 +326,12 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             status: "warn".into(),
             summary: "目标应用当前未运行".into(),
             detail: "请先冷启动目标应用后再执行内核红队自检".into(),
+            summary_code: Some("proc_not_running".into()),
+            detail_code: Some("proc_not_running_detail".into()),
+            params: BTreeMap::new(),
         });
         suggestions.push("目标应用尚未启动，请先拉起应用后再复检。".into());
+        suggestion_codes.push("sug_launch_first".into());
     } else {
         let isolated_list: Vec<&AuditProcessEntry> =
             processes.iter().filter(|p| p.is_isolated).collect();
@@ -325,6 +347,11 @@ pub fn audit_package(pkg: &str) -> AuditReport {
         } else {
             "pass"
         };
+        let detail_code = if leaked_isolated > 0 {
+            "proc_leaked_isolated"
+        } else {
+            "proc_clean_boundary"
+        };
         checks.push(AuditCheckItem {
             id: "process_matrix".into(),
             title: "进程存活与子进程隔离".into(),
@@ -339,19 +366,39 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             } else {
                 "主进程与隔离/沙盒进程边界清晰，未发生越界注入".into()
             },
+            summary_code: Some("proc_count".into()),
+            detail_code: Some(detail_code.into()),
+            params: make_params(&[
+                ("total", processes.len().to_string()),
+                ("isolated", isolated_list.len().to_string()),
+                ("leaked", leaked_isolated.to_string()),
+            ]),
         });
     }
 
     // 2. 内存驻留与零痕迹 (maps)
     if let Some(mp) = main_proc {
-        let (status, summary, detail) = if route.is_none() {
+        let (status, summary, detail, scode, dcode, params) = if route.is_none() {
             if mp.so_maps_count == 0 && mp.anon_prop_count == 0 {
-                ("pass", "原生模式：0 驻留、0 匿名属性区".into(), "未配置伪装，模块已彻底卸载".into())
+                (
+                    "pass",
+                    "原生模式：0 驻留、0 匿名属性区".into(),
+                    "未配置伪装，模块已彻底卸载".into(),
+                    "maps_native_clean",
+                    "maps_native_clean_detail",
+                    BTreeMap::new(),
+                )
             } else {
                 (
                     "fail",
                     format!("原生模式异常残留 so={} anon={}", mp.so_maps_count, mp.anon_prop_count),
                     "请重启目标应用以清理旧进程映射".into(),
+                    "maps_native_residue",
+                    "maps_restart_to_clean",
+                    make_params(&[
+                        ("so", mp.so_maps_count.to_string()),
+                        ("anon", mp.anon_prop_count.to_string()),
+                    ]),
                 )
             }
         } else if mp.so_maps_count == 0 && mp.anon_prop_count == 0 {
@@ -359,22 +406,36 @@ pub fn audit_package(pkg: &str) -> AuditReport {
                 "pass",
                 "DLCLOSE 零驻留达成".into(),
                 format!("PID {} 的 /proc/maps 中 0 条 mirage_forge 痕迹", mp.pid),
+                "maps_zero_res",
+                "maps_zero_res_detail",
+                make_params(&[("pid", mp.pid.to_string())]),
             )
         } else if mp.anon_prop_count > 0 {
             suggestions.push("当前属性处于传统 Hook 模式留有 [anon:SystemProperties]，建议改用 MountNS 或纯 COW。".into());
+            suggestion_codes.push("sug_prefer_cow_or_mountns".into());
             (
                 "warn",
                 format!("驻留中 (so={} anon_prop={})", mp.so_maps_count, mp.anon_prop_count),
                 "检测到传统 Hook 合成匿名属性区".into(),
+                "maps_legacy_anon",
+                "maps_legacy_anon_detail",
+                make_params(&[
+                    ("so", mp.so_maps_count.to_string()),
+                    ("anon", mp.anon_prop_count.to_string()),
+                ]),
             )
         } else {
             if route.as_ref().map(|r| r.probe).unwrap_or(false) {
                 suggestions.push("已开启「幻境探针」会阻止模块自卸载，排障结束后建议关闭。".into());
+                suggestion_codes.push("sug_disable_probe".into());
             }
             (
                 "info",
                 format!("按需常驻 (so={} 映射段)", mp.so_maps_count),
                 "因启用了 GPU/RAM/高刷或探针等运行时钩子而合法常驻".into(),
+                "maps_on_demand",
+                "maps_on_demand_detail",
+                make_params(&[("so", mp.so_maps_count.to_string())]),
             )
         };
         checks.push(AuditCheckItem {
@@ -383,6 +444,9 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             status: status.into(),
             summary,
             detail,
+            summary_code: Some(scode.into()),
+            detail_code: Some(dcode.into()),
+            params,
         });
     } else {
         checks.push(AuditCheckItem {
@@ -391,6 +455,9 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             status: "info".into(),
             summary: "等待进程运行".into(),
             detail: "未找到活跃主进程".into(),
+            summary_code: Some("waiting_process".into()),
+            detail_code: Some("no_active_main_proc".into()),
+            params: BTreeMap::new(),
         });
     }
 
@@ -400,7 +467,7 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             .as_ref()
             .map(|r| r.build && r.prop_mode == "mount_ns")
             .unwrap_or(false);
-        let (status, summary, detail) = if mp.prop_vma_private == 0 && mp.prop_dirty_kb == 0 {
+        let (status, summary, detail, scode, dcode, params) = if mp.prop_vma_private == 0 && mp.prop_dirty_kb == 0 {
             (
                 "pass",
                 format!(
@@ -408,19 +475,39 @@ pub fn audit_package(pkg: &str) -> AuditReport {
                     mp.prop_vma_shared
                 ),
                 format!("共扫描 {} 个属性区 VMA，全部保持原生 r--s 零写时复制痕迹", mp.prop_vma_total),
+                "smaps_zero_dirty",
+                "smaps_zero_dirty_detail",
+                make_params(&[
+                    ("shared", mp.prop_vma_shared.to_string()),
+                    ("total", mp.prop_vma_total.to_string()),
+                ]),
             )
         } else if want_prop_ns {
             suggestions.push("期望 MountNS 属性引擎但检测到属性区私有映射脏页，可能已降级为原地 COW，请查看飞行记录仪 Stage 2。".into());
+            suggestion_codes.push("sug_prop_ns_degraded".into());
             (
                 "warn",
                 format!("属性区存在 {} KB 私有映射脏页", mp.prop_dirty_kb),
                 format!("r--s={} r--p={}，疑似降级为原地 COW", mp.prop_vma_shared, mp.prop_vma_private),
+                "smaps_dirty_warn",
+                "smaps_dirty_warn_detail",
+                make_params(&[
+                    ("dirty", mp.prop_dirty_kb.to_string()),
+                    ("shared", mp.prop_vma_shared.to_string()),
+                    ("private", mp.prop_vma_private.to_string()),
+                ]),
             )
         } else {
             (
                 "info",
                 format!("原地 COW 私有脏页 {} KB (r--p={})", mp.prop_dirty_kb, mp.prop_vma_private),
                 "已触发原地 COW 回退；正常 AArch64 匿名重定向 COW 与 MountNS 均可实现 0 KB 私有映射脏页".into(),
+                "smaps_inplace_cow",
+                "smaps_inplace_cow_detail",
+                make_params(&[
+                    ("dirty", mp.prop_dirty_kb.to_string()),
+                    ("private", mp.prop_vma_private.to_string()),
+                ]),
             )
         };
         checks.push(AuditCheckItem {
@@ -429,6 +516,9 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             status: status.into(),
             summary,
             detail,
+            summary_code: Some(scode.into()),
+            detail_code: Some(dcode.into()),
+            params,
         });
     } else {
         checks.push(AuditCheckItem {
@@ -437,6 +527,9 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             status: "info".into(),
             summary: "等待进程运行".into(),
             detail: "未找到活跃主进程".into(),
+            summary_code: Some("waiting_process".into()),
+            detail_code: Some("no_active_main_proc".into()),
+            params: BTreeMap::new(),
         });
     }
 
@@ -449,24 +542,53 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             .map(|r| r.build && r.prop_mode == "mount_ns")
             .unwrap_or(false);
 
-        let (status, summary, detail) = if route.is_none() {
+        let (status, summary, detail, scode, dcode, params) = if route.is_none() {
             if total_vfs_m == 0 && mp.prop_mounts == 0 {
-                ("pass", "原生模式：0 私有挂载".into(), "与宿主机挂载树完全一致".into())
+                (
+                    "pass",
+                    "原生模式：0 私有挂载".into(),
+                    "与宿主机挂载树完全一致".into(),
+                    "mnt_native_clean",
+                    "mnt_native_clean_detail",
+                    BTreeMap::new(),
+                )
             } else {
-                ("fail", format!("原生模式存在异常挂载 vfs={} prop={}", total_vfs_m, mp.prop_mounts), "请重启目标应用".into())
+                (
+                    "fail",
+                    format!("原生模式存在异常挂载 vfs={} prop={}", total_vfs_m, mp.prop_mounts),
+                    "请重启目标应用".into(),
+                    "mnt_native_residue",
+                    "mnt_restart_app",
+                    make_params(&[
+                        ("vfs", total_vfs_m.to_string()),
+                        ("prop", mp.prop_mounts.to_string()),
+                    ]),
+                )
             }
         } else if want_vfs_ns && total_vfs_m == 0 {
             suggestions.push("已开启 VFS MountNS 但内核未见 /proc 或 /sys 私有挂载，已自动回退 PLT，请核查飞行记录仪 Stage 3。".into());
+            suggestion_codes.push("sug_vfs_ns_fallback".into());
             (
                 "warn",
                 format!("VFS MountNS 未生效 (prop={})", mp.prop_mounts),
                 "目标进程 /proc/mountinfo 未见伪装节点挂载".into(),
+                "mnt_vfs_missing",
+                "mnt_vfs_missing_detail",
+                make_params(&[("prop", mp.prop_mounts.to_string())]),
             )
         } else if want_prop_ns && mp.prop_mounts == 0 && (mp.prop_dirty_kb > 0 || mp.prop_vma_private > 0) {
             (
                 "warn",
                 format!("VFS 挂载 {} 项，属性 MountNS 未命中", total_vfs_m),
                 format!("/proc={} /sys={} /__properties__={}", mp.proc_mounts, mp.sys_mounts, mp.prop_mounts),
+                "mnt_prop_ns_missed",
+                "mnt_counts_detail",
+                make_params(&[
+                    ("vfs", total_vfs_m.to_string()),
+                    ("proc", mp.proc_mounts.to_string()),
+                    ("sys", mp.sys_mounts.to_string()),
+                    ("prop", mp.prop_mounts.to_string()),
+                ]),
             )
         } else {
             (
@@ -476,6 +598,13 @@ pub fn audit_package(pkg: &str) -> AuditReport {
                     mp.proc_mounts, mp.sys_mounts, mp.prop_mounts
                 ),
                 "隔离命名空间挂载正常".into(),
+                "mnt_active",
+                "mnt_active_detail",
+                make_params(&[
+                    ("proc", mp.proc_mounts.to_string()),
+                    ("sys", mp.sys_mounts.to_string()),
+                    ("prop", mp.prop_mounts.to_string()),
+                ]),
             )
         };
         checks.push(AuditCheckItem {
@@ -484,6 +613,9 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             status: status.into(),
             summary,
             detail,
+            summary_code: Some(scode.into()),
+            detail_code: Some(dcode.into()),
+            params,
         });
     } else {
         checks.push(AuditCheckItem {
@@ -492,23 +624,28 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             status: "info".into(),
             summary: "等待进程运行".into(),
             detail: "未找到活跃主进程".into(),
+            summary_code: Some("waiting_process".into()),
+            detail_code: Some("no_active_main_proc".into()),
+            params: BTreeMap::new(),
         });
     }
 
     // 5. 宿主机全局 0 污染核验
     let host_status = if host_leaked_mounts > 0 {
         suggestions.push("检测到全局 PID 1 命名空间存在挂载泄漏，请立即排查 MountNS 传播属性并重启设备！".into());
+        suggestion_codes.push("sug_host_mount_leak".into());
         "fail"
     } else if stage_dir_residue > 0 {
         "warn"
     } else {
         "pass"
     };
+    let host_clean = host_leaked_mounts == 0 && stage_dir_residue == 0;
     checks.push(AuditCheckItem {
         id: "host_isolation".into(),
         title: "宿主机全局 0 污染".into(),
         status: host_status.into(),
-        summary: if host_leaked_mounts == 0 && stage_dir_residue == 0 {
+        summary: if host_clean {
             "宿主机 0 挂载泄漏 · 0 暂存残留".into()
         } else {
             format!(
@@ -517,6 +654,12 @@ pub fn audit_package(pkg: &str) -> AuditReport {
             )
         },
         detail: "已核验 /proc/1/mountinfo 与 /data/local/tmp/.st_ns".into(),
+        summary_code: Some(if host_clean { "host_clean" } else { "host_polluted" }.into()),
+        detail_code: Some("host_checked_paths".into()),
+        params: make_params(&[
+            ("leaked", host_leaked_mounts.to_string()),
+            ("residue", stage_dir_residue.to_string()),
+        ]),
     });
 
     // 6. 综合隐匿评级
@@ -545,6 +688,16 @@ pub fn audit_package(pkg: &str) -> AuditReport {
         } else {
             suggestions.join("；")
         },
+        summary_code: Some("verdict_overall".into()),
+        detail_code: Some(
+            if suggestions.is_empty() {
+                "verdict_all_pass"
+            } else {
+                "verdict_suggestions"
+            }
+            .into(),
+        ),
+        params: make_params(&[("overall", overall.to_string())]),
     });
 
     AuditReport {
@@ -573,5 +726,6 @@ pub fn audit_package(pkg: &str) -> AuditReport {
         stage_dir_residue,
         checks,
         suggestions,
+        suggestion_codes,
     }
 }

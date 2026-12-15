@@ -17,11 +17,13 @@ import {
   CheckCircle2,
   Info,
 } from 'lucide-vue-next';
+import { useI18n } from '../i18n';
 import { triggerHaptic, showToast } from '../bridge/ksu-io';
 import {
   mirageStore,
   runRedTeamAuditViaCli,
   launchAppViaCli,
+  type AuditCheckItem,
   type AuditReport,
 } from '../store/mirageStore';
 
@@ -34,6 +36,7 @@ const emit = defineEmits<{
   (e: 'close'): void;
 }>();
 
+const { t } = useI18n();
 const selectedPkg = ref('');
 const loading = ref(false);
 const launching = ref(false);
@@ -84,7 +87,7 @@ async function handleLaunchAndAudit() {
   if (!selectedPkg.value || launching.value) return;
   launching.value = true;
   triggerHaptic('medium');
-  showToast('正在拉起应用并等待冷启动完成...');
+  showToast(t('auditModal.launchingToast'));
   await launchAppViaCli(selectedPkg.value);
   await new Promise((r) => setTimeout(r, 2600));
   launching.value = false;
@@ -95,6 +98,43 @@ function overallBadgeClass(overall?: string): string {
   if (overall === 'PASS') return 'st-pass';
   if (overall === 'FAIL') return 'st-fail';
   return 'st-warn';
+}
+
+function resolveCheckTitle(item: AuditCheckItem): string {
+  const key = `auditModal.checkTitle.${item.id}`;
+  const translated = t(key);
+  return translated !== key ? translated : item.title;
+}
+
+function resolveCheckSummary(item: AuditCheckItem): string {
+  if (item.summaryCode) {
+    const key = `auditModal.code.${item.summaryCode}`;
+    const translated = t(key, item.params);
+    if (translated !== key) return translated;
+  }
+  return item.summary;
+}
+
+function resolveCheckDetail(item: AuditCheckItem, rep: AuditReport): string {
+  if (
+    item.detailCode === 'verdict_suggestions' &&
+    Array.isArray(rep.suggestionCodes) &&
+    rep.suggestionCodes.length > 0
+  ) {
+    const sep = t('auditModal.suggestionSep');
+    const parts = rep.suggestionCodes.map((sc, idx) => {
+      const key = `auditModal.suggestion.${sc}`;
+      const translated = t(key);
+      return translated !== key ? translated : (rep.suggestions[idx] || sc);
+    });
+    return parts.join(sep);
+  }
+  if (item.detailCode) {
+    const key = `auditModal.code.${item.detailCode}`;
+    const translated = t(key, item.params);
+    if (translated !== key) return translated;
+  }
+  return item.detail;
 }
 </script>
 
@@ -110,8 +150,8 @@ function overallBadgeClass(overall?: string): string {
                 <ShieldAlert v-else :size="18" />
               </div>
               <div>
-                <h3>内核红队自检台</h3>
-                <p>实时取证 /proc maps · smaps · mountinfo 与宿主机 0 污染</p>
+                <h3>{{ t('auditModal.title') }}</h3>
+                <p>{{ t('auditModal.subtitle') }}</p>
               </div>
             </div>
             <button class="icon-close tactile-press" @click="emit('close')">
@@ -127,9 +167,11 @@ function overallBadgeClass(overall?: string): string {
               :disabled="candidateApps.length === 0"
               @change="executeAudit"
             >
-              <option v-if="candidateApps.length === 0" value="">暂无已配置伪装的应用</option>
+              <option v-if="candidateApps.length === 0" value="">
+                {{ t('auditModal.noConfiguredApps') }}
+              </option>
               <option v-for="c in candidateApps" :key="c.pkg" :value="c.pkg">
-                {{ c.label }} ({{ c.pkg }}){{ c.configured ? '' : ' [原生]' }}
+                {{ c.label }} ({{ c.pkg }}){{ c.configured ? '' : ` [${t('auditModal.nativeTag')}]` }}
               </option>
             </select>
 
@@ -139,18 +181,18 @@ function overallBadgeClass(overall?: string): string {
               @click="executeAudit"
             >
               <RefreshCw :size="14" :class="{ spinning: loading }" />
-              <span>体检</span>
+              <span>{{ t('auditModal.runAuditBtn') }}</span>
             </button>
           </div>
 
           <!-- 体检内容滚动区 -->
           <div class="audit-body">
             <div v-if="!selectedPkg" class="empty-box">
-              请先在「应用」页为任意应用绑定硬件模板后再执行内核体检。
+              {{ t('auditModal.emptyNeedBind') }}
             </div>
 
             <div v-else-if="loading && !report" class="empty-box">
-              正在读取目标进程内核态 maps / smaps / mountinfo...
+              {{ t('auditModal.loadingKernel') }}
             </div>
 
             <template v-else-if="report">
@@ -176,7 +218,7 @@ function overallBadgeClass(overall?: string): string {
                   @click="handleLaunchAndAudit"
                 >
                   <Play :size="12" />
-                  <span>{{ launching ? '启动中...' : '拉起并复检' }}</span>
+                  <span>{{ launching ? t('auditModal.launchingBtn') : t('auditModal.launchAndAuditBtn') }}</span>
                 </button>
               </div>
 
@@ -194,14 +236,14 @@ function overallBadgeClass(overall?: string): string {
                       <AlertTriangle v-else-if="item.status === 'warn'" :size="14" class="ico-warn" />
                       <ShieldAlert v-else-if="item.status === 'fail'" :size="14" class="ico-fail" />
                       <Info v-else :size="14" class="ico-info" />
-                      <span>{{ item.title }}</span>
+                      <span>{{ resolveCheckTitle(item) }}</span>
                     </div>
                     <span class="ck-badge" :class="`ck-b-${item.status}`">
                       {{ item.status.toUpperCase() }}
                     </span>
                   </div>
-                  <div class="ck-summary">{{ item.summary }}</div>
-                  <div class="ck-detail">{{ item.detail }}</div>
+                  <div class="ck-summary">{{ resolveCheckSummary(item) }}</div>
+                  <div class="ck-detail">{{ resolveCheckDetail(item, report) }}</div>
                 </div>
               </div>
 
@@ -209,7 +251,7 @@ function overallBadgeClass(overall?: string): string {
               <div v-if="report.processes.length > 0" class="proc-section">
                 <div class="proc-sec-title">
                   <Cpu :size="13" />
-                  <span>活跃进程内核矩阵 ({{ report.processes.length }})</span>
+                  <span>{{ t('auditModal.procMatrixTitle', { count: report.processes.length }) }}</span>
                 </div>
                 <div class="proc-list">
                   <div v-for="p in report.processes" :key="p.pid" class="proc-row">
@@ -219,7 +261,13 @@ function overallBadgeClass(overall?: string): string {
                         class="proc-role"
                         :class="{ main: p.isMain, isolated: p.isIsolated }"
                       >
-                        {{ p.isMain ? '主进程' : p.isIsolated ? '隔离/沙盒' : '子进程' }}
+                        {{
+                          p.isMain
+                            ? t('auditModal.roleMain')
+                            : p.isIsolated
+                            ? t('auditModal.roleIsolated')
+                            : t('auditModal.roleChild')
+                        }}
                       </span>
                     </div>
                     <div class="proc-metrics">

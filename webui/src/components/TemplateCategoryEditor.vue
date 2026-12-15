@@ -18,6 +18,7 @@ import {
   AlertTriangle,
   Layers,
 } from 'lucide-vue-next';
+import { useI18n } from '../i18n';
 import { triggerHaptic, showToast } from '../bridge/ksu-io';
 import {
   mirageStore,
@@ -39,6 +40,7 @@ const emit = defineEmits<{
   (e: 'open-active-apps', tpl: DeviceTemplate): void;
 }>();
 
+const { t } = useI18n();
 const form = ref<DeviceTemplate | null>(null);
 
 const activeCategory = ref<CategoryKey | null>(null);
@@ -98,14 +100,14 @@ const categoryCards = computed(() => {
 
   const cpuParts = [
     f.SOC_MODEL || f.BOARD,
-    Number(f.CPU_CORES) > 0 ? `${f.CPU_CORES} 核` : '',
+    Number(f.CPU_CORES) > 0 ? t('tplView.coresCount', { count: f.CPU_CORES }) : '',
     Number(f.CPU_MAX_FREQ) > 0 ? `${(Number(f.CPU_MAX_FREQ) / 1e6).toFixed(2)} GHz` : '',
   ].filter(Boolean);
 
   const gpuParts = [
     f.GL_RENDERER ? `GL: ${f.GL_RENDERER}` : '',
     f.VK_DEVICE_NAME ? `VK: ${f.VK_DEVICE_NAME}` : '',
-    hasOpenClConfigured(f) ? `OCL: ${f.OCL_DEVICE_NAME || '已配'}` : '',
+    hasOpenClConfigured(f) ? `OCL: ${f.OCL_DEVICE_NAME || t('tplEditor.configuredShort')}` : '',
     Number(f.MAX_REFRESH_RATE) >= 90 ? `${f.MAX_REFRESH_RATE}Hz` : '',
   ].filter(Boolean);
 
@@ -119,36 +121,39 @@ const categoryCards = computed(() => {
   return [
     {
       key: 'system' as CategoryKey,
-      title: '系统属性与 Build',
-      summary: sysParts.length > 0 ? sysParts.join(' · ') : '全部留空（保持原生 0 改动）',
+      title: t('tplEditor.catSystem'),
+      summary: sysParts.length > 0 ? sysParts.join(' · ') : t('tplEditor.allEmptyNative'),
       icon: Smartphone,
       accent: 'violet',
     },
     {
       key: 'cpu' as CategoryKey,
-      title: 'CPU 拓扑与频率',
-      summary: cpuParts.length > 0 ? cpuParts.join(' · ') : '全部留空（保持原生 0 改动）',
+      title: t('tplEditor.catCpu'),
+      summary: cpuParts.length > 0 ? cpuParts.join(' · ') : t('tplEditor.allEmptyNative'),
       icon: Cpu,
       accent: 'cyan',
     },
     {
       key: 'gpu' as CategoryKey,
-      title: 'GPU · Vulkan · OpenCL',
-      summary: gpuParts.length > 0 ? gpuParts.join(' · ') : '全部留空（保持原生 0 改动）',
+      title: t('tplEditor.catGpu'),
+      summary: gpuParts.length > 0 ? gpuParts.join(' · ') : t('tplEditor.allEmptyNative'),
       icon: Gauge,
       accent: 'emerald',
     },
     {
       key: 'memory' as CategoryKey,
-      title: '内存与内核信息',
-      summary: memParts.length > 0 ? memParts.join(' ') : '全部留空（保持原生 0 改动）',
+      title: t('tplEditor.catMemory'),
+      summary: memParts.length > 0 ? memParts.join(' ') : t('tplEditor.allEmptyNative'),
       icon: HardDrive,
       accent: 'amber',
     },
     {
       key: 'custom' as CategoryKey,
-      title: '自定义属性池',
-      summary: customLines > 0 ? `已配置 ${customLines} 条自定义属性（原样保留）` : '点击追加 OEM / 安全 / 硬件属性 (KEY=VALUE)',
+      title: t('tplEditor.catCustom'),
+      summary:
+        customLines > 0
+          ? t('tplEditor.customSummaryCount', { count: customLines })
+          : t('tplEditor.customSummaryEmpty'),
       icon: Code2,
       accent: 'rose',
     },
@@ -330,11 +335,11 @@ async function handleSaveTemplate() {
   if (!form.value) return;
   const id = form.value.id.trim();
   if (!id || !/^[a-zA-Z0-9._-]+$/.test(id)) {
-    showToast('模板 ID 不能为空且仅支持字母、数字、点、下划线和短横线');
+    showToast(t('tplEditor.invalidIdToast'));
     return;
   }
   if (!form.value.name.trim()) {
-    showToast('请先填写模板显示名称');
+    showToast(t('tplEditor.missingNameToast'));
     return;
   }
   const clean = normalizeTemplateFields({ ...form.value, id });
@@ -349,18 +354,22 @@ async function handleSaveTemplate() {
       <div v-if="form" class="editor-fullscreen">
         <!-- 1. 分类编辑总览页顶部栏 -->
         <header class="editor-topbar liquid-glass liquid-glass-elevated">
-          <button class="back-circle tactile-press" @click="emit('close')" aria-label="返回">
+          <button
+            class="back-circle tactile-press"
+            :aria-label="t('app.backBtn')"
+            @click="emit('close')"
+          >
             <ArrowLeft :size="19" />
           </button>
 
           <div class="topbar-title-box">
-            <h2>{{ isNew ? '新建硬件模板' : '编辑硬件模板' }}</h2>
-            <span class="topbar-sub">所有表单字段均遵循「留空 / 0 即原生 0 改动」</span>
+            <h2>{{ isNew ? t('tplEditor.titleNew') : t('tplEditor.titleEdit') }}</h2>
+            <span class="topbar-sub">{{ t('tplEditor.zeroTouchSub') }}</span>
           </div>
 
           <button class="btn-liquid tactile-press" @click="handleSaveTemplate">
             <Check :size="15" />
-            <span>保存</span>
+            <span>{{ t('tplEditor.saveBtn') }}</span>
           </button>
         </header>
 
@@ -368,21 +377,25 @@ async function handleSaveTemplate() {
         <div class="editor-hub-scroll">
           <div class="name-card liquid-glass" v-touch-glass>
             <label class="name-label">
-              <span>模板显示名称 *</span>
+              <span>{{ t('tplEditor.fieldDisplayName') }}</span>
               <input
                 v-model="form.name"
                 class="liquid-input"
-                placeholder="例如：Xiaomi 15 Pro 或 仅 GPU 精简模板"
+                :placeholder="t('tplEditor.placeholderDisplayName')"
               />
             </label>
             <div class="quick-id-row">
               <label>
-                <span>模板 ID *</span>
+                <span>{{ t('tplEditor.fieldTplId') }}</span>
                 <input v-model="form.id" class="liquid-input" :disabled="!isNew" />
               </label>
               <label>
-                <span>MODEL (可选 · 留空原生)</span>
-                <input v-model="form.MODEL" class="liquid-input" placeholder="留空不伪装型号" />
+                <span>{{ t('tplEditor.fieldModelOpt') }}</span>
+                <input
+                  v-model="form.MODEL"
+                  class="liquid-input"
+                  :placeholder="t('tplEditor.placeholderModelOpt')"
+                />
               </label>
             </div>
           </div>
@@ -390,7 +403,7 @@ async function handleSaveTemplate() {
           <div v-if="auditIssues.length > 0" class="audit-card liquid-glass">
             <div class="audit-head">
               <AlertTriangle :size="14" />
-              <span>硬件一致性体检发现 {{ auditIssues.length }} 项提示</span>
+              <span>{{ t('tplEditor.auditIssuesHead', { count: auditIssues.length }) }}</span>
             </div>
             <ul class="audit-list">
               <li v-for="(iss, idx) in auditIssues" :key="idx" :class="iss.level">
@@ -428,9 +441,13 @@ async function handleSaveTemplate() {
                 <Layers :size="20" />
               </div>
               <div class="cat-copy">
-                <div class="cat-title">生效应用</div>
+                <div class="cat-title">{{ t('templates.activeAppsBtn') }}</div>
                 <div class="cat-summary">
-                  {{ boundAppCount > 0 ? `当前有 ${boundAppCount} 款应用使用此模板` : '暂无应用绑定此模板' }}
+                  {{
+                    boundAppCount > 0
+                      ? t('tplEditor.boundAppsCount', { count: boundAppCount })
+                      : t('tplEditor.boundAppsEmpty')
+                  }}
                 </div>
               </div>
               <ChevronRight :size="17" class="cat-arrow" />
@@ -446,95 +463,99 @@ async function handleSaveTemplate() {
         >
           <div class="flip-inner" :class="{ visible: contentVisible }">
             <header class="flip-topbar liquid-glass liquid-glass-elevated">
-              <button class="back-circle tactile-press" @click="closeCategoryWithFlip" aria-label="返回分类">
+              <button
+                class="back-circle tactile-press"
+                :aria-label="t('tplEditor.backToCategories')"
+                @click="closeCategoryWithFlip"
+              >
                 <ArrowLeft :size="19" />
               </button>
               <div class="topbar-title-box">
                 <h2>{{ activeCategoryTitle }}</h2>
-                <span class="topbar-sub">{{ form.name || form.MODEL || '未命名模板' }}</span>
+                <span class="topbar-sub">{{ form.name || form.MODEL || t('tplEditor.unnamedTpl') }}</span>
               </div>
               <button class="btn-liquid-ghost tactile-press" @click="closeCategoryWithFlip">
                 <Check :size="15" />
-                <span>完成</span>
+                <span>{{ t('tplEditor.doneBtn') }}</span>
               </button>
             </header>
 
             <div class="flip-form-scroll">
               <!-- 系统属性与 Build -->
               <div v-if="activeCategory === 'system'" class="form-card liquid-glass">
-                <p class="zero-hint">未填写的字段编译时不会输出，目标应用直接读回宿主机原生值。</p>
+                <p class="zero-hint">{{ t('tplEditor.systemZeroHint') }}</p>
                 <div class="form-grid">
                   <label>
-                    <span>MODEL (手机型号)</span>
-                    <input v-model="form.MODEL" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblModel') }}</span>
+                    <input v-model="form.MODEL" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>BRAND (品牌)</span>
-                    <input v-model="form.BRAND" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblBrand') }}</span>
+                    <input v-model="form.BRAND" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>MANUFACTURER (制造商)</span>
-                    <input v-model="form.MANUFACTURER" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblManufacturer') }}</span>
+                    <input v-model="form.MANUFACTURER" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>DEVICE (设备代号)</span>
-                    <input v-model="form.DEVICE" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblDevice') }}</span>
+                    <input v-model="form.DEVICE" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>PRODUCT (产品名)</span>
-                    <input v-model="form.PRODUCT" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblProduct') }}</span>
+                    <input v-model="form.PRODUCT" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>Build.BOARD (主板代号)</span>
-                    <input v-model="form.BOARD" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblBoard') }}</span>
+                    <input v-model="form.BOARD" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>HARDWARE (硬件平台)</span>
-                    <input v-model="form.HARDWARE" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblHardware') }}</span>
+                    <input v-model="form.HARDWARE" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
                     <span>BOOTLOADER</span>
-                    <input v-model="form.BOOTLOADER" class="liquid-input" placeholder="留空原生" />
+                    <input v-model="form.BOOTLOADER" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>BUILD_ID (构建号)</span>
-                    <input v-model="form.BUILD_ID" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblBuildId') }}</span>
+                    <input v-model="form.BUILD_ID" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>SECURITY_PATCH (安全补丁)</span>
-                    <input v-model="form.SECURITY_PATCH" class="liquid-input" placeholder="如 2025-02-01" />
+                    <span>{{ t('tplEditor.lblSecurityPatch') }}</span>
+                    <input v-model="form.SECURITY_PATCH" class="liquid-input" :placeholder="t('tplEditor.phExamplePatch')" />
                   </label>
                   <label>
-                    <span>DISPLAY_ID (显示版本)</span>
-                    <input v-model="form.DISPLAY_ID" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblDisplayId') }}</span>
+                    <input v-model="form.DISPLAY_ID" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>INCREMENTAL (增量版本)</span>
-                    <input v-model="form.INCREMENTAL" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblIncremental') }}</span>
+                    <input v-model="form.INCREMENTAL" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>BUILD_HOST (编译主机)</span>
-                    <input v-model="form.BUILD_HOST" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblBuildHost') }}</span>
+                    <input v-model="form.BUILD_HOST" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>BUILD_USER (编译用户)</span>
-                    <input v-model="form.BUILD_USER" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblBuildUser') }}</span>
+                    <input v-model="form.BUILD_USER" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>RELEASE (Android 版本 · 需开 SDK)</span>
-                    <input v-model="form.RELEASE" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblRelease') }}</span>
+                    <input v-model="form.RELEASE" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>SDK_INT (API 级别 · 需开 SDK)</span>
-                    <input v-model="form.SDK_INT" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblSdkInt') }}</span>
+                    <input v-model="form.SDK_INT" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label class="span-2">
-                    <span>SUPPORTED_ABIS (指令集架构)</span>
-                    <input v-model="form.SUPPORTED_ABIS" class="liquid-input" placeholder="如 arm64-v8a,armeabi-v7a,armeabi" />
+                    <span>{{ t('tplEditor.lblAbis') }}</span>
+                    <input v-model="form.SUPPORTED_ABIS" class="liquid-input" :placeholder="t('tplEditor.phExampleAbis')" />
                   </label>
                   <label class="span-2">
-                    <span>FINGERPRINT (完整设备指纹)</span>
-                    <input v-model="form.FINGERPRINT" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblFingerprint') }}</span>
+                    <input v-model="form.FINGERPRINT" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                 </div>
               </div>
@@ -542,64 +563,64 @@ async function handleSaveTemplate() {
               <!-- CPU 拓扑与频率 -->
               <div v-else-if="activeCategory === 'cpu'" class="form-card liquid-glass">
                 <div class="preset-box">
-                  <div class="preset-title">可选快捷填充：套用旗舰 SoC 分簇与 GL/Vulkan 配置（不修改 OpenCL）</div>
+                  <div class="preset-title">{{ t('tplEditor.cpuPresetTitle') }}</div>
                   <div class="preset-pills">
                     <button
                       type="button"
                       class="preset-pill tactile-press"
-                      @click="applyClusterPreset('0-5:614400:3532800;6-7:806400:4320000', 4320000, 'SM8750', 'adreno830')"
+                      @click="applyClusterPreset('0-5:614400:3532800:0x001:0x51;6-7:806400:4320000:0x001:0x51', 4320000, 'SM8750', 'adreno830')"
                     >
-                      骁龙 8 至尊版 (6+2)
+                      {{ t('tplEditor.presetSd8Elite') }}
                     </button>
                     <button
                       type="button"
                       class="preset-pill tactile-press"
-                      @click="applyClusterPreset('0-1:556800:2265600;2-6:691200:3148800;7-7:806400:3302400', 3302400, 'SM8650', 'adreno750')"
+                      @click="applyClusterPreset('0-1:556800:2265600:0xd80:0x41;2-6:691200:3148800:0xd81:0x41;7-7:806400:3302400:0xd82:0x41', 3302400, 'SM8650', 'adreno750')"
                     >
-                      骁龙 8 Gen3 (2+5+1)
+                      {{ t('tplEditor.presetSd8Gen3') }}
                     </button>
                     <button
                       type="button"
                       class="preset-pill tactile-press"
-                      @click="applyClusterPreset('0-3:800000:2400000;4-6:1000000:3300000;7-7:1200000:3620000', 3620000, 'MT6991', 'g925')"
+                      @click="applyClusterPreset('0-3:800000:2400000:0xd81:0x41;4-6:1000000:3300000:0xd82:0x41;7-7:1200000:3620000:0xd85:0x41', 3620000, 'MT6991', 'g925')"
                     >
-                      天玑 9400 (4+3+1)
+                      {{ t('tplEditor.presetDimensity9400') }}
                     </button>
                   </div>
                 </div>
 
                 <div class="form-grid">
                   <label>
-                    <span>SOC_MANUFACTURER (SoC 厂商)</span>
-                    <input v-model="form.SOC_MANUFACTURER" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblSocManufacturer') }}</span>
+                    <input v-model="form.SOC_MANUFACTURER" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
                     <span>SOC_MODEL (Build.SOC_MODEL)</span>
-                    <input v-model="form.SOC_MODEL" class="liquid-input" placeholder="留空原生" />
+                    <input v-model="form.SOC_MODEL" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
                     <span>SOC_MACHINE (/sys/soc0/machine)</span>
-                    <input v-model="form.SOC_MACHINE" class="liquid-input" placeholder="留空原生" />
+                    <input v-model="form.SOC_MACHINE" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
                     <span>SOC_ID (/sys/soc0/soc_id)</span>
-                    <input v-model="form.SOC_ID" class="liquid-input" placeholder="留空原生" />
+                    <input v-model="form.SOC_ID" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label class="span-2">
                     <span>CPU_HARDWARE (/proc/cpuinfo Hardware)</span>
-                    <input v-model="form.CPU_HARDWARE" class="liquid-input" placeholder="留空原生" />
+                    <input v-model="form.CPU_HARDWARE" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>CPU_CORES (物理核心数 · 0 不改)</span>
+                    <span>{{ t('tplEditor.lblCpuCores') }}</span>
                     <input v-model.number="form.CPU_CORES" type="number" min="0" max="32" class="liquid-input" />
                   </label>
                   <label>
-                    <span>CPU_MAX_FREQ (峰值主频 kHz · 0 不改)</span>
+                    <span>{{ t('tplEditor.lblCpuMaxFreq') }}</span>
                     <input v-model.number="form.CPU_MAX_FREQ" type="number" min="0" class="liquid-input" />
                   </label>
                   <label class="span-2">
-                    <span>CPU_CLUSTERS (异构分簇：起始-结束:最小kHz:最大kHz)</span>
-                    <input v-model="form.CPU_CLUSTERS" class="liquid-input" placeholder="留空不伪装频点集群" />
+                    <span>{{ t('tplEditor.lblCpuClusters') }}</span>
+                    <input v-model="form.CPU_CLUSTERS" class="liquid-input" :placeholder="t('tplEditor.phCpuClusters')" />
                   </label>
                 </div>
               </div>
@@ -607,7 +628,7 @@ async function handleSaveTemplate() {
               <!-- GPU / Vulkan / OpenCL 三大独立区 -->
               <div v-else-if="activeCategory === 'gpu'" class="form-card liquid-glass">
                 <div class="preset-box">
-                  <div class="preset-title">可选快捷填充：OpenGL ES + Vulkan 驱动参数（OpenCL 独立保持原状）</div>
+                  <div class="preset-title">{{ t('tplEditor.gpuPresetTitle') }}</div>
                   <div class="preset-pills">
                     <button type="button" class="preset-pill tactile-press" @click="applyVulkanPreset('adreno830')">
                       Adreno 830
@@ -625,102 +646,102 @@ async function handleSaveTemplate() {
                 </div>
 
                 <!-- 1. OpenGL ES -->
-                <div class="sub-section-head">OpenGL ES 渲染层（全空则不挂载 GLES 钩子）</div>
+                <div class="sub-section-head">{{ t('tplEditor.subGlesHead') }}</div>
                 <div class="form-grid">
                   <label>
-                    <span>GL_VENDOR (OpenGL 厂商)</span>
-                    <input v-model="form.GL_VENDOR" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblGlVendor') }}</span>
+                    <input v-model="form.GL_VENDOR" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>GL_RENDERER (OpenGL 渲染器)</span>
-                    <input v-model="form.GL_RENDERER" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblGlRenderer') }}</span>
+                    <input v-model="form.GL_RENDERER" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>GL_VERSION (OpenGL 版本)</span>
-                    <input v-model="form.GL_VERSION" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblGlVersion') }}</span>
+                    <input v-model="form.GL_VERSION" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>MAX_REFRESH_RATE (默认高刷 Hz · 0 不改)</span>
+                    <span>{{ t('tplEditor.lblMaxRefreshRate') }}</span>
                     <input v-model.number="form.MAX_REFRESH_RATE" type="number" min="0" max="240" class="liquid-input" />
                   </label>
                 </div>
 
                 <!-- 2. Vulkan -->
-                <div class="sub-section-head">Vulkan 独立驱动层（绝不向 GLES 借值；SAFE 仅改设备名）</div>
+                <div class="sub-section-head">{{ t('tplEditor.subVulkanHead') }}</div>
                 <div class="form-grid">
                   <label>
-                    <span>VK_DEVICE_NAME (Vulkan 设备名)</span>
-                    <input v-model="form.VK_DEVICE_NAME" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblVkDeviceName') }}</span>
+                    <input v-model="form.VK_DEVICE_NAME" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>VK_API_VERSION (FULL 向下钳位)</span>
-                    <input v-model="form.VK_API_VERSION" class="liquid-input" placeholder="如 1.3.295" />
+                    <span>{{ t('tplEditor.lblVkApiVer') }}</span>
+                    <input v-model="form.VK_API_VERSION" class="liquid-input" :placeholder="t('tplEditor.phExampleVkApi')" />
                   </label>
                   <label>
-                    <span>VK_VENDOR_ID (FULL · 16 进制)</span>
-                    <input v-model="form.VK_VENDOR_ID" class="liquid-input" placeholder="如 0x5143" />
+                    <span>{{ t('tplEditor.lblVkVendorId') }}</span>
+                    <input v-model="form.VK_VENDOR_ID" class="liquid-input" :placeholder="t('tplEditor.phExampleHexVendor')" />
                   </label>
                   <label>
-                    <span>VK_DEVICE_ID (FULL · 16 进制)</span>
-                    <input v-model="form.VK_DEVICE_ID" class="liquid-input" placeholder="如 0x43050A01" />
+                    <span>{{ t('tplEditor.lblVkDeviceId') }}</span>
+                    <input v-model="form.VK_DEVICE_ID" class="liquid-input" :placeholder="t('tplEditor.phExampleHexDevice')" />
                   </label>
                   <label>
                     <span>VK_DRIVER_VERSION (FULL)</span>
-                    <input v-model="form.VK_DRIVER_VERSION" class="liquid-input" placeholder="如 512.800.0" />
+                    <input v-model="form.VK_DRIVER_VERSION" class="liquid-input" :placeholder="t('tplEditor.phExampleVkDriver')" />
                   </label>
                   <label>
                     <span>VK_DRIVER_INFO (FULL)</span>
-                    <input v-model="form.VK_DRIVER_INFO" class="liquid-input" placeholder="留空原生" />
+                    <input v-model="form.VK_DRIVER_INFO" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label class="span-2">
-                    <span>VK_DRIVER_NAME (FULL · Vulkan 驱动全名)</span>
-                    <input v-model="form.VK_DRIVER_NAME" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblVkDriverName') }}</span>
+                    <input v-model="form.VK_DRIVER_NAME" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                 </div>
 
                 <!-- 3. OpenCL 独立计算层 -->
                 <div class="sub-section-row">
-                  <span class="sub-section-head no-mt">OpenCL 独立计算层（全空 / 0 即不挂钩，绝不借用 GL/VK）</span>
+                  <span class="sub-section-head no-mt">{{ t('tplEditor.subOpenclHead') }}</span>
                   <button
                     v-if="hasOpenClConfigured(form)"
                     type="button"
                     class="mini-clear-btn tactile-press"
                     @click="clearOpenClFields"
                   >
-                    清空 OpenCL
+                    {{ t('tplEditor.clearOpenclBtn') }}
                   </button>
                 </div>
                 <div class="form-grid">
                   <label>
                     <span>OCL_DEVICE_NAME (CL_DEVICE_NAME)</span>
-                    <input v-model="form.OCL_DEVICE_NAME" class="liquid-input" placeholder="如 QUALCOMM Adreno(TM) 830" />
+                    <input v-model="form.OCL_DEVICE_NAME" class="liquid-input" :placeholder="t('tplEditor.phExampleOclDev')" />
                   </label>
                   <label>
                     <span>OCL_VENDOR (CL_DEVICE/PLATFORM_VENDOR)</span>
-                    <input v-model="form.OCL_VENDOR" class="liquid-input" placeholder="如 QUALCOMM" />
+                    <input v-model="form.OCL_VENDOR" class="liquid-input" :placeholder="t('tplEditor.phExampleOclVendor')" />
                   </label>
                   <label>
                     <span>OCL_PLATFORM_NAME (CL_PLATFORM_NAME)</span>
-                    <input v-model="form.OCL_PLATFORM_NAME" class="liquid-input" placeholder="如 QUALCOMM Snapdragon(TM)" />
+                    <input v-model="form.OCL_PLATFORM_NAME" class="liquid-input" :placeholder="t('tplEditor.phExampleOclPlatform')" />
                   </label>
                   <label>
-                    <span>OCL_VENDOR_ID (FULL · 16 进制)</span>
-                    <input v-model="form.OCL_VENDOR_ID" class="liquid-input" placeholder="如 0x5143" />
+                    <span>{{ t('tplEditor.lblOclVendorId') }}</span>
+                    <input v-model="form.OCL_VENDOR_ID" class="liquid-input" :placeholder="t('tplEditor.phExampleHexVendor')" />
                   </label>
                   <label>
                     <span>OCL_VERSION (FULL · CL_DEVICE_VERSION)</span>
-                    <input v-model="form.OCL_VERSION" class="liquid-input" placeholder="如 OpenCL 3.0 Adreno(TM) 830" />
+                    <input v-model="form.OCL_VERSION" class="liquid-input" :placeholder="t('tplEditor.phExampleOclVer')" />
                   </label>
                   <label>
                     <span>OCL_DRIVER_VERSION (FULL)</span>
-                    <input v-model="form.OCL_DRIVER_VERSION" class="liquid-input" placeholder="留空原生" />
+                    <input v-model="form.OCL_DRIVER_VERSION" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label>
-                    <span>OCL_COMPUTE_UNITS (FULL · CU 核数 · 0 不改)</span>
+                    <span>{{ t('tplEditor.lblOclCu') }}</span>
                     <input v-model.number="form.OCL_COMPUTE_UNITS" type="number" min="0" max="512" class="liquid-input" />
                   </label>
                   <label>
-                    <span>OCL_MAX_CLOCK_MHZ (FULL · 主频 MHz · 0 不改)</span>
+                    <span>{{ t('tplEditor.lblOclClock') }}</span>
                     <input v-model.number="form.OCL_MAX_CLOCK_MHZ" type="number" min="0" max="5000" class="liquid-input" />
                   </label>
                 </div>
@@ -728,27 +749,27 @@ async function handleSaveTemplate() {
 
               <!-- 内存与内核信息 -->
               <div v-else-if="activeCategory === 'memory'" class="form-card liquid-glass">
-                <p class="zero-hint">RAM 为 0 或字段留空时保持宿主机原生值，不会自动回填 16GB / LPDDR5X。</p>
+                <p class="zero-hint">{{ t('tplEditor.memZeroHint') }}</p>
                 <div class="form-grid">
                   <label>
-                    <span>RAM_GB (对称物理内存 GB · 0 不改)</span>
+                    <span>{{ t('tplEditor.lblRamGb') }}</span>
                     <input v-model.number="form.RAM_GB" type="number" min="0" max="128" class="liquid-input" />
                   </label>
                   <label>
-                    <span>DDR_TYPE (内存规格)</span>
-                    <input v-model="form.DDR_TYPE" class="liquid-input" placeholder="留空原生 (如 LPDDR5X)" />
+                    <span>{{ t('tplEditor.lblDdrType') }}</span>
+                    <input v-model="form.DDR_TYPE" class="liquid-input" :placeholder="t('tplEditor.phDdrType')" />
                   </label>
                   <label class="span-2">
-                    <span>DDR_VENDOR (颗粒厂商)</span>
-                    <input v-model="form.DDR_VENDOR" class="liquid-input" placeholder="留空原生 (如 SKhynix / Samsung)" />
+                    <span>{{ t('tplEditor.lblDdrVendor') }}</span>
+                    <input v-model="form.DDR_VENDOR" class="liquid-input" :placeholder="t('tplEditor.phDdrVendor')" />
                   </label>
                   <label class="span-2">
                     <span>KERNEL_RELEASE (uname -r / /proc/version)</span>
-                    <input v-model="form.KERNEL_RELEASE" class="liquid-input" placeholder="留空原生" />
+                    <input v-model="form.KERNEL_RELEASE" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                   <label class="span-2">
-                    <span>KERNEL_VERSION (uname -v 编译签名)</span>
-                    <input v-model="form.KERNEL_VERSION" class="liquid-input" placeholder="留空原生" />
+                    <span>{{ t('tplEditor.lblKernelVer') }}</span>
+                    <input v-model="form.KERNEL_VERSION" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                 </div>
               </div>
@@ -756,7 +777,7 @@ async function handleSaveTemplate() {
               <!-- 自定义属性池 -->
               <div v-else-if="activeCategory === 'custom'" class="form-card liquid-glass">
                 <label class="custom-area-label">
-                  <span>自定义属性池 (每行一条 KEY=VALUE，含 =0 均 100% 原样保留，支持 # 注释)</span>
+                  <span>{{ t('tplEditor.lblCustomProps') }}</span>
                   <textarea
                     v-model="form.CUSTOM_PROPS"
                     rows="14"

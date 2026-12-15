@@ -4,6 +4,7 @@
 
 import { reactive } from 'vue';
 import { detectRuntimeEnv, execRootShell, showToast, triggerHaptic } from '../bridge/ksu-io';
+import { translate } from '../i18n';
 import { normalizeTemplateVulkanFields } from './confCompiler';
 import type { DeviceTemplate, HostDeviceInfo } from './types';
 
@@ -60,7 +61,7 @@ export async function fetchHostDeviceInfo(force = false) {
       cpuHardware: 'Qualcomm Technologies, Inc SM8850',
       cpuCores: 8,
       cpuMaxFreq: 4610000,
-      cpuClusters: '0-5:614400:3630000;6-7:806400:4610000',
+      cpuClusters: '0-5:614400:3630000:0x002:0x51;6-7:806400:4610000:0x002:0x51',
       gpuRenderer: 'Adreno (TM) 840',
       ramGb: 16,
       rootManager: 'KernelSU Next',
@@ -99,6 +100,6 @@ export async function cloneHostDeviceViaCli(): Promise<DeviceTemplate | null> {
       }
     } catch (_) {}
   }
-  showToast('克隆本机硬件信息失败');
+  showToast(translate('device.cloneFailed'));
   return null;
 }

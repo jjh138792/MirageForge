@@ -4,6 +4,9 @@
 
 import type { Directive } from 'vue';
 
+export const DEFAULT_CLI_BIN_PATH = '/data/adb/modules/mirage_forge/bin/mirageforge_cli';
+export const DEFAULT_CONFIG_JSON_PATH = '/data/adb/mirage_forge/config.json';
+
 declare global {
   interface Window {
     ksu?: {
@@ -51,10 +54,15 @@ export interface InstalledAppInfo {
   iconUrl: string;
 }
 
+export interface MirageStateLoadResult {
+  raw: string;
+  source: 'cli' | 'config_json' | 'none';
+}
+
 /**
  * 1. 生成球面凸透镜法线位移贴图 (Spherical Lens Displacement Map)
  * R 通道编码水平折射偏移 (128 为中心无偏移)，G 通道编码垂直折射偏移
- * 让液态玻璃球对底下的画面产生真实的水滴边缘折射扭曲！
+ * 让液态玻璃球对底下的画面产生真实的水滴边缘折射扭曲
  */
 export function initLiquidLensNormalMap() {
   if (typeof document === 'undefined') return;
@@ -253,6 +261,33 @@ export async function removeFileZeroFork(path: string): Promise<void> {
 }
 
 /**
+ * SQLite 真相源优先状态读取：
+ * 1. 优先调用 Rust CLI (`mirageforge_cli state`) 直接从 mirage.db 导出完整状态（含运行态）；
+ * 2. 仅在 CLI 执行失败或返回无效内容时回退读取 config.json 导出镜像。
+ */
+export async function fetchMirageStateCliFirst(
+  cliBinPath = DEFAULT_CLI_BIN_PATH,
+  fallbackConfigPath = DEFAULT_CONFIG_JSON_PATH
+): Promise<MirageStateLoadResult> {
+  try {
+    const res = await execRootShell(`"${cliBinPath}" state`);
+    const text = (res.stdout || '').trim();
+    if (res.errno === 0 && text.startsWith('{')) {
+      return { raw: text, source: 'cli' };
+    }
+  } catch (_) {}
+
+  try {
+    const fallbackRaw = (await readFileZeroFork(fallbackConfigPath)).trim();
+    if (fallbackRaw.startsWith('{')) {
+      return { raw: fallbackRaw, source: 'config_json' };
+    }
+  } catch (_) {}
+
+  return { raw: '', source: 'none' };
+}
+
+/**
  * 5. 零 Shell Fork 包枚举器 (100% 优先使用 KernelSU pm API: listPackages & getPackagesInfo)
  */
 export async function fetchInstalledAppsZeroFork(
@@ -262,7 +297,7 @@ export async function fetchInstalledAppsZeroFork(
   let pkgList: string[] = [];
   const mode = includeSystem ? 'all' : 'user';
 
-  // 1. 直接调用 KernelSU 原生 pm 接口 (0 shell fork!)
+  // 1. 直接调用 KernelSU 原生 pm 接口 (0 shell fork)
   if (window.ksu?.listPackages) {
     try {
       pkgList = JSON.parse(window.ksu.listPackages(mode));
@@ -356,20 +391,20 @@ function mockShellFallback(cmd: string): ExecResult {
     return {
       errno: 0,
       stderr: '',
-      stdout: 'id=mirage_forge\nname=蜃楼工坊 · MirageForge\nversion=v1.2.0\nversionCode=120\n',
+      stdout: 'id=mirage_forge\nname=MirageForge\nversion=v1.5.0\nversionCode=150\n',
     };
   }
-  if (cmd.includes('state --json') || cmd.includes('config.json')) {
+  if (/\bstate\b/.test(cmd) || cmd.includes('config.json')) {
     return {
       errno: 0,
       stderr: '',
       stdout: JSON.stringify({
-        version: '1.2.0',
-        versionCode: 120,
+        version: '1.5.0',
+        versionCode: 150,
         templates: {
           xiaomi_15_pro: {
             id: 'xiaomi_15_pro',
-            name: 'Xiaomi 15 Pro (骁龙8至尊版 / 16GB LPDDR5X)',
+            name: 'Xiaomi 15 Pro (Snapdragon 8 Elite / 16GB LPDDR5X)',
             MODEL: '2410DPN6CC',
             BRAND: 'Xiaomi',
             MANUFACTURER: 'Xiaomi',
@@ -397,7 +432,7 @@ function mockShellFallback(cmd: string): ExecResult {
             CPU_HARDWARE: 'Qualcomm Technologies, Inc SM8750',
             CPU_CORES: 8,
             CPU_MAX_FREQ: 4320000,
-            CPU_CLUSTERS: '0-5:614400:3532800;6-7:806400:4320000',
+            CPU_CLUSTERS: '0-5:614400:3532800:0x001:0x51;6-7:806400:4320000:0x001:0x51',
             RAM_GB: 16,
             DDR_TYPE: 'LPDDR5X',
             DDR_VENDOR: 'SKhynix',
@@ -405,7 +440,7 @@ function mockShellFallback(cmd: string): ExecResult {
             SOC_MACHINE: 'SM8750',
             KERNEL_RELEASE: '6.6.30-android15-8-g94b8f12ab4c1',
             KERNEL_VERSION: '#1 SMP PREEMPT Fri Nov 15 12:00:00 UTC 2025',
-            DEFAULT_DPI: 480,
+            MAX_REFRESH_RATE: 120,
             CUSTOM_PROPS: 'ro.miui.ui.version.name=V816\nro.product.marketname=Xiaomi 15 Pro',
           },
         },
@@ -413,11 +448,20 @@ function mockShellFallback(cmd: string): ExecResult {
           'flar2.devcheck': {
             tplId: 'xiaomi_15_pro',
             build: true,
+            propMode: 'cow',
+            cowProp: true,
             gl: true,
+            gpuMode: 'safe',
             vfs: true,
+            cpu: true,
+            mem: true,
+            vfsNodes: true,
+            mountNs: true,
             probe: true,
             sdkSpoof: false,
-            dpi: 480,
+            hdrSpoof: false,
+            refreshRate: 120,
+            processScope: 'smart',
           },
         },
       }),
