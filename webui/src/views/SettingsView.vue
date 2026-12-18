@@ -35,14 +35,17 @@ import { showToast, triggerHaptic } from '../bridge/ksu-io';
 import {
   mirageStore,
   settingsStore,
+  hasAnyPropDomain,
+  hasAnyFileDomain,
   applyThemeMode,
   setAccentColor,
   setDockStyle,
   setRefractionLevel,
   setDefaultPropMode,
+  setDefaultVfsMode,
   setEngineSetting,
   applyGlobalPropModeToAllRoutes,
-  applyGlobalEngineFlagToAllRoutes,
+  applyGlobalVfsModeToAllRoutes,
   saveAutoSpoofViaCli,
   refreshWatcherStatus,
   ensureWatcherRunningViaCli,
@@ -51,12 +54,14 @@ import {
   importBackupViaCli,
   type AccentTheme,
   type AutoSpoofConfig,
+  type CpuSpoofMode,
   type GpuSpoofMode,
   type ProcessScope,
   type ThemeMode,
   type DockStyle,
   type PropSpoofMode,
   type RefractionLevel,
+  type VfsSpoofMode,
 } from '../store/mirageStore';
 
 const emit = defineEmits<{
@@ -103,9 +108,20 @@ const refractionOptions: Array<{ key: RefractionLevel; labelKey: string }> = [
 ];
 
 const propModeOptions = computed<Array<{ key: PropSpoofMode; label: string }>>(() => [
-  { key: 'hook', label: t('settingsView.propModeHook') },
   { key: 'cow', label: t('settingsView.propModeCow') },
   { key: 'mount_ns', label: 'MountNS' },
+  { key: 'hook', label: t('settingsView.propModeHook') },
+]);
+
+const vfsModeOptions = computed<Array<{ key: VfsSpoofMode; label: string }>>(() => [
+  { key: 'mount_ns', label: t('settingsView.vfsModeMountNs') },
+  { key: 'plt', label: t('settingsView.vfsModePlt') },
+  { key: 'off', label: t('settingsView.vfsModeOff') },
+]);
+
+const cpuModeOptions = computed<Array<{ key: CpuSpoofMode; label: string }>>(() => [
+  { key: 'auto', label: t('settingsView.cpuModeAuto') },
+  { key: 'minimal', label: t('settingsView.cpuModeMinimal') },
 ]);
 
 const gpuModeOptions = computed<Array<{ key: GpuSpoofMode; label: string }>>(() => [
@@ -127,18 +143,20 @@ const localeOptions = computed<Array<{ key: LocaleCode; label: string }>>(() => 
 
 const autoCapSwitches = computed<
   Array<{
-    key: 'build' | 'gl' | 'cpu' | 'mem' | 'vfsNodes' | 'mountNs' | 'hdrSpoof';
+    key: 'build' | 'cpu' | 'gl' | 'mem' | 'hdrSpoof';
     label: string;
+    risky?: boolean;
   }>
 >(() => [
   { key: 'build', label: t('settingsView.capBuild') },
-  { key: 'gl', label: 'GPU' },
-  { key: 'cpu', label: 'CPU' },
-  { key: 'mem', label: t('settingsView.capMem') },
-  { key: 'vfsNodes', label: t('settingsView.capVfsNodes') },
-  { key: 'mountNs', label: 'MountNS' },
+  { key: 'cpu', label: t('settingsView.capCpu') },
+  { key: 'gl', label: t('settingsView.capGlRisk'), risky: true },
+  { key: 'mem', label: t('settingsView.capMemRisk'), risky: true },
   { key: 'hdrSpoof', label: 'HDR' },
 ]);
+
+const autoHasPropDomain = computed(() => hasAnyPropDomain(mirageStore.autoSpoof));
+const autoHasFileDomain = computed(() => hasAnyFileDomain(mirageStore.autoSpoof));
 
 function selectLocale(code: LocaleCode) {
   triggerHaptic('light');
@@ -163,14 +181,16 @@ async function patchAutoSpoof(patch: Partial<AutoSpoofConfig>, silent = false) {
   await saveAutoSpoofViaCli(next, silent);
 }
 
-async function toggleAutoCapability(
-  key: 'build' | 'gl' | 'cpu' | 'mem' | 'vfsNodes' | 'mountNs' | 'hdrSpoof'
-) {
+async function toggleAutoCapability(key: 'build' | 'cpu' | 'gl' | 'mem' | 'hdrSpoof') {
   triggerHaptic('light');
+  const prev = mirageStore.autoSpoof;
   const next = cloneAutoSpoof();
   next[key] = !next[key];
-  if (key === 'mountNs' && next.mountNs && !next.cpu && !next.mem && !next.vfsNodes) {
-    next.vfsNodes = true;
+
+  if ((key === 'cpu' || key === 'mem') && next[key] && !(prev.cpu || prev.mem)) {
+    if (next.vfsMode === 'off') {
+      next.vfsMode = settingsStore.defaultVfsMode;
+    }
   }
   if (key === 'hdrSpoof' && next.hdrSpoof && !next.build && !next.gl) {
     next.gl = true;
@@ -337,7 +357,7 @@ onMounted(() => {
       </div>
     </div>
 
-    <!-- 2. 底层伪装引擎策略 -->
+    <!-- 2. 底层伪装引擎策略（默认纯 COW + MountNS） -->
     <div class="settings-group liquid-glass" v-touch-glass>
       <div class="group-title">
         <Sliders :size="15" />
@@ -372,22 +392,25 @@ onMounted(() => {
       </div>
 
       <div class="switch-card">
-        <div
-          class="switch-row tactile-press"
-          @click="setEngineSetting('defaultMountNs', !settingsStore.defaultMountNs)"
-        >
-          <div class="mf-switch" :class="{ on: settingsStore.defaultMountNs }">
-            <div class="mf-switch-thumb"></div>
-          </div>
-          <div class="switch-copy">
-            <div class="switch-title">{{ t('settings.mountNsTitle') }}</div>
-            <div class="switch-desc">{{ t('settings.mountNsDesc') }}</div>
-          </div>
+        <div class="switch-copy">
+          <div class="switch-title">{{ t('settingsView.vfsModeDefaultTitle') }}</div>
+          <div class="switch-desc">{{ t('settingsView.vfsModeDefaultDesc') }}</div>
+        </div>
+        <div class="segmented-row">
+          <button
+            v-for="opt in vfsModeOptions"
+            :key="opt.key"
+            class="seg-btn tactile-press"
+            :class="{ active: settingsStore.defaultVfsMode === opt.key }"
+            @click="setDefaultVfsMode(opt.key)"
+          >
+            <span>{{ opt.label }}</span>
+          </button>
         </div>
         <div class="switch-extra">
           <button
             class="sync-all-btn tactile-press"
-            @click="applyGlobalEngineFlagToAllRoutes('mountNs', settingsStore.defaultMountNs)"
+            @click="applyGlobalVfsModeToAllRoutes(settingsStore.defaultVfsMode)"
           >
             <RefreshCw :size="12" />
             <span>{{ t('settings.syncAllBtn') }}</span>
@@ -470,6 +493,21 @@ onMounted(() => {
         </div>
 
         <div class="setting-block">
+          <div class="setting-label">{{ t('settings.autoSpoofSwitches') }}</div>
+          <div class="cap-chip-wrap">
+            <button
+              v-for="cap in autoCapSwitches"
+              :key="cap.key"
+              class="cap-chip tactile-press"
+              :class="{ on: mirageStore.autoSpoof[cap.key], risky: cap.risky }"
+              @click="toggleAutoCapability(cap.key)"
+            >
+              {{ cap.label }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="autoHasPropDomain" class="setting-block">
           <div class="setting-label">{{ t('settingsView.autoPropModeLabel') }}</div>
           <div class="segmented-row">
             <button
@@ -477,14 +515,44 @@ onMounted(() => {
               :key="opt.key"
               class="seg-btn tactile-press"
               :class="{ active: mirageStore.autoSpoof.propMode === opt.key }"
-              @click="patchAutoSpoof({ build: true, propMode: opt.key }, true)"
+              @click="patchAutoSpoof({ propMode: opt.key }, true)"
             >
               <span>{{ opt.label }}</span>
             </button>
           </div>
         </div>
 
-        <div class="setting-block">
+        <div v-if="autoHasFileDomain" class="setting-block">
+          <div class="setting-label">{{ t('settingsView.autoVfsModeLabel') }}</div>
+          <div class="segmented-row">
+            <button
+              v-for="opt in vfsModeOptions"
+              :key="opt.key"
+              class="seg-btn tactile-press"
+              :class="{ active: mirageStore.autoSpoof.vfsMode === opt.key }"
+              @click="patchAutoSpoof({ vfsMode: opt.key }, true)"
+            >
+              <span>{{ opt.label }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="mirageStore.autoSpoof.cpu" class="setting-block">
+          <div class="setting-label">{{ t('settingsView.autoCpuModeLabel') }}</div>
+          <div class="segmented-row two-col">
+            <button
+              v-for="opt in cpuModeOptions"
+              :key="opt.key"
+              class="seg-btn tactile-press"
+              :class="{ active: mirageStore.autoSpoof.cpuMode === opt.key }"
+              @click="patchAutoSpoof({ cpu: true, cpuMode: opt.key }, true)"
+            >
+              <span>{{ opt.label }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="mirageStore.autoSpoof.gl" class="setting-block">
           <div class="setting-label">{{ t('settingsView.autoGpuModeLabel') }}</div>
           <div class="segmented-row two-col">
             <button
@@ -510,21 +578,6 @@ onMounted(() => {
               @click="patchAutoSpoof({ processScope: opt.key }, true)"
             >
               <span>{{ opt.label }}</span>
-            </button>
-          </div>
-        </div>
-
-        <div class="setting-block">
-          <div class="setting-label">{{ t('settings.autoSpoofSwitches') }}</div>
-          <div class="cap-chip-wrap">
-            <button
-              v-for="cap in autoCapSwitches"
-              :key="cap.key"
-              class="cap-chip tactile-press"
-              :class="{ on: mirageStore.autoSpoof[cap.key] }"
-              @click="toggleAutoCapability(cap.key)"
-            >
-              {{ cap.label }}
             </button>
           </div>
         </div>
@@ -943,9 +996,18 @@ onMounted(() => {
   color: var(--text-secondary);
 }
 
+.cap-chip.risky {
+  border-color: rgba(244, 63, 94, 0.32);
+}
+
 .cap-chip.on {
   color: #fff;
   background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
+  border-color: rgba(255, 255, 255, 0.25);
+}
+
+.cap-chip.risky.on {
+  background: linear-gradient(135deg, #f43f5e, #f59e0b);
   border-color: rgba(255, 255, 255, 0.25);
 }
 

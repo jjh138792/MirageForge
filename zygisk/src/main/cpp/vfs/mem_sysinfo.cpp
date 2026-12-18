@@ -19,9 +19,9 @@ uint64_t calc_realistic_memtotal_kb(int ram_gb) noexcept {
 }
 
 bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *out_content) {
-    if (!out_content) return false;
+    if (!out_content || !g_cfg.vfs.is_file_engine_active()) return false;
 
-    // 1. 内存与 DDR 节点：严格由「伪装内存信息 (enable_mem)」门控，未填字段透传原生
+    // 1. 内存与内核信息域（enable_mem）：独占内存 / DDR / 内核版本节点
     if (g_cfg.vfs.enable_mem) {
         if (norm == "/proc/meminfo") {
             if (g_cfg.vfs.ram_gb <= 0) return false;
@@ -80,10 +80,6 @@ bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *out_conte
             *out_content = std::to_string(g_cfg.vfs.ram_gb) + "GB\n";
             return true;
         }
-    }
-
-    // 2. SoC / 内核版本 / GPU sysfs 节点：严格由「伪装 CPU/GPU 文件节点 (enable_vfs_nodes)」门控
-    if (g_cfg.vfs.enable_vfs_nodes) {
         if (norm == "/proc/version") {
             if (g_cfg.vfs.kernel_release.empty()) return false;
             std::string v = "Linux version " + g_cfg.vfs.kernel_release;
@@ -99,15 +95,10 @@ bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *out_conte
             *out_content = g_cfg.vfs.kernel_release + "\n";
             return true;
         }
-        if (norm == "/sys/class/kgsl/kgsl-3d0/gpu_model") {
-            if (!g_cfg.gl.enabled) return false;
-            const std::string &gpu_name = !g_cfg.gl.gl_renderer.empty()
-                                              ? g_cfg.gl.gl_renderer
-                                              : g_cfg.gl.vk_device_name;
-            if (gpu_name.empty()) return false;
-            *out_content = gpu_name + "\n";
-            return true;
-        }
+    }
+
+    // 2. CPU 拓扑与频率域（enable_cpu 且非 MINIMAL）：独占 soc0 硬件识别节点
+    if (g_cfg.vfs.enable_cpu && g_cfg.vfs.cpu_mode != CpuSpoofMode::MINIMAL) {
         if (norm == "/sys/devices/soc0/soc_id") {
             if (g_cfg.vfs.soc_id.empty()) return false;
             *out_content = g_cfg.vfs.soc_id + "\n";
@@ -125,12 +116,23 @@ bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *out_conte
         }
     }
 
+    // 3. GPU 域（gl.enabled）：独占 kgsl gpu_model 节点
+    if (g_cfg.gl.enabled && norm == "/sys/class/kgsl/kgsl-3d0/gpu_model") {
+        const std::string &gpu_name = !g_cfg.gl.gl_renderer.empty()
+                                          ? g_cfg.gl.gl_renderer
+                                          : g_cfg.gl.vk_device_name;
+        if (gpu_name.empty()) return false;
+        *out_content = gpu_name + "\n";
+        return true;
+    }
+
     return false;
 }
 
 int hook_sysinfo(struct sysinfo *info) {
     int ret = orig_sysinfo ? orig_sysinfo(info) : sysinfo(info);
-    if (ret == 0 && info && g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0) {
+    if (ret == 0 && info && g_cfg.vfs.is_file_engine_active() &&
+        g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0) {
         uint64_t total_bytes = calc_realistic_memtotal_kb(g_cfg.vfs.ram_gb) * 1024ULL;
         uint32_t unit = info->mem_unit > 0 ? info->mem_unit : 1;
         info->totalram = static_cast<unsigned long>(total_bytes / unit);
@@ -143,47 +145,53 @@ int hook_sysinfo(struct sysinfo *info) {
 }
 
 long hook_sysconf(int name) {
-    if (g_cfg.vfs.enable_cpu && g_cfg.vfs.cpu_cores > 0 &&
-        (name == _SC_NPROCESSORS_CONF || name == _SC_NPROCESSORS_ONLN)) {
-        ScopedHookGuard guard;
-        if (guard) emit_probe("SYSCONF", "_SC_NPROCESSORS", std::to_string(g_cfg.vfs.cpu_cores));
-        return g_cfg.vfs.cpu_cores;
-    }
-    if (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0 &&
-        (name == _SC_PHYS_PAGES || name == _SC_AVPHYS_PAGES)) {
-        long page_sz = orig_sysconf ? orig_sysconf(_SC_PAGESIZE) : 4096;
-        if (page_sz <= 0) page_sz = 4096;
-        uint64_t total_bytes = calc_realistic_memtotal_kb(g_cfg.vfs.ram_gb) * 1024ULL;
-        uint64_t target_bytes = (name == _SC_AVPHYS_PAGES) ? ((total_bytes * 58ULL) / 100ULL) : total_bytes;
-        ScopedHookGuard guard;
-        if (guard) {
-            emit_probe("SYSCONF",
-                       name == _SC_AVPHYS_PAGES ? "_SC_AVPHYS_PAGES" : "_SC_PHYS_PAGES",
-                       std::to_string(g_cfg.vfs.ram_gb) + "GB");
+    if (g_cfg.vfs.is_file_engine_active()) {
+        if (g_cfg.vfs.enable_cpu && g_cfg.vfs.cpu_mode != CpuSpoofMode::MINIMAL &&
+            g_cfg.vfs.cpu_cores > 0 &&
+            (name == _SC_NPROCESSORS_CONF || name == _SC_NPROCESSORS_ONLN)) {
+            ScopedHookGuard guard;
+            if (guard) emit_probe("SYSCONF", "_SC_NPROCESSORS", std::to_string(g_cfg.vfs.cpu_cores));
+            return g_cfg.vfs.cpu_cores;
         }
-        return static_cast<long>(target_bytes / static_cast<uint64_t>(page_sz));
+        if (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0 &&
+            (name == _SC_PHYS_PAGES || name == _SC_AVPHYS_PAGES)) {
+            long page_sz = orig_sysconf ? orig_sysconf(_SC_PAGESIZE) : 4096;
+            if (page_sz <= 0) page_sz = 4096;
+            uint64_t total_bytes = calc_realistic_memtotal_kb(g_cfg.vfs.ram_gb) * 1024ULL;
+            uint64_t target_bytes = (name == _SC_AVPHYS_PAGES) ? ((total_bytes * 58ULL) / 100ULL) : total_bytes;
+            ScopedHookGuard guard;
+            if (guard) {
+                emit_probe("SYSCONF",
+                           name == _SC_AVPHYS_PAGES ? "_SC_AVPHYS_PAGES" : "_SC_PHYS_PAGES",
+                           std::to_string(g_cfg.vfs.ram_gb) + "GB");
+            }
+            return static_cast<long>(target_bytes / static_cast<uint64_t>(page_sz));
+        }
     }
     return orig_sysconf ? orig_sysconf(name) : sysconf(name);
 }
 
 int hook_uname(struct utsname *buf) {
     int ret = orig_uname ? orig_uname(buf) : uname(buf);
-    if (ret == 0 && buf && (g_cfg.vfs.enable_cpu || g_cfg.vfs.enable_vfs_nodes)) {
+    if (ret == 0 && buf && g_cfg.vfs.is_file_engine_active()) {
         bool modified = false;
-        if (g_cfg.vfs.enable_cpu && !g_cfg.vfs.cpu_arch.empty()) {
+        if (g_cfg.vfs.enable_cpu && g_cfg.vfs.cpu_mode != CpuSpoofMode::MINIMAL &&
+            !g_cfg.vfs.cpu_arch.empty()) {
             std::strncpy(buf->machine, g_cfg.vfs.cpu_arch.c_str(), sizeof(buf->machine) - 1);
             buf->machine[sizeof(buf->machine) - 1] = '\0';
             modified = true;
         }
-        if (!g_cfg.vfs.kernel_release.empty()) {
-            std::strncpy(buf->release, g_cfg.vfs.kernel_release.c_str(), sizeof(buf->release) - 1);
-            buf->release[sizeof(buf->release) - 1] = '\0';
-            modified = true;
-        }
-        if (!g_cfg.vfs.kernel_version.empty()) {
-            std::strncpy(buf->version, g_cfg.vfs.kernel_version.c_str(), sizeof(buf->version) - 1);
-            buf->version[sizeof(buf->version) - 1] = '\0';
-            modified = true;
+        if (g_cfg.vfs.enable_mem) {
+            if (!g_cfg.vfs.kernel_release.empty()) {
+                std::strncpy(buf->release, g_cfg.vfs.kernel_release.c_str(), sizeof(buf->release) - 1);
+                buf->release[sizeof(buf->release) - 1] = '\0';
+                modified = true;
+            }
+            if (!g_cfg.vfs.kernel_version.empty()) {
+                std::strncpy(buf->version, g_cfg.vfs.kernel_version.c_str(), sizeof(buf->version) - 1);
+                buf->version[sizeof(buf->version) - 1] = '\0';
+                modified = true;
+            }
         }
         if (modified) {
             ScopedHookGuard guard;

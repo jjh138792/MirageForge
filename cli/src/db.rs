@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const MAX_RUNTIME_STATUS_ROWS: i64 = 128;
 
 const KV_AUTO_SPOOF: &str = "auto_spoof";
@@ -36,6 +36,17 @@ fn secure_db_file_perms(db_path: &str) {
     }
 }
 
+fn table_has_column(tx: &Connection, table: &str, col_name: &str) -> rusqlite::Result<bool> {
+    let mut stmt = tx.prepare(&format!("PRAGMA table_info({})", table))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    for name in rows.flatten() {
+        if name.eq_ignore_ascii_case(col_name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     // 1. 先设置纯连接级无锁 PRAGMA，确保后续任何锁竞争都能正常等待 busy_timeout
     conn.execute_batch(
@@ -56,7 +67,7 @@ fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     if cur_ver < SCHEMA_VERSION {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ver_in_tx: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if ver_in_tx < SCHEMA_VERSION {
+        if ver_in_tx == 0 {
             tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS templates (
                      id          TEXT PRIMARY KEY,
@@ -69,14 +80,16 @@ fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
                      pkg              TEXT PRIMARY KEY,
                      tpl_id           TEXT NOT NULL,
                      enable_build     INTEGER NOT NULL DEFAULT 1,
-                     prop_mode        TEXT    NOT NULL DEFAULT 'mount_ns',
-                     enable_gl        INTEGER NOT NULL DEFAULT 1,
+                     prop_mode        TEXT    NOT NULL DEFAULT 'cow',
+                     enable_gl        INTEGER NOT NULL DEFAULT 0,
                      gpu_mode         TEXT    NOT NULL DEFAULT 'safe',
                      enable_hdr       INTEGER NOT NULL DEFAULT 0,
-                     enable_cpu       INTEGER NOT NULL DEFAULT 1,
-                     enable_mem       INTEGER NOT NULL DEFAULT 1,
-                     enable_vfs_nodes INTEGER NOT NULL DEFAULT 1,
-                     enable_mount_ns  INTEGER NOT NULL DEFAULT 1,
+                     enable_cpu       INTEGER NOT NULL DEFAULT 0,
+                     cpu_mode         TEXT    NOT NULL DEFAULT 'auto',
+                     enable_mem       INTEGER NOT NULL DEFAULT 0,
+                     vfs_mode         TEXT    NOT NULL DEFAULT 'off',
+                     enable_vfs_nodes INTEGER NOT NULL DEFAULT 0,
+                     enable_mount_ns  INTEGER NOT NULL DEFAULT 0,
                      enable_probe     INTEGER NOT NULL DEFAULT 0,
                      sdk_spoof        INTEGER NOT NULL DEFAULT 0,
                      refresh_rate     INTEGER NOT NULL DEFAULT 0,
@@ -113,7 +126,30 @@ fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
                      updated_at INTEGER NOT NULL
                  );
 
-                 PRAGMA user_version = 1;",
+                 PRAGMA user_version = 2;",
+            )?;
+        } else if ver_in_tx == 1 {
+            if !table_has_column(&tx, "routes", "vfs_mode")? {
+                tx.execute(
+                    "ALTER TABLE routes ADD COLUMN vfs_mode TEXT NOT NULL DEFAULT 'off'",
+                    [],
+                )?;
+            }
+            if !table_has_column(&tx, "routes", "cpu_mode")? {
+                tx.execute(
+                    "ALTER TABLE routes ADD COLUMN cpu_mode TEXT NOT NULL DEFAULT 'auto'",
+                    [],
+                )?;
+            }
+            // 按 v1 存量路由位无损回填 vfs_mode
+            tx.execute_batch(
+                "UPDATE routes
+                 SET vfs_mode = CASE
+                     WHEN (enable_cpu != 0 OR enable_mem != 0 OR enable_vfs_nodes != 0) AND enable_mount_ns != 0 THEN 'mount_ns'
+                     WHEN (enable_cpu != 0 OR enable_mem != 0 OR enable_vfs_nodes != 0) THEN 'plt'
+                     ELSE 'off'
+                 END;
+                 PRAGMA user_version = 2;",
             )?;
         }
         tx.commit()?;
@@ -249,6 +285,17 @@ pub fn parse_legacy_routes_text(routes_raw: &str) -> BTreeMap<String, AppRoute> 
                 .map(|s| sanitize_process_rules(&s))
                 .unwrap_or_default();
 
+            let legacy_mount_ns = parts.get(8).copied() == Some("1");
+            let vfs_mode = if cpu || mem || vfs_nodes {
+                if legacy_mount_ns {
+                    "mount_ns".into()
+                } else {
+                    "plt".into()
+                }
+            } else {
+                "off".into()
+            };
+
             let mut r = AppRoute {
                 pkg_name: parts[0].to_string(),
                 tpl_id: parts[1].to_string(),
@@ -257,15 +304,17 @@ pub fn parse_legacy_routes_text(routes_raw: &str) -> BTreeMap<String, AppRoute> 
                 cow_prop: false,
                 gl: parts[3] == "1",
                 gpu_mode,
-                vfs: cpu || mem || vfs_nodes,
+                vfs: false,
+                vfs_mode,
                 cpu,
+                cpu_mode: "auto".into(),
                 mem,
-                vfs_nodes,
+                vfs_nodes: false,
                 probe: parts[5] == "1",
                 sdk_spoof: parts.get(6).copied() == Some("1"),
                 hdr_spoof,
                 refresh_rate: sanitize_refresh_rate(raw_col7),
-                mount_ns: parts.get(8).copied() == Some("1"),
+                mount_ns: false,
                 process_scope,
                 process_rules,
                 overrides,
@@ -432,14 +481,14 @@ pub fn migrate_legacy_files_if_needed(conn: &mut Connection) -> rusqlite::Result
         let mut stmt = tx.prepare(
             "INSERT OR REPLACE INTO routes (
                  pkg, tpl_id, enable_build, prop_mode, enable_gl, gpu_mode, enable_hdr,
-                 enable_cpu, enable_mem, enable_vfs_nodes, enable_mount_ns, enable_probe,
-                 sdk_spoof, refresh_rate, process_scope, process_rules,
+                 enable_cpu, cpu_mode, enable_mem, vfs_mode, enable_vfs_nodes, enable_mount_ns,
+                 enable_probe, sdk_spoof, refresh_rate, process_scope, process_rules,
                  sim_mode, sim_config_json, overrides_json, updated_at
              ) VALUES (
                  ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                 ?8, ?9, ?10, ?11, ?12,
-                 ?13, ?14, ?15, ?16,
-                 'off', '{}', ?17, ?18
+                 ?8, ?9, ?10, ?11, ?12, ?13,
+                 ?14, ?15, ?16, ?17, ?18,
+                 'off', '{}', ?19, ?20
              )",
         )?;
         for (pkg, r) in &routes {
@@ -460,7 +509,9 @@ pub fn migrate_legacy_files_if_needed(conn: &mut Connection) -> rusqlite::Result
                 r.gpu_mode,
                 r.hdr_spoof as i64,
                 r.cpu as i64,
+                r.cpu_mode,
                 r.mem as i64,
+                r.vfs_mode,
                 r.vfs_nodes as i64,
                 r.mount_ns as i64,
                 r.probe as i64,
@@ -573,8 +624,8 @@ pub fn load_full_state_from_conn(
     {
         let mut stmt = conn.prepare(
             "SELECT pkg, tpl_id, enable_build, prop_mode, enable_gl, gpu_mode, enable_hdr,
-                    enable_cpu, enable_mem, enable_vfs_nodes, enable_mount_ns, enable_probe,
-                    sdk_spoof, refresh_rate, process_scope, process_rules, overrides_json
+                    enable_cpu, cpu_mode, enable_mem, vfs_mode, enable_vfs_nodes, enable_mount_ns,
+                    enable_probe, sdk_spoof, refresh_rate, process_scope, process_rules, overrides_json
              FROM routes ORDER BY pkg ASC",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -586,15 +637,17 @@ pub fn load_full_state_from_conn(
             let gpu_mode: String = row.get(5)?;
             let hdr_spoof: i64 = row.get(6)?;
             let cpu: i64 = row.get(7)?;
-            let mem: i64 = row.get(8)?;
-            let vfs_nodes: i64 = row.get(9)?;
-            let mount_ns: i64 = row.get(10)?;
-            let probe: i64 = row.get(11)?;
-            let sdk_spoof: i64 = row.get(12)?;
-            let refresh_rate: i64 = row.get(13)?;
-            let process_scope: String = row.get(14)?;
-            let process_rules: String = row.get(15)?;
-            let overrides_json: String = row.get(16)?;
+            let cpu_mode: String = row.get(8)?;
+            let mem: i64 = row.get(9)?;
+            let vfs_mode: String = row.get(10)?;
+            let _vfs_nodes: i64 = row.get(11)?;
+            let _mount_ns: i64 = row.get(12)?;
+            let probe: i64 = row.get(13)?;
+            let sdk_spoof: i64 = row.get(14)?;
+            let refresh_rate: i64 = row.get(15)?;
+            let process_scope: String = row.get(16)?;
+            let process_rules: String = row.get(17)?;
+            let overrides_json: String = row.get(18)?;
 
             let overrides = serde_json::from_str::<AppOverrides>(&overrides_json)
                 .unwrap_or_default();
@@ -607,15 +660,17 @@ pub fn load_full_state_from_conn(
                 cow_prop: false,
                 gl: gl != 0,
                 gpu_mode,
-                vfs: cpu != 0 || mem != 0 || vfs_nodes != 0,
+                vfs: false,
+                vfs_mode,
                 cpu: cpu != 0,
+                cpu_mode,
                 mem: mem != 0,
-                vfs_nodes: vfs_nodes != 0,
+                vfs_nodes: false,
                 probe: probe != 0,
                 sdk_spoof: sdk_spoof != 0,
                 hdr_spoof: hdr_spoof != 0,
                 refresh_rate: sanitize_refresh_rate(refresh_rate as i32),
-                mount_ns: mount_ns != 0,
+                mount_ns: false,
                 process_scope,
                 process_rules,
                 overrides,
@@ -662,14 +717,14 @@ pub fn save_full_state_to_conn(
         let mut stmt = tx.prepare(
             "INSERT INTO routes (
                  pkg, tpl_id, enable_build, prop_mode, enable_gl, gpu_mode, enable_hdr,
-                 enable_cpu, enable_mem, enable_vfs_nodes, enable_mount_ns, enable_probe,
-                 sdk_spoof, refresh_rate, process_scope, process_rules,
+                 enable_cpu, cpu_mode, enable_mem, vfs_mode, enable_vfs_nodes, enable_mount_ns,
+                 enable_probe, sdk_spoof, refresh_rate, process_scope, process_rules,
                  sim_mode, sim_config_json, overrides_json, updated_at
              ) VALUES (
                  ?1, ?2, ?3, ?4, ?5, ?6, ?7,
-                 ?8, ?9, ?10, ?11, ?12,
-                 ?13, ?14, ?15, ?16,
-                 'off', '{}', ?17, ?18
+                 ?8, ?9, ?10, ?11, ?12, ?13,
+                 ?14, ?15, ?16, ?17, ?18,
+                 'off', '{}', ?19, ?20
              )",
         )?;
         for (pkg, r) in routes {
@@ -690,7 +745,9 @@ pub fn save_full_state_to_conn(
                 r.gpu_mode,
                 r.hdr_spoof as i64,
                 r.cpu as i64,
+                r.cpu_mode,
                 r.mem as i64,
+                r.vfs_mode,
                 r.vfs_nodes as i64,
                 r.mount_ns as i64,
                 r.probe as i64,
@@ -930,7 +987,6 @@ mod tests {
         );
         let mut conn = open_db_at(&tmp).expect("open temp sqlite db");
 
-        // 验证已是 WAL 且重复打开不争抢写锁（即使另一连接正持有 IMMEDIATE 写事务，只读打开也能顺利完成）
         let mode: String = conn
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .expect("query journal_mode");
@@ -962,20 +1018,22 @@ mod tests {
         let mut route = AppRoute {
             pkg_name: "com.example.app".into(),
             tpl_id: "tpl_a".into(),
-            build: true,
-            prop_mode: "mount_ns".into(),
+            build: false,
+            prop_mode: "cow".into(),
             cow_prop: false,
             gl: true,
             gpu_mode: "full".into(),
-            vfs: true,
+            vfs: false,
+            vfs_mode: "off".into(),
             cpu: true,
-            mem: true,
-            vfs_nodes: true,
+            cpu_mode: "minimal".into(),
+            mem: false,
+            vfs_nodes: false,
             probe: false,
             sdk_spoof: false,
             hdr_spoof: true,
             refresh_rate: 120,
-            mount_ns: true,
+            mount_ns: false,
             process_scope: "custom".into(),
             process_rules: "+main,-:push".into(),
             overrides: AppOverrides {
@@ -1000,14 +1058,78 @@ mod tests {
         assert_eq!(loaded_tpls["tpl_a"].model, "QA-150");
         assert_eq!(loaded_routes.len(), 1);
         let lr = &loaded_routes["com.example.app"];
-        assert_eq!(lr.prop_mode, "mount_ns");
+        assert!(!lr.build);
+        assert!(lr.cpu);
+        assert_eq!(lr.cpu_mode, "minimal");
+        assert_eq!(lr.prop_mode, "cow");
+        assert!(lr.cow_prop);
+        assert_eq!(lr.vfs_mode, "off");
+        assert!(!lr.vfs);
+        assert!(!lr.mount_ns);
         assert_eq!(lr.gpu_mode, "full");
         assert_eq!(lr.process_scope, "custom");
         assert_eq!(lr.process_rules, "+main,-:push");
         assert_eq!(lr.overrides.ram_gb, Some(24));
         assert_eq!(lr.overrides.custom_props, "ro.demo.flag=0");
         assert!(loaded_auto.enabled);
-        assert_eq!(loaded_auto.tpl_id, "tpl_a");
+        assert!(loaded_auto.build);
+        assert!(!loaded_auto.gl);
+        assert!(!loaded_auto.cpu);
+        assert!(!loaded_auto.mem);
+        assert_eq!(loaded_auto.prop_mode, "cow");
+        assert_eq!(loaded_auto.vfs_mode, "mount_ns");
+
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(format!("{}-wal", tmp));
+        let _ = fs::remove_file(format!("{}-shm", tmp));
+    }
+
+    #[test]
+    fn test_sqlite_v1_to_v2_migration() {
+        let tmp = format!(
+            "/tmp/mirage_test_v1v2_{}_{}.db",
+            process::id(),
+            unix_now_sec()
+        );
+        {
+            let conn = Connection::open(&tmp).expect("create v1 db");
+            conn.execute_batch(
+                "CREATE TABLE templates (id TEXT PRIMARY KEY, name TEXT NOT NULL, data_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE routes (
+                     pkg TEXT PRIMARY KEY, tpl_id TEXT NOT NULL, enable_build INTEGER NOT NULL,
+                     prop_mode TEXT NOT NULL, enable_gl INTEGER NOT NULL, gpu_mode TEXT NOT NULL,
+                     enable_hdr INTEGER NOT NULL, enable_cpu INTEGER NOT NULL, enable_mem INTEGER NOT NULL,
+                     enable_vfs_nodes INTEGER NOT NULL, enable_mount_ns INTEGER NOT NULL,
+                     enable_probe INTEGER NOT NULL, sdk_spoof INTEGER NOT NULL, refresh_rate INTEGER NOT NULL,
+                     process_scope TEXT NOT NULL, process_rules TEXT NOT NULL, sim_mode TEXT NOT NULL,
+                     sim_config_json TEXT NOT NULL, overrides_json TEXT NOT NULL, updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE runtime_status (pkg TEXT PRIMARY KEY, timestamp INTEGER NOT NULL, pid INTEGER NOT NULL, prop_req TEXT NOT NULL, prop_eff TEXT NOT NULL, prop_verified INTEGER NOT NULL, prop_inserted INTEGER NOT NULL, vfs_mounted INTEGER NOT NULL, vfs_requested INTEGER NOT NULL, live_nodes INTEGER NOT NULL, zero_residence INTEGER NOT NULL, diag TEXT NOT NULL);
+                 CREATE TABLE kv_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO templates VALUES ('t1', 'T1', '{\"id\":\"t1\",\"name\":\"T1\"}', 1);
+                 INSERT INTO routes VALUES ('app.ns', 't1', 1, 'mount_ns', 0, 'safe', 0, 1, 1, 1, 1, 0, 0, 0, 'smart', '', 'off', '{}', '{}', 1);
+                 INSERT INTO routes VALUES ('app.plt', 't1', 1, 'cow', 0, 'safe', 0, 1, 0, 0, 0, 0, 0, 0, 'smart', '', 'off', '{}', '{}', 1);
+                 INSERT INTO routes VALUES ('app.prop', 't1', 1, 'cow', 0, 'safe', 0, 0, 0, 0, 0, 0, 0, 0, 'smart', '', 'off', '{}', '{}', 1);
+                 PRAGMA user_version = 1;",
+            )
+            .expect("seed v1 db");
+        }
+
+        let conn = open_db_at(&tmp).expect("upgrade v1 -> v2");
+        let ver: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .expect("query user_version");
+        assert_eq!(ver, 2);
+
+        let (_, routes, _) = load_full_state_from_conn(&conn).expect("load upgraded routes");
+        assert_eq!(routes["app.ns"].vfs_mode, "mount_ns");
+        assert!(routes["app.ns"].mount_ns);
+        assert_eq!(routes["app.plt"].vfs_mode, "plt");
+        assert!(routes["app.plt"].vfs);
+        assert!(!routes["app.plt"].mount_ns);
+        assert_eq!(routes["app.prop"].vfs_mode, "off");
+        assert!(!routes["app.prop"].vfs);
+        assert_eq!(routes["app.ns"].cpu_mode, "auto");
 
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(format!("{}-wal", tmp));
@@ -1031,6 +1153,8 @@ mod tests {
         let r = &map["flar2.devcheck"];
         assert_eq!(r.tpl_id, "vivo_x200_pro");
         assert_eq!(r.prop_mode, "mount_ns");
+        assert_eq!(r.vfs_mode, "mount_ns");
+        assert_eq!(r.cpu_mode, "auto");
         assert_eq!(r.gpu_mode, "full");
         assert_eq!(r.process_scope, "custom");
         assert_eq!(r.process_rules, "+main,-:webview");

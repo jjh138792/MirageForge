@@ -63,6 +63,10 @@ pub struct AuditReport {
     pub tpl_id: String,
     #[serde(rename = "propMode")]
     pub prop_mode: String,
+    #[serde(rename = "vfsMode")]
+    pub vfs_mode: String,
+    #[serde(rename = "cpuMode")]
+    pub cpu_mode: String,
     #[serde(rename = "gpuMode")]
     pub gpu_mode: String,
     #[serde(rename = "mountNs")]
@@ -465,7 +469,7 @@ pub fn audit_package(pkg: &str) -> AuditReport {
     if let Some(mp) = main_proc {
         let want_prop_ns = route
             .as_ref()
-            .map(|r| r.build && r.prop_mode == "mount_ns")
+            .map(|r| r.has_any_prop_domain() && r.prop_mode == "mount_ns")
             .unwrap_or(false);
         let (status, summary, detail, scode, dcode, params) = if mp.prop_vma_private == 0 && mp.prop_dirty_kb == 0 {
             (
@@ -536,10 +540,17 @@ pub fn audit_package(pkg: &str) -> AuditReport {
     // 4. 私有隔离挂载态 (mountinfo)
     if let Some(mp) = main_proc {
         let total_vfs_m = mp.proc_mounts + mp.sys_mounts;
-        let want_vfs_ns = route.as_ref().map(|r| r.vfs && r.mount_ns).unwrap_or(false);
+        let any_vfs_ns = route
+            .as_ref()
+            .map(|r| r.vfs && r.vfs_mode == "mount_ns")
+            .unwrap_or(false);
+        let expect_vfs_mounts = route
+            .as_ref()
+            .map(|r| (r.cpu || r.mem) && r.vfs && r.vfs_mode == "mount_ns")
+            .unwrap_or(false);
         let want_prop_ns = route
             .as_ref()
-            .map(|r| r.build && r.prop_mode == "mount_ns")
+            .map(|r| r.has_any_prop_domain() && r.prop_mode == "mount_ns")
             .unwrap_or(false);
 
         let (status, summary, detail, scode, dcode, params) = if route.is_none() {
@@ -565,8 +576,31 @@ pub fn audit_package(pkg: &str) -> AuditReport {
                     ]),
                 )
             }
-        } else if want_vfs_ns && total_vfs_m == 0 {
-            suggestions.push("已开启 VFS MountNS 但内核未见 /proc 或 /sys 私有挂载，已自动回退 PLT，请核查飞行记录仪 Stage 3。".into());
+        } else if !any_vfs_ns && !want_prop_ns {
+            if total_vfs_m == 0 && mp.prop_mounts == 0 {
+                (
+                    "pass",
+                    "无需挂载：0 私有挂载".into(),
+                    "当前引擎策略未启用 MountNS，与宿主机挂载树完全一致".into(),
+                    "mnt_not_requested",
+                    "mnt_not_requested_detail",
+                    BTreeMap::new(),
+                )
+            } else {
+                (
+                    "warn",
+                    format!("未启用 MountNS 但存在残留挂载 vfs={} prop={}", total_vfs_m, mp.prop_mounts),
+                    "请重启目标应用".into(),
+                    "mnt_native_residue",
+                    "mnt_restart_app",
+                    make_params(&[
+                        ("vfs", total_vfs_m.to_string()),
+                        ("prop", mp.prop_mounts.to_string()),
+                    ]),
+                )
+            }
+        } else if expect_vfs_mounts && total_vfs_m == 0 {
+            suggestions.push("已开启 VFS MountNS 但内核未见 /proc 或 /sys 私有挂载（已禁用静默回退 PLT），请核查飞行记录仪 Stage 3。".into());
             suggestion_codes.push("sug_vfs_ns_fallback".into());
             (
                 "warn",
@@ -707,7 +741,21 @@ pub fn audit_package(pkg: &str) -> AuditReport {
         tpl_id: route.as_ref().map(|r| r.tpl_id.clone()).unwrap_or_default(),
         prop_mode: route
             .as_ref()
-            .map(|r| if r.build { r.prop_mode.clone() } else { "off".into() })
+            .map(|r| {
+                if r.has_any_prop_domain() {
+                    r.prop_mode.clone()
+                } else {
+                    "off".into()
+                }
+            })
+            .unwrap_or_else(|| "off".into()),
+        vfs_mode: route
+            .as_ref()
+            .map(|r| if r.vfs { r.vfs_mode.clone() } else { "off".into() })
+            .unwrap_or_else(|| "off".into()),
+        cpu_mode: route
+            .as_ref()
+            .map(|r| if r.cpu { r.cpu_mode.clone() } else { "off".into() })
             .unwrap_or_else(|| "off".into()),
         gpu_mode: route
             .as_ref()

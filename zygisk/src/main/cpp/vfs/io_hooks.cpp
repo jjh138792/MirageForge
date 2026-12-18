@@ -22,12 +22,7 @@ namespace mirage {
 
 namespace {
 
-bool has_any_io_vfs_work() noexcept {
-    return g_cfg.has_effective_vfs_work() ||
-           (g_cfg.build.enabled && !g_cfg.build.prop_map.empty());
-}
-
-// 伪造与虚拟路径一致的内核文件系统魔数（防止反作弊检查 statfs/fstatfs.f_type 发现 tmpfs/memfd）
+// 伪造与虚拟路径一致的内核文件系统魔数（仅在显式 PLT 模式下防 statfs/fstatfs 发现 memfd）
 template <typename StatfsT>
 void patch_virtual_statfs_magic(const std::string &norm, StatfsT *buf) noexcept {
     if (!buf || norm.empty()) return;
@@ -39,7 +34,8 @@ void patch_virtual_statfs_magic(const std::string &norm, StatfsT *buf) noexcept 
 }
 
 int open_cloaked_vfs_fd_norm(const std::string &norm) {
-    if (norm.empty() || !has_any_io_vfs_work()) return -1;
+    // 严格遵守零静默回退铁律：文件 I/O PLT 仅在用户显式选择 VfsSpoofMode::PLT 时激活
+    if (norm.empty() || !g_cfg.vfs.is_plt_active() || !g_cfg.has_effective_vfs_work()) return -1;
     if (is_ns_mounted_path(norm)) {
         emit_probe("VFS_MOUNT_NS", norm, "Served by Kernel Bind-Mount");
         return -1;
@@ -69,7 +65,7 @@ int open_cloaked_vfs_fd_norm(const std::string &norm) {
 }
 
 int open_cloaked_vfs_fd(const char *raw_path) {
-    if (__builtin_expect(!is_vfs_candidate_prefix(raw_path), 1)) return -1;
+    if (__builtin_expect(!g_cfg.vfs.is_plt_active() || !is_vfs_candidate_prefix(raw_path), 1)) return -1;
     return open_cloaked_vfs_fd_norm(normalize_vfs_path(raw_path));
 }
 
@@ -91,28 +87,35 @@ void refresh_dynamic_freq_fd_on_rewind(int fd) {
 
 bool synthesize_vfs_node_on_demand(const std::string &norm, std::string *out_content, int *out_dyn_core) {
     if (norm.empty() || !out_content) return false;
-    if (!has_any_io_vfs_work()) return false;
+    if (!g_cfg.vfs.is_file_engine_active()) return false;
     if (out_dyn_core) *out_dyn_core = -1;
 
-    if ((g_cfg.vfs.enable_cpu || g_cfg.vfs.enable_vfs_nodes) &&
+    // 1. CPU 拓扑与频率域（MINIMAL 极简档仅开放 /proc/cpuinfo）
+    if (g_cfg.vfs.enable_cpu &&
+        (g_cfg.vfs.cpu_mode != CpuSpoofMode::MINIMAL || norm == "/proc/cpuinfo") &&
         synthesize_cpu_vfs_node(norm, out_content, out_dyn_core)) {
         return true;
     }
-    if ((g_cfg.vfs.enable_mem || g_cfg.vfs.enable_vfs_nodes) &&
-        synthesize_mem_soc_vfs_node(norm, out_content)) {
+
+    // 2. 内存与内核信息域 / CPU soc0 / GPU gpu_model（内部按各域严格门控）
+    if (synthesize_mem_soc_vfs_node(norm, out_content)) {
         return true;
     }
-    if (norm.rfind("/proc/", 0) == 0 && sanitize_live_proc_file(norm, out_content)) {
-        return true;
-    }
-    if (g_cfg.build.enabled && synthesize_build_prop_vfs_node(norm, out_content)) {
-        return true;
+
+    // 3. 仅在显式 PLT 模式下按需净化 /proc 与 build.prop 文本，MountNS 模式下严格零 Hook
+    if (g_cfg.vfs.is_plt_active()) {
+        if (norm.rfind("/proc/", 0) == 0 && sanitize_live_proc_file(norm, out_content)) {
+            return true;
+        }
+        if (g_cfg.build.any_prop_enabled() && synthesize_build_prop_vfs_node(norm, out_content)) {
+            return true;
+        }
     }
     return false;
 }
 
 int hook_open(const char *pathname, int flags, mode_t mode) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() && is_vfs_candidate_prefix(pathname), 0)) {
         ScopedHookGuard guard;
         if (guard) {
             int fake_fd = open_cloaked_vfs_fd(pathname);
@@ -123,7 +126,7 @@ int hook_open(const char *pathname, int flags, mode_t mode) {
 }
 
 int hook_open64(const char *pathname, int flags, mode_t mode) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() && is_vfs_candidate_prefix(pathname), 0)) {
         ScopedHookGuard guard;
         if (guard) {
             int fake_fd = open_cloaked_vfs_fd(pathname);
@@ -134,7 +137,7 @@ int hook_open64(const char *pathname, int flags, mode_t mode) {
 }
 
 int hook_open_2(const char *pathname, int flags) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() && is_vfs_candidate_prefix(pathname), 0)) {
         ScopedHookGuard guard;
         if (guard) {
             int fake_fd = open_cloaked_vfs_fd(pathname);
@@ -145,7 +148,8 @@ int hook_open_2(const char *pathname, int flags) {
 }
 
 int hook_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() &&
+                         (is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname)), 0)) {
         ScopedHookGuard guard;
         if (guard) {
             int fake_fd = open_cloaked_vfs_fd_norm(resolve_dirfd_path_fast(dirfd, pathname));
@@ -156,7 +160,8 @@ int hook_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
 }
 
 int hook_openat64(int dirfd, const char *pathname, int flags, mode_t mode) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() &&
+                         (is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname)), 0)) {
         ScopedHookGuard guard;
         if (guard) {
             int fake_fd = open_cloaked_vfs_fd_norm(resolve_dirfd_path_fast(dirfd, pathname));
@@ -167,7 +172,8 @@ int hook_openat64(int dirfd, const char *pathname, int flags, mode_t mode) {
 }
 
 int hook_openat_2(int dirfd, const char *pathname, int flags) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() &&
+                         (is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname)), 0)) {
         ScopedHookGuard guard;
         if (guard) {
             int fake_fd = open_cloaked_vfs_fd_norm(resolve_dirfd_path_fast(dirfd, pathname));
@@ -178,7 +184,8 @@ int hook_openat_2(int dirfd, const char *pathname, int flags) {
 }
 
 int hook_openat64_2(int dirfd, const char *pathname, int flags) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() &&
+                         (is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname)), 0)) {
         ScopedHookGuard guard;
         if (guard) {
             int fake_fd = open_cloaked_vfs_fd_norm(resolve_dirfd_path_fast(dirfd, pathname));
@@ -189,7 +196,7 @@ int hook_openat64_2(int dirfd, const char *pathname, int flags) {
 }
 
 FILE *hook_fopen(const char *pathname, const char *mode) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() && is_vfs_candidate_prefix(pathname), 0)) {
         ScopedHookGuard guard;
         if (guard) {
             int fake_fd = open_cloaked_vfs_fd(pathname);
@@ -241,7 +248,7 @@ off64_t hook_lseek64(int fd, off64_t offset, int whence) {
 }
 
 int hook_access(const char *pathname, int mode) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() && is_vfs_candidate_prefix(pathname), 0)) {
         ScopedHookGuard guard;
         std::string norm = normalize_vfs_path(pathname);
         if (guard && !is_ns_mounted_path(norm)) {
@@ -253,7 +260,8 @@ int hook_access(const char *pathname, int mode) {
 }
 
 int hook_faccessat(int dirfd, const char *pathname, int mode, int flags) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() &&
+                         (is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname)), 0)) {
         ScopedHookGuard guard;
         std::string norm = resolve_dirfd_path_fast(dirfd, pathname);
         if (guard && !is_ns_mounted_path(norm)) {
@@ -265,7 +273,7 @@ int hook_faccessat(int dirfd, const char *pathname, int mode, int flags) {
 }
 
 int hook_stat(const char *pathname, struct stat *statbuf) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() && is_vfs_candidate_prefix(pathname), 0)) {
         ScopedHookGuard guard;
         std::string norm = normalize_vfs_path(pathname);
         if (guard && statbuf && !is_ns_mounted_path(norm)) {
@@ -280,7 +288,7 @@ int hook_stat(const char *pathname, struct stat *statbuf) {
 }
 
 int hook_stat64(const char *pathname, struct stat64 *statbuf) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() && is_vfs_candidate_prefix(pathname), 0)) {
         ScopedHookGuard guard;
         std::string norm = normalize_vfs_path(pathname);
         if (guard && statbuf && !is_ns_mounted_path(norm)) {
@@ -303,7 +311,8 @@ int hook_lstat64(const char *pathname, struct stat64 *statbuf) {
 }
 
 int hook_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flags) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() &&
+                         (is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname)), 0)) {
         ScopedHookGuard guard;
         std::string norm = resolve_dirfd_path_fast(dirfd, pathname);
         if (guard && statbuf && !is_ns_mounted_path(norm)) {
@@ -318,7 +327,8 @@ int hook_fstatat(int dirfd, const char *pathname, struct stat *statbuf, int flag
 }
 
 int hook_fstatat64(int dirfd, const char *pathname, struct stat64 *statbuf, int flags) {
-    if (__builtin_expect(is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname), 0)) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() &&
+                         (is_vfs_candidate_prefix(pathname) || is_cpufreq_relative_candidate(pathname)), 0)) {
         ScopedHookGuard guard;
         std::string norm = resolve_dirfd_path_fast(dirfd, pathname);
         if (guard && statbuf && !is_ns_mounted_path(norm)) {
@@ -348,7 +358,7 @@ int hook_fstat64(int fd, struct stat64 *statbuf) {
 
 int hook_statfs(const char *path, struct statfs *buf) {
     int ret = orig_statfs ? orig_statfs(path, buf) : statfs(path, buf);
-    if (ret == 0 && buf && __builtin_expect(is_vfs_candidate_prefix(path), 0)) {
+    if (ret == 0 && buf && __builtin_expect(g_cfg.vfs.is_plt_active() && is_vfs_candidate_prefix(path), 0)) {
         ScopedHookGuard guard;
         if (guard) {
             std::string norm = normalize_vfs_path(path);
@@ -362,7 +372,7 @@ int hook_statfs(const char *path, struct statfs *buf) {
 
 int hook_statfs64(const char *path, struct statfs64 *buf) {
     int ret = orig_statfs64 ? orig_statfs64(path, buf) : statfs64(path, buf);
-    if (ret == 0 && buf && __builtin_expect(is_vfs_candidate_prefix(path), 0)) {
+    if (ret == 0 && buf && __builtin_expect(g_cfg.vfs.is_plt_active() && is_vfs_candidate_prefix(path), 0)) {
         ScopedHookGuard guard;
         if (guard) {
             std::string norm = normalize_vfs_path(path);

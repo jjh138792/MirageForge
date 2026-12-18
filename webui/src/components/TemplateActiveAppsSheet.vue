@@ -11,6 +11,8 @@ import { useI18n } from '../i18n';
 import { triggerHaptic, showToast } from '../bridge/ksu-io';
 import {
   mirageStore,
+  hasAnyPropDomain,
+  hasAnyFileDomain,
   updateAppRouteViaCli,
   forceStopApp,
   type DeviceTemplate,
@@ -39,13 +41,23 @@ const boundApps = computed(() => {
     .map(([pkg, route]) => {
       const info = appInfoMap.get(pkg);
       const flags: string[] = [];
-      if (route.build) flags.push(t('tplActive.flagProps'));
-      if (route.cowProp) flags.push('COW');
-      if (route.cpu) flags.push('CPU');
-      if (route.gl) flags.push('GPU');
-      if (route.mem) flags.push(t('tplActive.flagMem'));
-      if (route.vfsNodes) {
-        flags.push(route.mountNs ? t('tplActive.flagNodesMountNs') : t('tplActive.flagNodes'));
+      if (hasAnyPropDomain(route)) {
+        const modeTxt = route.propMode === 'mount_ns' ? 'MountNS' : route.propMode === 'cow' ? 'COW' : 'Hook';
+        flags.push(t('appsView.badgeProp', { mode: modeTxt }));
+      }
+      if (route.cpu) {
+        flags.push(route.cpuMode === 'minimal' ? t('appsView.badgeCpuMin') : 'CPU');
+      }
+      if (route.gl) {
+        flags.push(route.gpuMode === 'full' ? t('appsView.badgeGpuFull') : t('appsView.badgeGpuSafe'));
+      }
+      if (route.mem) {
+        flags.push(t('appsView.badgeMem'));
+      }
+      if (hasAnyFileDomain(route)) {
+        if (route.vfsMode === 'mount_ns') flags.push(t('appsView.badgeFileMountNs'));
+        else if (route.vfsMode === 'plt') flags.push(t('appsView.badgeFilePlt'));
+        else flags.push(t('appsView.badgeFileOff'));
       }
       return {
         pkg,

@@ -3,15 +3,20 @@
 // MirageForge: https://github.com/jjh138792/MirageForge
 
 import {
+  hasAnyFileDomain,
+  hasAnyPropDomain,
   isAppOverridesEmpty,
   normalizeAppOverrides,
+  sanitizeCpuMode,
   sanitizeGpuMode,
   sanitizeProcessRules,
   sanitizeProcessScope,
   sanitizePropMode,
   sanitizeRefreshRate,
+  sanitizeVfsMode,
   type AppRoute,
   type DeviceTemplate,
+  type VfsSpoofMode,
 } from './types';
 
 export function encodeBase64Std(text: string): string {
@@ -108,20 +113,36 @@ export const normalizeTemplateVulkanFields = normalizeTemplateFields;
 
 export function normalizeAppRoute(raw: Partial<AppRoute> & { tplId: string }): AppRoute {
   const build = raw.build !== false;
-  const legacyVfs = raw.vfs !== false;
+  const gl = Boolean(raw.gl);
+  const legacyVfs = Boolean(raw.vfs);
   const cpu = typeof raw.cpu === 'boolean' ? raw.cpu : legacyVfs;
   const mem = typeof raw.mem === 'boolean' ? raw.mem : legacyVfs;
-  const vfsNodes = typeof raw.vfsNodes === 'boolean' ? raw.vfsNodes : legacyVfs;
-  const vfs = cpu || mem || vfsNodes;
-  const gl = raw.gl !== false;
+  const legacyVfsNodes = typeof raw.vfsNodes === 'boolean' ? raw.vfsNodes : legacyVfs;
 
-  const resolvedMode = raw.propMode
+  const anyProp = build || cpu || mem;
+  const anyFile = cpu || mem || gl;
+
+  const propMode = raw.propMode
     ? sanitizePropMode(raw.propMode)
     : raw.cowProp
     ? 'cow'
-    : 'hook';
-  const propMode = build ? resolvedMode : 'hook';
+    : 'cow';
+
+  let vfsMode: VfsSpoofMode;
+  if (raw.vfsMode && String(raw.vfsMode).trim().length > 0) {
+    vfsMode = sanitizeVfsMode(raw.vfsMode);
+  } else if (cpu || mem || legacyVfsNodes) {
+    vfsMode = raw.mountNs ? 'mount_ns' : 'plt';
+  } else {
+    vfsMode = 'off';
+  }
+  if (!anyFile) {
+    vfsMode = 'off';
+  }
+
+  const vfs = anyFile && vfsMode !== 'off';
   const gpuMode = gl ? sanitizeGpuMode(raw.gpuMode) : 'safe';
+  const cpuMode = cpu ? sanitizeCpuMode(raw.cpuMode) : 'auto';
   const processScope = sanitizeProcessScope(raw.processScope);
   const processRules = sanitizeProcessRules(raw.processRules);
   const overrides = normalizeAppOverrides(raw.overrides);
@@ -130,18 +151,20 @@ export function normalizeAppRoute(raw: Partial<AppRoute> & { tplId: string }): A
     tplId: String(raw.tplId),
     build,
     propMode,
-    cowProp: build && propMode === 'cow',
+    cowProp: anyProp && propMode === 'cow',
     gl,
     gpuMode,
     vfs,
+    vfsMode,
     cpu,
+    cpuMode,
     mem,
-    vfsNodes,
+    vfsNodes: vfs,
     probe: Boolean(raw.probe),
     sdkSpoof: Boolean(raw.sdkSpoof) && build,
     hdrSpoof: Boolean(raw.hdrSpoof) && (build || gl),
     refreshRate: build || gl ? sanitizeRefreshRate(raw.refreshRate) : 0,
-    mountNs: Boolean(raw.mountNs) && vfs,
+    mountNs: vfs && vfsMode === 'mount_ns',
     processScope,
   };
   if (processRules.length > 0) {
@@ -154,7 +177,7 @@ export function normalizeAppRoute(raw: Partial<AppRoute> & { tplId: string }): A
 }
 
 export function isRouteAnyEnabled(r: AppRoute): boolean {
-  return Boolean(r.build || r.gl || r.cpu || r.mem || r.vfsNodes || r.probe);
+  return Boolean(r.build || r.gl || r.cpu || r.mem || r.probe);
 }
 
 function parseFingerprintTypeTags(fp: string): [string, string] | null {
@@ -169,8 +192,23 @@ function parseFingerprintTypeTags(fp: string): [string, string] | null {
   return bt && tg ? [bt, tg] : null;
 }
 
+function isBlockedCustomProp(k: string, sdkSpoof: boolean): boolean {
+  if (!k || k.includes('lcd_density') || k.endsWith('.dpi')) return true;
+  if (
+    !sdkSpoof &&
+    (k.includes('build.version.sdk') ||
+      k.includes('build.version.release') ||
+      k.includes('first_api_level') ||
+      k.includes('preview_sdk') ||
+      k.includes('version.codename'))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * 与 Rust cli/src/compiler.rs 保持完全对齐的零侵入编译预览函数
+ * 与 Rust cli/src/compiler.rs 保持 1:1 完全对齐的编译预览函数
  * （真机落盘统一由 Rust CLI 执行，此函数仅用于前端预览 / 兼容导出）
  */
 export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRoute): string {
@@ -185,25 +223,34 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
     }
   };
 
-  const propMode = route.build ? route.propMode : 'hook';
+  const anyProp = hasAnyPropDomain(route);
+  const anyFile = hasAnyFileDomain(route);
+  const propMode = anyProp ? route.propMode : 'off';
+  const vfsMode: VfsSpoofMode = anyFile ? route.vfsMode : 'off';
+  const vfsActive = anyFile && vfsMode !== 'off';
+  const mountNsActive = vfsActive && vfsMode === 'mount_ns';
   const gpuMode = route.gl ? route.gpuMode : 'safe';
-  const anyVfs = route.cpu || route.mem || route.vfsNodes;
+  const cpuMode = route.cpu ? route.cpuMode : 'auto';
   const effectiveFps = sanitizeRefreshRate(route.refreshRate);
   const enableHdr = (route.build || route.gl) && route.hdrSpoof;
+  const effectiveSdkSpoof = route.build && route.sdkSpoof;
 
   push('META:ENABLE_BUILD', route.build ? '1' : '0');
+  push('META:ENABLE_PROP', anyProp ? '1' : '0');
   push('META:PROP_MODE', propMode);
-  push('META:ENABLE_COW_PROP', route.build && propMode === 'cow' ? '1' : '0');
+  push('META:ENABLE_COW_PROP', anyProp && propMode === 'cow' ? '1' : '0');
   push('META:ENABLE_GL', route.gl ? '1' : '0');
   if (route.gl) push('META:GPU_MODE', gpuMode);
   push('META:ENABLE_HDR', enableHdr ? '1' : '0');
-  push('META:ENABLE_VFS', anyVfs ? '1' : '0');
   push('META:ENABLE_CPU', route.cpu ? '1' : '0');
+  if (route.cpu) push('META:CPU_MODE', cpuMode);
   push('META:ENABLE_MEM', route.mem ? '1' : '0');
-  push('META:ENABLE_VFS_NODES', route.vfsNodes ? '1' : '0');
-  push('META:ENABLE_MOUNT_NS', anyVfs && route.mountNs ? '1' : '0');
+  push('META:VFS_MODE', vfsMode);
+  push('META:ENABLE_VFS', vfsActive ? '1' : '0');
+  push('META:ENABLE_VFS_NODES', vfsActive ? '1' : '0');
+  push('META:ENABLE_MOUNT_NS', mountNsActive ? '1' : '0');
   push('META:ENABLE_PROBE', route.probe ? '1' : '0');
-  push('META:FORCE_SPOOF_SDK', route.build && route.sdkSpoof ? '1' : '0');
+  push('META:FORCE_SPOOF_SDK', effectiveSdkSpoof ? '1' : '0');
   push('META:PROCESS_SCOPE', route.processScope);
   if (route.processScope === 'custom' && route.processRules) {
     push('META:PROCESS_RULES', route.processRules);
@@ -239,22 +286,48 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
   const ramGb = route.overrides?.ramGb && route.overrides.ramGb > 0 ? route.overrides.ramGb : tpl.RAM_GB;
   const cpuCores = route.overrides?.cpuCores && route.overrides.cpuCores > 0 ? route.overrides.cpuCores : tpl.CPU_CORES;
 
-  if (route.cpu || route.vfsNodes) {
+  if (vfsActive && route.cpu) {
     push('VFS:CPU_HARDWARE', tpl.CPU_HARDWARE);
     if (cpuCores > 0) push('VFS:CPU_CORES', cpuCores);
     if (tpl.CPU_MAX_FREQ > 0) push('VFS:CPU_MAX_FREQ', tpl.CPU_MAX_FREQ);
     push('VFS:CPU_CLUSTERS', tpl.CPU_CLUSTERS);
     push('VFS:SOC_ID', tpl.SOC_ID);
     push('VFS:SOC_MACHINE', tpl.SOC_MACHINE);
+  }
+
+  if (vfsActive && route.mem) {
+    if (ramGb > 0) push('VFS:RAM_GB', ramGb);
+    push('VFS:DDR_TYPE', tpl.DDR_TYPE);
+    push('VFS:DDR_VENDOR', tpl.DDR_VENDOR);
     push('VFS:KERNEL_RELEASE', tpl.KERNEL_RELEASE);
     push('VFS:KERNEL_VERSION', tpl.KERNEL_VERSION);
   }
 
-  if (route.mem) {
-    if (ramGb > 0) push('VFS:RAM_GB', ramGb);
-    push('VFS:DDR_TYPE', tpl.DDR_TYPE);
-    push('VFS:DDR_VENDOR', tpl.DDR_VENDOR);
-  }
+  const explicitCustomKeys = new Set<string>();
+  const explicitCustomLines: string[] = [];
+  const collectCustomBlock = (block?: string) => {
+    if (!block) return;
+    for (const raw of block.split(/\r?\n/)) {
+      const tr = raw.trim();
+      if (!tr || tr.startsWith('#')) continue;
+      const eq = tr.indexOf('=');
+      if (eq > 0) {
+        const k = tr.slice(0, eq).trim();
+        if (isBlockedCustomProp(k, effectiveSdkSpoof)) continue;
+        explicitCustomKeys.add(k);
+        explicitCustomLines.push(tr);
+      }
+    }
+  };
+  if (route.build) collectCustomBlock(tpl.CUSTOM_PROPS);
+  if (anyProp) collectCustomBlock(route.overrides?.customProps);
+
+  const pushProp = (k: string, v: string | number | undefined, patchOnly: boolean) => {
+    const kt = k.trim();
+    const vt = v === undefined ? '' : String(v).trim();
+    if (!kt || vt.length === 0 || explicitCustomKeys.has(kt)) return;
+    lines.push(patchOnly ? `PROP_PATCH:${kt}=${vt}` : `${kt}=${vt}`);
+  };
 
   if (route.build) {
     push('BUILD:MODEL', tpl.MODEL);
@@ -265,8 +338,6 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
     push('BUILD:HARDWARE', tpl.HARDWARE);
     push('BUILD:BOARD', tpl.BOARD);
     push('BUILD:BOOTLOADER', tpl.BOOTLOADER);
-    push('BUILD:SOC_MANUFACTURER', tpl.SOC_MANUFACTURER);
-    push('BUILD:SOC_MODEL', tpl.SOC_MODEL);
     push('BUILD:ID', tpl.BUILD_ID);
     push('BUILD:DISPLAY', tpl.DISPLAY_ID);
     push('BUILD:HOST', tpl.BUILD_HOST);
@@ -277,14 +348,14 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
     if (fpPair) {
       push('BUILD:TYPE', fpPair[0]);
       push('BUILD:TAGS', fpPair[1]);
-      push('ro.build.type', fpPair[0]);
-      push('ro.build.tags', fpPair[1]);
+      pushProp('ro.build.type', fpPair[0], false);
+      pushProp('ro.build.tags', fpPair[1], false);
     }
 
     const btMs = parseInt(tpl.BUILD_TIME.trim(), 10);
     if (Number.isFinite(btMs) && btMs > 0) {
       push('BUILD:TIME', btMs);
-      push('ro.build.date.utc', Math.floor(btMs / 1000));
+      pushProp('ro.build.date.utc', Math.floor(btMs / 1000), false);
     }
 
     const abiList = tpl.SUPPORTED_ABIS.split(',').map((s) => s.trim()).filter(Boolean);
@@ -293,21 +364,21 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
       const a64 = abiList.filter((a) => a.includes('64'));
       const a32 = abiList.filter((a) => !a.includes('64'));
       push('BUILD:SUPPORTED_ABIS', joined);
-      push('ro.product.cpu.abi', abiList[0]);
-      push('ro.product.cpu.abilist', joined);
+      pushProp('ro.product.cpu.abi', abiList[0], false);
+      pushProp('ro.product.cpu.abilist', joined, false);
       if (a64.length > 0) {
         push('BUILD:SUPPORTED_64_BIT_ABIS', a64.join(','));
-        push('ro.product.cpu.abilist64', a64.join(','));
+        pushProp('ro.product.cpu.abilist64', a64.join(','), false);
       }
       if (a32.length > 0) {
         push('BUILD:SUPPORTED_32_BIT_ABIS', a32.join(','));
-        push('ro.product.cpu.abilist32', a32.join(','));
+        pushProp('ro.product.cpu.abilist32', a32.join(','), false);
       }
     }
 
     push('VERSION:INCREMENTAL', tpl.INCREMENTAL);
     push('VERSION:SECURITY_PATCH', tpl.SECURITY_PATCH);
-    if (route.sdkSpoof) {
+    if (effectiveSdkSpoof) {
       if (tpl.SDK_INT.trim()) {
         push('VERSION:CODENAME', 'REL');
         push('VERSION:PREVIEW_SDK_INT', '0');
@@ -318,90 +389,73 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
     }
 
     for (const part of ['', 'system.', 'vendor.', 'odm.', 'product.', 'system_ext.']) {
-      push(`ro.product.${part}model`, tpl.MODEL);
-      push(`ro.product.${part}brand`, tpl.BRAND);
-      push(`ro.product.${part}manufacturer`, tpl.MANUFACTURER);
-      push(`ro.product.${part}device`, tpl.DEVICE);
-      push(`ro.product.${part}name`, tpl.PRODUCT);
-      push(`ro.${part}build.id`, tpl.BUILD_ID);
-      push(`ro.${part}build.display.id`, tpl.DISPLAY_ID);
-      push(`ro.${part}build.version.incremental`, tpl.INCREMENTAL);
-      push(`ro.${part}build.fingerprint`, tpl.FINGERPRINT);
+      const isPartition = part.length > 0;
+      pushProp(`ro.product.${part}model`, tpl.MODEL, isPartition);
+      pushProp(`ro.product.${part}brand`, tpl.BRAND, isPartition);
+      pushProp(`ro.product.${part}manufacturer`, tpl.MANUFACTURER, isPartition);
+      pushProp(`ro.product.${part}device`, tpl.DEVICE, isPartition);
+      pushProp(`ro.product.${part}name`, tpl.PRODUCT, isPartition);
+      pushProp(`ro.${part}build.id`, tpl.BUILD_ID, isPartition);
+      pushProp(`ro.${part}build.display.id`, tpl.DISPLAY_ID, isPartition);
+      pushProp(`ro.${part}build.version.incremental`, tpl.INCREMENTAL, isPartition);
+      pushProp(`ro.${part}build.fingerprint`, tpl.FINGERPRINT, isPartition);
     }
-    push('ro.product.build.id', tpl.BUILD_ID);
-    push('ro.product.build.fingerprint', tpl.FINGERPRINT);
-    push('ro.product.build.version.incremental', tpl.INCREMENTAL);
-    push('ro.build.product', tpl.DEVICE);
-    push('ro.product.board', tpl.BOARD);
-    push('ro.board.platform', tpl.BOARD);
-    push('ro.hardware', tpl.HARDWARE);
-    push('ro.boot.hardware', tpl.HARDWARE);
-    push('ro.bootloader', tpl.BOOTLOADER);
-    push('ro.boot.bootloader', tpl.BOOTLOADER);
-    push('ro.soc.manufacturer', tpl.SOC_MANUFACTURER);
-    push('ro.soc.model', tpl.SOC_MODEL);
-    push('ro.build.host', tpl.BUILD_HOST);
-    push('ro.build.user', tpl.BUILD_USER);
-    push('ro.build.version.security_patch', tpl.SECURITY_PATCH);
-    push('ro.vendor.build.security_patch', tpl.SECURITY_PATCH);
+    pushProp('ro.product.build.id', tpl.BUILD_ID, true);
+    pushProp('ro.product.build.fingerprint', tpl.FINGERPRINT, true);
+    pushProp('ro.product.build.version.incremental', tpl.INCREMENTAL, true);
+    pushProp('ro.build.product', tpl.DEVICE, true);
+    pushProp('ro.product.board', tpl.BOARD, false);
+    pushProp('ro.board.platform', tpl.BOARD, false);
+    pushProp('ro.hardware', tpl.HARDWARE, false);
+    pushProp('ro.boot.hardware', tpl.HARDWARE, true);
+    pushProp('ro.bootloader', tpl.BOOTLOADER, false);
+    pushProp('ro.boot.bootloader', tpl.BOOTLOADER, true);
+    pushProp('ro.build.host', tpl.BUILD_HOST, false);
+    pushProp('ro.build.user', tpl.BUILD_USER, false);
+    pushProp('ro.build.version.security_patch', tpl.SECURITY_PATCH, false);
+    pushProp('ro.vendor.build.security_patch', tpl.SECURITY_PATCH, true);
 
-    if (route.mem) {
-      const ddrType = tpl.DDR_TYPE.trim();
-      const ddrVendor = tpl.DDR_VENDOR.trim();
-      if (ramGb > 0) {
-        const ramStr = `${ramGb}GB`;
-        push('ro.boot.ddr_size', ramStr);
-        push('ro.boot.ramsize', ramStr);
-        push('ro.boot.memsize', ramStr);
-        push('ro.vendor.hw.ram', ramStr);
-        push('ro.product.ram', ramStr);
-        push('ro.config.ram_size', ramGb * 1024);
-        push('ro.sys.ram_size', ramStr);
-        push('persist.sys.ram_size', ramStr);
-        if (ddrVendor && ddrType) {
-          const ddrFull = `${ramStr},${ddrVendor},${ddrType}`;
-          push('ro.boot.hardware.ddr', ddrFull);
-          push('ro.boot.ddr_info', ddrFull);
-          push('ro.hardware.ddr', ddrFull);
-        }
-      }
-      if (ddrType) push('ro.boot.ddr_type', ddrType);
-    }
-
-    if (route.sdkSpoof) {
+    if (effectiveSdkSpoof) {
       for (const part of ['', 'system.', 'vendor.', 'odm.', 'product.', 'system_ext.']) {
-        push(`ro.${part}build.version.release`, tpl.RELEASE);
-        push(`ro.${part}build.version.sdk`, tpl.SDK_INT);
+        const isPartition = part.length > 0;
+        pushProp(`ro.${part}build.version.release`, tpl.RELEASE, isPartition);
+        pushProp(`ro.${part}build.version.sdk`, tpl.SDK_INT, isPartition);
       }
     }
+  }
 
-    // 自定义属性池：100% 原样保留用户手写的所有 key=value（含 =0）
-    const appendCustomBlock = (block?: string) => {
-      if (!block) return;
-      for (const raw of block.split(/\r?\n/)) {
-        const tr = raw.trim();
-        if (!tr || tr.startsWith('#')) continue;
-        const eq = tr.indexOf('=');
-        if (eq > 0) {
-          const k = tr.slice(0, eq).trim();
-          if (!k || k.includes('lcd_density') || k.endsWith('.dpi')) continue;
-          if (
-            !route.sdkSpoof &&
-            (k.includes('build.version.sdk') ||
-              k.includes('build.version.release') ||
-              k.includes('first_api_level') ||
-              k.includes('preview_sdk') ||
-              k.includes('version.codename'))
-          ) {
-            continue;
-          }
-          lines.push(tr);
-        }
+  if (route.cpu) {
+    push('BUILD:SOC_MANUFACTURER', tpl.SOC_MANUFACTURER);
+    push('BUILD:SOC_MODEL', tpl.SOC_MODEL);
+    pushProp('ro.soc.manufacturer', tpl.SOC_MANUFACTURER, false);
+    pushProp('ro.soc.model', tpl.SOC_MODEL, false);
+  }
+
+  if (route.mem) {
+    const ddrType = tpl.DDR_TYPE.trim();
+    const ddrVendor = tpl.DDR_VENDOR.trim();
+    if (ramGb > 0) {
+      const ramStr = `${ramGb}GB`;
+      pushProp('ro.boot.ddr_size', ramStr, true);
+      pushProp('ro.boot.ramsize', ramStr, true);
+      pushProp('ro.boot.memsize', ramStr, true);
+      pushProp('ro.vendor.hw.ram', ramStr, true);
+      pushProp('ro.product.ram', ramStr, true);
+      pushProp('ro.config.ram_size', ramGb * 1024, true);
+      pushProp('ro.sys.ram_size', ramStr, true);
+      pushProp('persist.sys.ram_size', ramStr, true);
+      if (ddrVendor && ddrType) {
+        const ddrFull = `${ramStr},${ddrVendor},${ddrType}`;
+        pushProp('ro.boot.hardware.ddr', ddrFull, true);
+        pushProp('ro.boot.ddr_info', ddrFull, true);
+        pushProp('ro.hardware.ddr', ddrFull, true);
       }
-    };
+    }
+    if (ddrType) pushProp('ro.boot.ddr_type', ddrType, true);
+  }
 
-    appendCustomBlock(tpl.CUSTOM_PROPS);
-    appendCustomBlock(route.overrides?.customProps);
+  for (const line of explicitCustomLines) {
+    lines.push(line);
   }
 
   return lines.join('\n') + '\n';

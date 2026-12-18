@@ -30,15 +30,19 @@ import {
   settingsStore,
   reloadAppList,
   isAppOverridesEmpty,
+  hasAnyPropDomain,
+  hasAnyFileDomain,
   normalizeAppRoute,
   batchUpdateRoutesViaCli,
   batchRemoveRoutesViaCli,
   batchRestartAppsViaCli,
   type AppRoute,
+  type CpuSpoofMode,
   type GpuSpoofMode,
   type ProcessScope,
   type PropSpoofMode,
   type RuntimeStatusEntry,
+  type VfsSpoofMode,
 } from '../store/mirageStore';
 
 const { t } = useI18n();
@@ -63,8 +67,9 @@ const batchRestartAfter = ref(false);
 // 批量改策略弹窗
 const showBatchPolicyModal = ref(false);
 const batchPropMode = ref<'keep' | PropSpoofMode>('keep');
+const batchVfsMode = ref<'keep' | VfsSpoofMode>('keep');
+const batchCpuMode = ref<'keep' | CpuSpoofMode>('keep');
 const batchGpuMode = ref<'keep' | GpuSpoofMode>('keep');
-const batchMountNs = ref<'keep' | 'on' | 'off'>('keep');
 const batchProcessScope = ref<'keep' | ProcessScope>('keep');
 
 const activeCount = computed(() => Object.keys(mirageStore.appRoutes).length);
@@ -101,14 +106,24 @@ function getRouteSummaryBadges(pkg: string): string[] {
   const r = mirageStore.appRoutes[pkg];
   if (!r) return [];
   const tags: string[] = [];
-  if (r.build) {
+  if (hasAnyPropDomain(r)) {
     const modeTxt = r.propMode === 'mount_ns' ? 'MountNS' : r.propMode === 'cow' ? 'COW' : 'Hook';
     tags.push(t('appsView.badgeProp', { mode: modeTxt }));
   }
-  if (r.cpu) tags.push('CPU');
-  if (r.gl) tags.push(r.gpuMode === 'full' ? t('appsView.badgeGpuFull') : t('appsView.badgeGpuSafe'));
-  if (r.mem) tags.push(t('appsView.badgeMem'));
-  if (r.vfsNodes) tags.push(r.mountNs ? t('appsView.badgeNodesMountNs') : t('appsView.badgeNodes'));
+  if (r.cpu) {
+    tags.push(r.cpuMode === 'minimal' ? t('appsView.badgeCpuMin') : 'CPU');
+  }
+  if (r.gl) {
+    tags.push(r.gpuMode === 'full' ? t('appsView.badgeGpuFull') : t('appsView.badgeGpuSafe'));
+  }
+  if (r.mem) {
+    tags.push(t('appsView.badgeMem'));
+  }
+  if (hasAnyFileDomain(r)) {
+    if (r.vfsMode === 'mount_ns') tags.push(t('appsView.badgeFileMountNs'));
+    else if (r.vfsMode === 'plt') tags.push(t('appsView.badgeFilePlt'));
+    else tags.push(t('appsView.badgeFileOff'));
+  }
   if (r.hdrSpoof) tags.push('HDR');
   if (r.refreshRate >= 90) tags.push(`${r.refreshRate}Hz`);
   if (r.processScope === 'main_only') tags.push(t('appsView.badgeScopeMain'));
@@ -212,17 +227,16 @@ async function confirmBatchBindTemplate() {
             tplId: batchTplId.value,
             build: true,
             propMode: settingsStore.defaultPropMode,
-            gl: true,
+            gl: false,
             gpuMode: 'safe',
-            vfs: true,
-            cpu: true,
-            mem: true,
-            vfsNodes: true,
+            cpu: false,
+            cpuMode: 'auto',
+            mem: false,
+            vfsMode: 'off',
             probe: false,
             sdkSpoof: false,
             hdrSpoof: false,
             refreshRate: 0,
-            mountNs: settingsStore.defaultMountNs,
             processScope: 'smart',
           }),
     batchRestartAfter.value
@@ -244,8 +258,9 @@ function openBatchPolicyModal() {
     return;
   }
   batchPropMode.value = 'keep';
+  batchVfsMode.value = 'keep';
+  batchCpuMode.value = 'keep';
   batchGpuMode.value = 'keep';
-  batchMountNs.value = 'keep';
   batchProcessScope.value = 'keep';
   batchRestartAfter.value = settingsStore.autoRestartOnSave;
   showBatchPolicyModal.value = true;
@@ -256,8 +271,9 @@ async function confirmBatchPolicy() {
   if (targets.length === 0) return;
   if (
     batchPropMode.value === 'keep' &&
+    batchVfsMode.value === 'keep' &&
+    batchCpuMode.value === 'keep' &&
     batchGpuMode.value === 'keep' &&
-    batchMountNs.value === 'keep' &&
     batchProcessScope.value === 'keep'
   ) {
     showToast(t('appsView.toastPickOnePolicy'));
@@ -271,18 +287,23 @@ async function confirmBatchPolicy() {
       if (!existing) return null;
       const next: AppRoute = { ...existing };
       if (batchPropMode.value !== 'keep') {
-        next.build = true;
+        if (!hasAnyPropDomain(next)) next.build = true;
         next.propMode = batchPropMode.value;
+      }
+      if (batchCpuMode.value !== 'keep') {
+        const hadCpuOrMem = next.cpu || next.mem;
+        next.cpu = true;
+        next.cpuMode = batchCpuMode.value;
+        if (!hadCpuOrMem && batchVfsMode.value === 'keep') {
+          next.vfsMode = settingsStore.defaultVfsMode;
+        }
       }
       if (batchGpuMode.value !== 'keep') {
         next.gl = true;
         next.gpuMode = batchGpuMode.value;
       }
-      if (batchMountNs.value === 'on') {
-        if (!next.cpu && !next.mem && !next.vfsNodes) next.vfsNodes = true;
-        next.mountNs = true;
-      } else if (batchMountNs.value === 'off') {
-        next.mountNs = false;
+      if (batchVfsMode.value !== 'keep') {
+        next.vfsMode = batchVfsMode.value;
       }
       if (batchProcessScope.value !== 'keep') {
         next.processScope = batchProcessScope.value;
@@ -593,9 +614,28 @@ async function toggleSystemApps() {
                 <span>{{ t('appsView.fieldPropMode') }}</span>
                 <select v-model="batchPropMode" class="liquid-select">
                   <option value="keep">{{ t('appsView.optKeep') }}</option>
-                  <option value="mount_ns">{{ t('appsView.optPropMountNs') }}</option>
                   <option value="cow">{{ t('appsView.optPropCow') }}</option>
+                  <option value="mount_ns">{{ t('appsView.optPropMountNs') }}</option>
                   <option value="hook">{{ t('appsView.optPropHook') }}</option>
+                </select>
+              </label>
+
+              <label class="policy-field">
+                <span>{{ t('appsView.fieldVfsMode') }}</span>
+                <select v-model="batchVfsMode" class="liquid-select">
+                  <option value="keep">{{ t('appsView.optKeep') }}</option>
+                  <option value="mount_ns">{{ t('appsView.optVfsMountNs') }}</option>
+                  <option value="plt">{{ t('appsView.optVfsPlt') }}</option>
+                  <option value="off">{{ t('appsView.optVfsOff') }}</option>
+                </select>
+              </label>
+
+              <label class="policy-field">
+                <span>{{ t('appsView.fieldCpuMode') }}</span>
+                <select v-model="batchCpuMode" class="liquid-select">
+                  <option value="keep">{{ t('appsView.optKeep') }}</option>
+                  <option value="auto">{{ t('appsView.optCpuAuto') }}</option>
+                  <option value="minimal">{{ t('appsView.optCpuMinimal') }}</option>
                 </select>
               </label>
 
@@ -605,15 +645,6 @@ async function toggleSystemApps() {
                   <option value="keep">{{ t('appsView.optKeep') }}</option>
                   <option value="safe">{{ t('appsView.optGpuSafe') }}</option>
                   <option value="full">{{ t('appsView.optGpuFull') }}</option>
-                </select>
-              </label>
-
-              <label class="policy-field">
-                <span>{{ t('appsView.fieldMountNs') }}</span>
-                <select v-model="batchMountNs" class="liquid-select">
-                  <option value="keep">{{ t('appsView.optKeep') }}</option>
-                  <option value="on">{{ t('appsView.optMountNsOn') }}</option>
-                  <option value="off">{{ t('appsView.optMountNsOff') }}</option>
                 </select>
               </label>
 

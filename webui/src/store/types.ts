@@ -7,6 +7,8 @@ export type AccentTheme = 'violet' | 'cyan' | 'emerald' | 'rose' | 'amber';
 export type DockStyle = 'floating' | 'docked';
 export type RefractionLevel = 'standard' | 'vivid' | 'off';
 export type PropSpoofMode = 'hook' | 'cow' | 'mount_ns';
+export type VfsSpoofMode = 'mount_ns' | 'plt' | 'off';
+export type CpuSpoofMode = 'auto' | 'minimal';
 export type GpuSpoofMode = 'safe' | 'full';
 export type ProcessScope = 'smart' | 'main_only' | 'all' | 'custom';
 
@@ -26,8 +28,10 @@ export interface AppSettings {
   accentColor: AccentTheme;
   dockStyle: DockStyle;
   refractionLevel: RefractionLevel;
-  defaultMountNs: boolean;
   defaultPropMode: PropSpoofMode;
+  defaultVfsMode: VfsSpoofMode;
+  /** 兼容保留位，始终与 defaultVfsMode === 'mount_ns' 同步 */
+  defaultMountNs: boolean;
   /** 兼容保留位，始终与 defaultPropMode === 'cow' 同步 */
   defaultCowProp: boolean;
   autoRestartOnSave: boolean;
@@ -107,18 +111,23 @@ export interface AppRoute {
   tplId: string;
   build: boolean;
   propMode: PropSpoofMode;
-  /** 兼容衍生位：build && propMode === 'cow' */
+  /** 兼容衍生位：hasAnyPropDomain && propMode === 'cow' */
   cowProp: boolean;
   gl: boolean;
   gpuMode: GpuSpoofMode;
+  /** 兼容衍生位：hasAnyFileDomain && vfsMode !== 'off' */
   vfs: boolean;
+  vfsMode: VfsSpoofMode;
   cpu: boolean;
+  cpuMode: CpuSpoofMode;
   mem: boolean;
+  /** 兼容衍生位：与 vfs 等价 */
   vfsNodes: boolean;
   probe: boolean;
   sdkSpoof: boolean;
   hdrSpoof: boolean;
   refreshRate: number;
+  /** 兼容衍生位：vfs && vfsMode === 'mount_ns' */
   mountNs: boolean;
   processScope: ProcessScope;
   processRules?: string;
@@ -133,7 +142,9 @@ export interface AutoSpoofConfig {
   gl: boolean;
   gpuMode: GpuSpoofMode;
   cpu: boolean;
+  cpuMode: CpuSpoofMode;
   mem: boolean;
+  vfsMode: VfsSpoofMode;
   vfsNodes: boolean;
   mountNs: boolean;
   hdrSpoof: boolean;
@@ -190,6 +201,8 @@ export interface AuditReport {
   configured: boolean;
   tplId: string;
   propMode: string;
+  vfsMode?: string;
+  cpuMode?: string;
   gpuMode: string;
   mountNs: boolean;
   processScope: string;
@@ -313,7 +326,22 @@ export function sanitizePropMode(raw: unknown): PropSpoofMode {
   const s = String(raw || '').trim().toLowerCase();
   if (s === 'cow') return 'cow';
   if (s === 'mount_ns' || s === 'mountns') return 'mount_ns';
-  return 'hook';
+  if (s === 'hook') return 'hook';
+  return 'cow';
+}
+
+export function sanitizeVfsMode(raw: unknown): VfsSpoofMode {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'mount_ns' || s === 'mountns') return 'mount_ns';
+  if (s === 'plt' || s === 'hook') return 'plt';
+  if (s === 'off' || s === 'none' || s === 'disabled') return 'off';
+  return 'mount_ns';
+}
+
+export function sanitizeCpuMode(raw: unknown): CpuSpoofMode {
+  const s = String(raw || '').trim().toLowerCase();
+  if (s === 'minimal' || s === 'l0' || s === 'cpuinfo') return 'minimal';
+  return 'auto';
 }
 
 export function sanitizeGpuMode(raw: unknown): GpuSpoofMode {
@@ -342,6 +370,14 @@ export function sanitizeProcessRules(raw: unknown): string {
   return cleaned.join(',');
 }
 
+export function hasAnyPropDomain(r?: Pick<AppRoute, 'build' | 'cpu' | 'mem'> | null): boolean {
+  return Boolean(r && (r.build || r.cpu || r.mem));
+}
+
+export function hasAnyFileDomain(r?: Pick<AppRoute, 'cpu' | 'mem' | 'gl'> | null): boolean {
+  return Boolean(r && (r.cpu || r.mem || r.gl));
+}
+
 export function normalizeAppOverrides(raw?: Partial<AppOverrides> | null): AppOverrides {
   if (!raw) return {};
   const out: AppOverrides = {};
@@ -366,16 +402,19 @@ export function isAppOverridesEmpty(o?: AppOverrides | null): boolean {
 }
 
 export function createDefaultAutoSpoof(): AutoSpoofConfig {
+  // 极简安全默认：仅开启「系统属性与 Build」+ 纯 COW；高风险域默认关闭
   return {
     enabled: false,
     tplId: '',
     build: true,
     propMode: 'cow',
-    gl: true,
+    gl: false,
     gpuMode: 'safe',
-    cpu: true,
-    mem: true,
-    vfsNodes: true,
+    cpu: false,
+    cpuMode: 'auto',
+    mem: false,
+    vfsMode: 'mount_ns',
+    vfsNodes: false,
     mountNs: false,
     hdrSpoof: false,
     refreshRate: 0,

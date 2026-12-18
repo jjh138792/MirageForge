@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <android/log.h>
@@ -81,16 +82,40 @@ inline uint64_t hash_str(const std::string &s) noexcept {
 }
 
 // ============================================================================
-// 系统属性伪装三引擎模式：Hook / 纯 COW / MountNS（零脏页 MAP_SHARED）
+// 系统属性伪装引擎模式：Hook / 纯 COW / MountNS（零脏页 MAP_SHARED）/ OFF
 // ============================================================================
 enum class PropSpoofMode : uint8_t {
     HOOK     = 0,
     COW      = 1,
     MOUNT_NS = 2,
+    OFF      = 3,
 };
 
 const char *prop_mode_to_str(PropSpoofMode m) noexcept;
 PropSpoofMode parse_prop_mode(const std::string &s) noexcept;
+
+// ============================================================================
+// 文件引擎三态模式：OFF（仅改属性）/ PLT（手动传统文件 Hook）/ MOUNT_NS（默认）
+// ============================================================================
+enum class VfsSpoofMode : uint8_t {
+    OFF      = 0,
+    PLT      = 1,
+    MOUNT_NS = 2,
+};
+
+const char *vfs_mode_to_str(VfsSpoofMode m) noexcept;
+VfsSpoofMode parse_vfs_mode(const std::string &s) noexcept;
+
+// ============================================================================
+// CPU 拓扑子模式：AUTO（完整/自适应差分）/ MINIMAL（仅 /proc/cpuinfo）
+// ============================================================================
+enum class CpuSpoofMode : uint8_t {
+    AUTO    = 0,
+    MINIMAL = 1,
+};
+
+const char *cpu_mode_to_str(CpuSpoofMode m) noexcept;
+CpuSpoofMode parse_cpu_mode(const std::string &s) noexcept;
 
 // ============================================================================
 // GPU 伪装模式：SAFE（默认安全兼容）/ FULL（全量标识）
@@ -105,24 +130,35 @@ GpuSpoofMode parse_gpu_mode(const std::string &s) noexcept;
 
 // ============================================================================
 // 微模块 1：系统属性三引擎配置（Hook / 纯 COW / MountNS + Java Build 反射）
+// 兼容系统属性域(enabled)与 CPU/内存独占属性通道(prop_enabled)
 // ============================================================================
 struct BuildModuleConfig {
-    bool enabled = false;
-    PropSpoofMode prop_mode = PropSpoofMode::HOOK;
-    PropSpoofMode effective_prop_mode = PropSpoofMode::HOOK;
+    bool enabled = false;      // 「系统属性与 Build」域开关
+    bool prop_enabled = false; // 任一属性域开启（build || cpu || mem）
+    PropSpoofMode prop_mode = PropSpoofMode::OFF;
+    PropSpoofMode effective_prop_mode = PropSpoofMode::OFF;
     bool force_spoof_sdk = false;
 
     std::unordered_map<std::string, std::string> prop_map;
+    std::unordered_set<std::string> prop_patch_only_keys;
     std::unordered_map<std::string, std::string> build_map;
     std::unordered_map<std::string, std::string> version_map;
 
     bool any_prop_enabled() const noexcept {
-        return enabled;
+        return prop_enabled && prop_mode != PropSpoofMode::OFF;
+    }
+
+    bool is_patch_only_prop(const std::string &key) const noexcept {
+        return prop_patch_only_keys.find(key) != prop_patch_only_keys.end();
+    }
+
+    bool has_java_build_reflection() const noexcept {
+        return !build_map.empty() || !version_map.empty();
     }
 
     bool is_pure_native_prop_active() const noexcept {
-        return enabled && (effective_prop_mode == PropSpoofMode::COW ||
-                           effective_prop_mode == PropSpoofMode::MOUNT_NS);
+        return any_prop_enabled() && (effective_prop_mode == PropSpoofMode::COW ||
+                                      effective_prop_mode == PropSpoofMode::MOUNT_NS);
     }
 
     void wipe_volatile_reflection_maps() noexcept;
@@ -201,8 +237,8 @@ struct GraphicsModuleConfig {
 };
 
 // ============================================================================
-// 微模块 3：细粒度硬件与文件节点伪装配置 (CPU / 内存 / CPU&GPU节点 / MountNS)
-// 严格零假值原则：所有硬件字段默认空 / 0，仅在用户显式配置后生效
+// 微模块 3：硬件文件引擎配置 (CPU 域 / 内存与内核域 / GPU 节点 + 三态文件引擎)
+// 严格零假值原则：所有硬件字段默认空 / 0，仅在用户显式配置且文件引擎非 OFF 时生效
 // ============================================================================
 struct CpuClusterSpec {
     int first_core = 0;
@@ -216,10 +252,12 @@ struct CpuClusterSpec {
 
 struct VfsModuleConfig {
     bool enabled = false;
+    VfsSpoofMode vfs_mode = VfsSpoofMode::OFF;
+    CpuSpoofMode cpu_mode = CpuSpoofMode::AUTO;
     bool enable_cpu = false;
     bool enable_mem = false;
-    bool enable_vfs_nodes = false;
-    bool enable_mount_ns = false;
+    bool enable_vfs_nodes = false; // 兼容衍生位：等价于 is_file_engine_active()
+    bool enable_mount_ns = false;  // 兼容衍生位：等价于 is_mount_ns_active()
 
     std::string cpu_hardware;
     std::string cpu_arch;
@@ -237,32 +275,44 @@ struct VfsModuleConfig {
     std::string kernel_version;
     std::vector<CpuClusterSpec> clusters;
 
+    bool is_file_engine_active() const noexcept {
+        return enabled && vfs_mode != VfsSpoofMode::OFF;
+    }
+
+    bool is_mount_ns_active() const noexcept {
+        return is_file_engine_active() && vfs_mode == VfsSpoofMode::MOUNT_NS;
+    }
+
+    bool is_plt_active() const noexcept {
+        return is_file_engine_active() && vfs_mode == VfsSpoofMode::PLT;
+    }
+
     bool any_enabled() const noexcept {
-        return enable_cpu || enable_mem || enable_vfs_nodes;
+        return is_file_engine_active();
     }
 
     bool has_effective_cpu_work() const noexcept {
-        return enable_cpu &&
+        return is_file_engine_active() && enable_cpu &&
                (cpu_cores > 0 || !cpu_hardware.empty() || !cpu_clusters_spec.empty() ||
-                !cpu_arch.empty() || !kernel_release.empty() || !kernel_version.empty());
+                !cpu_arch.empty() || !soc_id.empty() || !soc_family.empty() ||
+                !soc_machine.empty() || !cpu_midr_el1.empty());
     }
 
     bool has_effective_mem_work() const noexcept {
-        return enable_mem && (ram_gb > 0 || !ddr_type.empty());
+        return is_file_engine_active() && enable_mem &&
+               (ram_gb > 0 || !ddr_type.empty() || !ddr_vendor.empty() ||
+                !kernel_release.empty() || !kernel_version.empty());
     }
 
     bool has_effective_vfs_nodes_work(bool has_gpu_model_name = false) const noexcept {
-        return enable_vfs_nodes &&
-               (cpu_cores > 0 || !cpu_clusters_spec.empty() ||
-                !kernel_release.empty() || !kernel_version.empty() ||
-                !soc_id.empty() || !soc_family.empty() || !soc_machine.empty() ||
-                has_gpu_model_name);
+        return is_file_engine_active() &&
+               (has_effective_cpu_work() || has_effective_mem_work() || has_gpu_model_name);
     }
 
     bool has_effective_work(bool has_gpu_model_name = false) const noexcept {
         return has_effective_cpu_work() ||
                has_effective_mem_work() ||
-               has_effective_vfs_nodes_work(has_gpu_model_name);
+               (is_file_engine_active() && has_gpu_model_name);
     }
 };
 
@@ -289,7 +339,8 @@ struct ModularConfig {
     }
 
     bool is_any_enabled() const noexcept {
-        return build.enabled || gl.enabled || vfs.any_enabled() || probe.enabled;
+        return build.enabled || build.any_prop_enabled() || gl.enabled ||
+               vfs.enable_cpu || vfs.enable_mem || vfs.any_enabled() || probe.enabled;
     }
 };
 

@@ -600,7 +600,7 @@ bool init_dm_display_info_route(JNIEnv *env) {
 } // namespace
 
 bool needs_am_mem_binder_route() noexcept {
-    return g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0;
+    return g_cfg.vfs.is_file_engine_active() && g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0;
 }
 
 bool needs_pm_feature_binder_route() noexcept {

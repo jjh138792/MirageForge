@@ -123,7 +123,7 @@ fn run_follow_logs(pkg: &str, sid: &str, initial_tail: usize, json_mode: bool) {
     let mut initial = fetch_daemon_logs(pkg, sid, initial_tail.clamp(1, 200));
     initial.reverse();
 
-    let mut emit = |ev: &FlightLogEvent, seen_set: &mut HashSet<String>| {
+    let emit = |ev: &FlightLogEvent, seen_set: &mut HashSet<String>| {
         let sig = format!(
             "{}|{}|{}|{}|{}|{}|{}",
             ev.sid, ev.ts, ev.phase, ev.domain, ev.action, ev.target, ev.count
@@ -165,15 +165,16 @@ fn print_audit_pretty(report: &audit::AuditReport) {
     );
     println!("==========================================");
     println!(
-        "- 配置态: {} | Prop:{} | GPU:{} | MountNS:{} | Scope:{} | Probe:{}",
+        "- 配置态: {} | Prop:{} | VFS:{} | CPU:{} | GPU:{} | Scope:{} | Probe:{}",
         if report.configured {
             report.tpl_id.as_str()
         } else {
             "原生(未配置)"
         },
         report.prop_mode,
+        report.vfs_mode,
+        report.cpu_mode,
         report.gpu_mode,
-        report.mount_ns as u8,
         report.process_scope,
         report.probe as u8
     );
@@ -482,19 +483,24 @@ fn main() {
                         .get(&r.tpl_id)
                         .map(|t| t.name.as_str())
                         .unwrap_or(&r.tpl_id);
+                    let prop_eff = if r.has_any_prop_domain() {
+                        r.prop_mode.as_str()
+                    } else {
+                        "off"
+                    };
                     println!(
-                        "  * {} -> [{} | Build:{}({}) GL:{}({}) HDR:{} CPU:{} Mem:{} Nodes:{} MountNS:{} Proc:{} Probe:{} SDK:{} FPS:{}Hz]",
+                        "  * {} -> [{} | Prop:{} VFS:{} | Build:{} CPU:{}({}) GL:{}({}) Mem:{} | HDR:{} Proc:{} Probe:{} SDK:{} FPS:{}Hz]",
                         r.pkg_name,
                         m_name,
+                        prop_eff,
+                        r.vfs_mode,
                         r.build as u8,
-                        r.prop_mode,
+                        r.cpu as u8,
+                        r.cpu_mode,
                         r.gl as u8,
                         r.gpu_mode,
-                        r.hdr_spoof as u8,
-                        r.cpu as u8,
                         r.mem as u8,
-                        r.vfs_nodes as u8,
-                        r.mount_ns as u8,
+                        r.hdr_spoof as u8,
                         r.process_scope,
                         r.probe as u8,
                         r.sdk_spoof as u8,
@@ -757,20 +763,49 @@ fn main() {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("");
             if sub == "set" && args.len() >= 5 {
                 let fps_str = get_opt(&args, "--fps", get_opt(&args, "--refresh-rate", "0"));
-                let mount_ns_str = get_opt(&args, "--mount-ns", get_opt(&args, "--seccomp", "0"));
-                let legacy_vfs = parse_bool_val(get_opt(&args, "--vfs", "1"));
-                let cpu = find_opt(&args, "--cpu").map(parse_bool_val).unwrap_or(legacy_vfs);
-                let mem = find_opt(&args, "--mem").map(parse_bool_val).unwrap_or(legacy_vfs);
-                let vfs_nodes = find_opt(&args, "--vfs-nodes").map(parse_bool_val).unwrap_or(legacy_vfs);
+                let legacy_vfs_opt = find_opt(&args, "--vfs").map(parse_bool_val);
+                let legacy_vfs_nodes_opt = find_opt(&args, "--vfs-nodes").map(parse_bool_val);
+                let legacy_mount_ns_opt = find_opt(&args, "--mount-ns")
+                    .or_else(|| find_opt(&args, "--seccomp"))
+                    .map(parse_bool_val);
+
+                // 极简安全默认：仅开启 build，其余高风险硬件域（CPU/GPU/内存）默认关闭
+                let build = find_opt(&args, "--build").map(parse_bool_val).unwrap_or(true);
+                let gl = find_opt(&args, "--gl").map(parse_bool_val).unwrap_or(false);
+                let cpu = find_opt(&args, "--cpu")
+                    .map(parse_bool_val)
+                    .or(legacy_vfs_opt)
+                    .unwrap_or(false);
+                let mem = find_opt(&args, "--mem")
+                    .map(parse_bool_val)
+                    .or(legacy_vfs_opt)
+                    .unwrap_or(false);
 
                 let prop_mode = if let Some(pm) = find_opt(&args, "--prop-mode") {
                     sanitize_prop_mode(pm)
-                } else if parse_bool_val(get_opt(&args, "--cow-prop", "0")) {
-                    "cow".into()
+                } else if let Some(cow_s) = find_opt(&args, "--cow-prop") {
+                    if parse_bool_val(cow_s) {
+                        "cow".into()
+                    } else {
+                        "hook".into()
+                    }
                 } else {
-                    "hook".into()
+                    "cow".into()
                 };
 
+                let vfs_mode = if let Some(vm) = find_opt(&args, "--vfs-mode") {
+                    sanitize_vfs_mode(vm)
+                } else if cpu || mem || legacy_vfs_nodes_opt.unwrap_or(false) {
+                    if legacy_mount_ns_opt.unwrap_or(true) {
+                        "mount_ns".into()
+                    } else {
+                        "plt".into()
+                    }
+                } else {
+                    "off".into()
+                };
+
+                let cpu_mode = sanitize_cpu_mode(get_opt(&args, "--cpu-mode", "auto"));
                 let gpu_mode = sanitize_gpu_mode(get_opt(&args, "--gpu-mode", "safe"));
                 let process_scope =
                     sanitize_process_scope(get_opt(&args, "--process-scope", "smart"));
@@ -806,20 +841,22 @@ fn main() {
                 let mut route = AppRoute {
                     pkg_name: args[3].clone(),
                     tpl_id: args[4].clone(),
-                    build: parse_bool_val(get_opt(&args, "--build", "1")),
+                    build,
                     prop_mode,
                     cow_prop: false,
-                    gl: parse_bool_val(get_opt(&args, "--gl", "1")),
+                    gl,
                     gpu_mode,
-                    vfs: cpu || mem || vfs_nodes,
+                    vfs: false,
+                    vfs_mode,
                     cpu,
+                    cpu_mode,
                     mem,
-                    vfs_nodes,
+                    vfs_nodes: false,
                     probe: parse_bool_val(get_opt(&args, "--probe", "0")),
                     sdk_spoof: parse_bool_val(get_opt(&args, "--sdk", "0")),
                     hdr_spoof: parse_bool_val(get_opt(&args, "--hdr", "0")),
                     refresh_rate: sanitize_refresh_rate(fps_str.parse::<i32>().unwrap_or(0)),
-                    mount_ns: parse_bool_val(mount_ns_str),
+                    mount_ns: false,
                     process_scope,
                     process_rules,
                     overrides,

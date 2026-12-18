@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <string>
 #include <sys/types.h>
+#include <utility>
 #include <vector>
+#include "prop/cow_prop.hpp"
 #include "vfs/mount_ns.hpp"
 
 namespace mirage {
@@ -53,6 +55,20 @@ struct LiveFdCollector {
     }
 };
 
+// 属性区 MountNS 合并任务（显式区分 patch_only 只修不插与 insertable 可尾插两段）
+struct PropMountAppJob {
+    PropAreaVmaInfo vma;
+    std::string mount_target;
+    std::vector<std::pair<std::string, std::string>> patch_only_kvs;
+    std::vector<std::pair<std::string, std::string>> insertable_kvs;
+};
+
+struct PropMountCompJob {
+    std::string tgt_path;
+    std::vector<std::pair<std::string, std::string>> patch_only_kvs;
+    std::vector<std::pair<std::string, std::string>> insertable_kvs;
+};
+
 std::string format_meminfo_fixed_width(int ram_gb, int jitter_permille);
 const char *stage_mode_to_str(uint8_t mode) noexcept;
 
@@ -80,5 +96,26 @@ bool check_target_mnt_ns_isolated(
 
 // 接管 items 中的所有 FD，拉起活体刷新线程；无论成功与否均由本函数负责生命周期
 uint32_t spawn_companion_live_vfs_thread(pid_t app_pid, std::vector<LiveVfsItem> items);
+
+// 属性 MountNS 协同接口（由 mount_ns_prop.cpp 实现，供统一 MountNS 入口与 Worker 复用）
+std::vector<PropMountAppJob> plan_prop_mount_ns_jobs(uint32_t *out_patch_only_skipped);
+bool write_prop_jobs_ipc(int fd, const std::vector<PropMountAppJob> &jobs) noexcept;
+bool read_prop_jobs_ipc(int fd, std::vector<PropMountCompJob> *out_jobs);
+
+void execute_prop_mounts_in_worker(
+    const char *pid_stage_dir,
+    uint8_t stage_mode,
+    bool is_force_ctx,
+    const std::vector<PropMountCompJob> &jobs,
+    uint8_t *out_results,
+    uint32_t *out_patched,
+    uint32_t *out_inserted,
+    int32_t *out_last_errno) noexcept;
+
+uint32_t remap_and_verify_mounted_prop_vmas(
+    const std::vector<PropMountAppJob> &jobs,
+    const std::vector<uint8_t> &results,
+    uint32_t *out_verified,
+    int *out_last_errno);
 
 } // namespace mirage

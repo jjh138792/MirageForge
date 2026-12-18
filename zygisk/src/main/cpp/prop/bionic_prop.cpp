@@ -129,7 +129,7 @@ bool is_interesting_unmapped_prop(const char *name) noexcept {
 }
 
 bool is_hook_override_mode() noexcept {
-    return g_cfg.build.enabled && (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK);
+    return g_cfg.build.any_prop_enabled() && (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK);
 }
 
 struct ReadCbCtx {
@@ -215,25 +215,26 @@ void init_bionic_prop_symbols() {
 
 bool needs_prop_plt_hooks() noexcept {
     if (g_cfg.probe.enabled) return true;
-    return g_cfg.build.enabled &&
+    return g_cfg.build.any_prop_enabled() &&
            (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK) &&
            !g_cfg.build.prop_map.empty();
 }
 
 void prepare_bionic_prop_map_defaults() {
-    if (!g_cfg.build.enabled) return;
+    if (!g_cfg.build.any_prop_enabled()) return;
 
-    if (g_cfg.gl.max_refresh_rate >= 90) {
+    if (g_cfg.build.enabled && g_cfg.gl.max_refresh_rate >= 90) {
         std::string fps_s = std::to_string(g_cfg.gl.max_refresh_rate);
-        auto set_if_absent = [&](const char *k) {
+        auto set_if_absent_patch_only = [&](const char *k) {
             if (g_cfg.build.prop_map.find(k) == g_cfg.build.prop_map.end()) {
                 g_cfg.build.prop_map[k] = fps_s;
+                g_cfg.build.prop_patch_only_keys.insert(k);
             }
         };
-        set_if_absent("ro.vendor.display.default_fps");
-        set_if_absent("persist.vendor.dfps.level");
-        set_if_absent("persist.sys.peak_refresh_rate");
-        set_if_absent("persist.sys.min_refresh_rate");
+        set_if_absent_patch_only("ro.vendor.display.default_fps");
+        set_if_absent_patch_only("persist.vendor.dfps.level");
+        set_if_absent_patch_only("persist.sys.peak_refresh_rate");
+        set_if_absent_patch_only("persist.sys.min_refresh_rate");
     }
 
     if (!g_cfg.build.force_spoof_sdk) {
@@ -244,6 +245,7 @@ void prepare_bionic_prop_map_defaults() {
                 k.find("first_api_level") != std::string::npos ||
                 k.find("preview_sdk") != std::string::npos ||
                 k.find("version.codename") != std::string::npos) {
+                g_cfg.build.prop_patch_only_keys.erase(k);
                 it = g_cfg.build.prop_map.erase(it);
             } else {
                 ++it;
@@ -253,13 +255,22 @@ void prepare_bionic_prop_map_defaults() {
 }
 
 void freeze_bionic_prop_arena() {
-    if (!g_cfg.build.enabled ||
+    if (!g_cfg.build.any_prop_enabled() ||
         g_cfg.build.effective_prop_mode != PropSpoofMode::HOOK ||
         g_cfg.build.prop_map.empty()) {
         return;
     }
+    if (!orig_system_property_find) {
+        init_bionic_prop_symbols();
+    }
     for (const auto &kv : g_cfg.build.prop_map) {
         if (is_native_prop_patched(kv.first.c_str())) continue;
+        // 只修不插（patch-only）键：宿主不存在时绝不注入合成属性区，避免 find/foreach 暴露幽灵分区键
+        if (g_cfg.build.is_patch_only_prop(kv.first)) {
+            if (!orig_system_property_find || orig_system_property_find(kv.first.c_str()) == nullptr) {
+                continue;
+            }
+        }
         g_prop_arena.insert_before_freeze(kv.first, kv.second);
     }
     g_prop_arena.seal_readonly();
@@ -378,13 +389,17 @@ int hook_system_property_get(const char *name, char *value) {
         if (is_hook_override_mode()) {
             auto it = g_cfg.build.prop_map.find(name);
             if (it != g_cfg.build.prop_map.end()) {
-                if (__builtin_expect(g_cfg.probe.enabled, 0)) {
-                    ScopedHookGuard guard;
-                    if (guard) emit_probe("PROP_GET", name, it->second);
+                const bool allowed = !g_cfg.build.is_patch_only_prop(it->first) ||
+                                     (orig_system_property_find && orig_system_property_find(name) != nullptr);
+                if (allowed) {
+                    if (__builtin_expect(g_cfg.probe.enabled, 0)) {
+                        ScopedHookGuard guard;
+                        if (guard) emit_probe("PROP_GET", name, it->second);
+                    }
+                    std::strncpy(value, it->second.c_str(), PROP_VALUE_MAX - 1);
+                    value[PROP_VALUE_MAX - 1] = '\0';
+                    return static_cast<int>(std::strlen(value));
                 }
-                std::strncpy(value, it->second.c_str(), PROP_VALUE_MAX - 1);
-                value[PROP_VALUE_MAX - 1] = '\0';
-                return static_cast<int>(std::strlen(value));
             }
         }
         int real_len = orig_system_property_get ? orig_system_property_get(name, value) : 0;
@@ -410,6 +425,7 @@ int hook_system_property_foreach(T_ForeachCallback propfn, void *cookie) {
 
     for (const auto &kv : g_cfg.build.prop_map) {
         if (bridge.seen_keys.find(kv.first) == bridge.seen_keys.end()) {
+            if (g_cfg.build.is_patch_only_prop(kv.first)) continue;
             if (const prop_info *syn = g_prop_arena.find_lockfree(kv.first.c_str())) {
                 propfn(syn, cookie);
             }

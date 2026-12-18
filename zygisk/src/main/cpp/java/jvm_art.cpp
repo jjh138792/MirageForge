@@ -225,7 +225,7 @@ void try_lazy_spoof_display_modes() {
 }
 
 void reflect_java_build_fields(JNIEnv *env) {
-    if (!g_cfg.build.enabled || !env) return;
+    if (!g_cfg.build.any_prop_enabled() || !env) return;
     if (g_cfg.build.build_map.empty() && g_cfg.build.version_map.empty()) return;
 
     auto set_str = [&](jclass cls, const char *name, const std::string &val) {

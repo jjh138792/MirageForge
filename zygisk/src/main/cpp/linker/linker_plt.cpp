@@ -46,7 +46,7 @@ enum class ElfHookRole : uint8_t {
     APP_ELF       = 1,
     SYS_LOADER    = 2, // 仅 libnativeloader*.so：监听 App 私有库懒加载
     SYS_SYSCALL   = 3, // 仅 5 个 Java/Core 运行时库：sysconf / sysinfo / uname
-    SYS_FULL_CORE = 4, // 仅传统 Hook 属性 / 非 MountNS 文件 I/O / 探针模式启用
+    SYS_FULL_CORE = 4, // 仅传统 Hook 属性 / 显式 PLT 文件引擎 / 探针模式启用
 };
 
 std::mutex g_maps_mtx;
@@ -60,6 +60,31 @@ void *(*orig_dlopen)(const char *filename, int flags) = nullptr;
 void *(*orig_android_dlopen_ext)(const char *filename, int flags, const void *extinfo) = nullptr;
 PFN_loader_dlopen             orig_loader_dlopen             = nullptr;
 PFN_loader_android_dlopen_ext orig_loader_android_dlopen_ext = nullptr;
+
+bool needs_sysinfo_hook() noexcept {
+    return g_cfg.vfs.is_file_engine_active() &&
+           g_cfg.vfs.enable_mem &&
+           g_cfg.vfs.ram_gb > 0;
+}
+
+bool needs_sysconf_hook() noexcept {
+    if (!g_cfg.vfs.is_file_engine_active()) return false;
+    bool cpu_sc = g_cfg.vfs.enable_cpu &&
+                  g_cfg.vfs.cpu_mode != CpuSpoofMode::MINIMAL &&
+                  g_cfg.vfs.cpu_cores > 0;
+    bool mem_sc = g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0;
+    return cpu_sc || mem_sc;
+}
+
+bool needs_uname_hook() noexcept {
+    if (!g_cfg.vfs.is_file_engine_active()) return false;
+    bool cpu_u = g_cfg.vfs.enable_cpu &&
+                 g_cfg.vfs.cpu_mode != CpuSpoofMode::MINIMAL &&
+                 !g_cfg.vfs.cpu_arch.empty();
+    bool mem_u = g_cfg.vfs.enable_mem &&
+                 (!g_cfg.vfs.kernel_release.empty() || !g_cfg.vfs.kernel_version.empty());
+    return cpu_u || mem_u;
+}
 
 bool ends_with_ext(const char *path, size_t path_len, const char *ext) noexcept {
     size_t ext_len = std::strlen(ext);
@@ -300,18 +325,13 @@ void *hook_dlsym_all(void *handle, const char *symbol) {
         if (std::strcmp(symbol, "fstatfs") == 0) return reinterpret_cast<void *>(hook_fstatfs);
         if (std::strcmp(symbol, "fstatfs64") == 0) return reinterpret_cast<void *>(hook_fstatfs64);
     }
-    if (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0 && std::strcmp(symbol, "sysinfo") == 0) {
+    if (needs_sysinfo_hook() && std::strcmp(symbol, "sysinfo") == 0) {
         return reinterpret_cast<void *>(hook_sysinfo);
     }
-    if (((g_cfg.vfs.enable_cpu && g_cfg.vfs.cpu_cores > 0) ||
-         (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0)) &&
-        std::strcmp(symbol, "sysconf") == 0) {
+    if (needs_sysconf_hook() && std::strcmp(symbol, "sysconf") == 0) {
         return reinterpret_cast<void *>(hook_sysconf);
     }
-    if ((g_cfg.vfs.enable_cpu || g_cfg.vfs.enable_vfs_nodes) &&
-        (!g_cfg.vfs.kernel_release.empty() || !g_cfg.vfs.kernel_version.empty() ||
-         (g_cfg.vfs.enable_cpu && !g_cfg.vfs.cpu_arch.empty())) &&
-        std::strcmp(symbol, "uname") == 0) {
+    if (needs_uname_hook() && std::strcmp(symbol, "uname") == 0) {
         return reinterpret_cast<void *>(hook_uname);
     }
 
@@ -406,7 +426,7 @@ void scan_and_commit_plt_hooks_locked() {
 
     const bool use_file_plt     = should_use_file_io_plt();
     const bool use_prop_plt     = needs_prop_plt_hooks();
-    const bool use_popen_plt    = g_cfg.build.enabled &&
+    const bool use_popen_plt    = g_cfg.build.any_prop_enabled() &&
                                   (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK) &&
                                   !g_cfg.build.prop_map.empty();
     const bool use_syscall_plt  = needs_vfs_syscall_plt();
@@ -553,16 +573,13 @@ void scan_and_commit_plt_hooks_locked() {
         // 3. CPU / RAM 系统调用：仅 App ELF、SYS_SYSCALL 与 SYS_FULL_CORE
         if (use_syscall_plt &&
             (is_app || role == ElfHookRole::SYS_SYSCALL || role == ElfHookRole::SYS_FULL_CORE)) {
-            if (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0) {
+            if (needs_sysinfo_hook()) {
                 reg("sysinfo", reinterpret_cast<void *>(hook_sysinfo), reinterpret_cast<void **>(&orig_sysinfo));
             }
-            if ((g_cfg.vfs.enable_cpu && g_cfg.vfs.cpu_cores > 0) ||
-                (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0)) {
+            if (needs_sysconf_hook()) {
                 reg("sysconf", reinterpret_cast<void *>(hook_sysconf), reinterpret_cast<void **>(&orig_sysconf));
             }
-            if ((g_cfg.vfs.enable_cpu || g_cfg.vfs.enable_vfs_nodes) &&
-                (!g_cfg.vfs.kernel_release.empty() || !g_cfg.vfs.kernel_version.empty() ||
-                 (g_cfg.vfs.enable_cpu && !g_cfg.vfs.cpu_arch.empty()))) {
+            if (needs_uname_hook()) {
                 reg("uname", reinterpret_cast<void *>(hook_uname), reinterpret_cast<void **>(&orig_uname));
             }
         }
@@ -595,53 +612,37 @@ void scan_and_commit_plt_hooks_locked() {
 
 } // namespace
 
-// 精确判断是否存在可挂载/可合成的 VFS 文件节点任务（排除仅涉及 uname 系统调用的字段）
+// 精确判断是否存在可挂载/可合成的 VFS 文件节点任务（严格按 4 硬件域与文件引擎状态门控）
 bool has_effective_vfs_file_work() noexcept {
-    if (g_cfg.vfs.enable_cpu &&
-        (g_cfg.vfs.cpu_cores > 0 || !g_cfg.vfs.cpu_hardware.empty() || !g_cfg.vfs.cpu_clusters_spec.empty())) {
-        return true;
-    }
-    if (g_cfg.vfs.enable_mem && (g_cfg.vfs.ram_gb > 0 || !g_cfg.vfs.ddr_type.empty())) {
-        return true;
-    }
-    if (g_cfg.vfs.enable_vfs_nodes) {
-        bool has_gpu_model = g_cfg.gl.enabled &&
-                             (!g_cfg.gl.gl_renderer.empty() || !g_cfg.gl.vk_device_name.empty());
-        if (g_cfg.vfs.cpu_cores > 0 || !g_cfg.vfs.cpu_clusters_spec.empty() ||
-            !g_cfg.vfs.kernel_release.empty() || !g_cfg.vfs.soc_id.empty() ||
-            !g_cfg.vfs.soc_family.empty() || !g_cfg.vfs.soc_machine.empty() ||
-            has_gpu_model) {
+    if (!g_cfg.vfs.is_file_engine_active()) return false;
+
+    if (g_cfg.vfs.enable_cpu) {
+        if (g_cfg.vfs.cpu_cores > 0 || !g_cfg.vfs.cpu_hardware.empty() || !g_cfg.vfs.cpu_clusters_spec.empty()) {
             return true;
         }
+        if (g_cfg.vfs.cpu_mode != CpuSpoofMode::MINIMAL &&
+            (!g_cfg.vfs.soc_id.empty() || !g_cfg.vfs.soc_family.empty() || !g_cfg.vfs.soc_machine.empty())) {
+            return true;
+        }
+    }
+    if (g_cfg.vfs.enable_mem &&
+        (g_cfg.vfs.ram_gb > 0 || !g_cfg.vfs.ddr_type.empty() || !g_cfg.vfs.kernel_release.empty())) {
+        return true;
+    }
+    if (g_cfg.gl.enabled && (!g_cfg.gl.gl_renderer.empty() || !g_cfg.gl.vk_device_name.empty())) {
+        return true;
     }
     return false;
 }
 
 bool needs_vfs_syscall_plt() noexcept {
-    if (g_cfg.vfs.enable_mem && g_cfg.vfs.ram_gb > 0) return true;
-    if (g_cfg.vfs.enable_cpu &&
-        (g_cfg.vfs.cpu_cores > 0 || !g_cfg.vfs.kernel_release.empty() ||
-         !g_cfg.vfs.kernel_version.empty() || !g_cfg.vfs.cpu_arch.empty())) {
-        return true;
-    }
-    if (g_cfg.vfs.enable_vfs_nodes &&
-        (!g_cfg.vfs.kernel_release.empty() || !g_cfg.vfs.kernel_version.empty())) {
-        return true;
-    }
-    return false;
+    return needs_sysinfo_hook() || needs_sysconf_hook() || needs_uname_hook();
 }
 
-// 严格 0 改动：仅在实际存在有效 VFS 文件节点任务且未走 MountNS，或传统属性 Hook 模式时挂载文件 I/O PLT
+// 严格零静默回退铁律：文件 I/O PLT 仅在用户显式选择 VfsSpoofMode::PLT 时激活；
+// MountNS 模式下无论挂载成功或失败，绝不静默回退到 PLT Hook
 bool needs_legacy_vfs_file_plt() noexcept {
-    if (has_effective_vfs_file_work() && !g_vfs_ns_mounted.load(std::memory_order_acquire)) {
-        return true;
-    }
-    if (g_cfg.build.enabled &&
-        g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK &&
-        !g_cfg.build.prop_map.empty()) {
-        return true;
-    }
-    return false;
+    return g_cfg.vfs.is_plt_active() && has_effective_vfs_file_work();
 }
 
 bool should_use_file_io_plt() noexcept {

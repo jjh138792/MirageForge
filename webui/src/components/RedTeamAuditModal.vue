@@ -204,9 +204,10 @@ function resolveCheckDetail(item: AuditCheckItem, rep: AuditReport): string {
                     <div class="verdict-pkg">{{ report.pkg }}</div>
                     <div class="verdict-chips">
                       <span>Prop: {{ report.propMode }}</span>
+                      <span>VFS: {{ report.vfsMode || (report.mountNs ? 'mount_ns' : 'off') }}</span>
+                      <span v-if="report.cpuMode && report.cpuMode !== 'off'">CPU: {{ report.cpuMode }}</span>
                       <span>GPU: {{ report.gpuMode }}</span>
                       <span>Scope: {{ report.processScope }}</span>
-                      <span>MountNS: {{ report.mountNs ? 'ON' : 'OFF' }}</span>
                     </div>
                   </div>
                 </div>

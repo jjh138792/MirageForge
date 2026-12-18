@@ -928,6 +928,7 @@ bool try_apply_anon_redirect_cow(
     const std::vector<std::vector<ExistingMatch>> &vma_existing,
     const std::vector<std::vector<std::pair<std::string, std::string>>> &vma_missing,
     const std::vector<std::pair<std::string, std::vector<std::pair<std::string, std::string>>>> &unmapped_groups,
+    uint32_t patch_only_skipped,
     const prop_info *(*orig_find_fn)(const char *),
     void (*orig_read_cb_fn)(const prop_info *, T_NativeReadCb, void *),
     int (*orig_get_fn)(const char *, char *),
@@ -967,6 +968,7 @@ bool try_apply_anon_redirect_cow(
 
     NativePropSpoofStats stats{};
     stats.used_anon_redirect = true;
+    stats.patch_only_skipped = patch_only_skipped;
 
     std::vector<ClonedPropArea> clones;
     std::vector<NodeMutationRecord> mutations;
@@ -1089,7 +1091,8 @@ bool try_apply_anon_redirect_cow(
     }
 
     // ------------------------------------------------------------------------
-    // 阶段 1B：不可读分区进程内空区合成（针对宿主未映射的显式跨品牌/自定义属性）
+    // 阶段 1B：不可读分区进程内空区合成（仅针对用户显式配置且宿主未映射的属性；
+    //         PROP_PATCH: 只修不插键已提前过滤，绝不触发 128 KB 空区合成）
     // ------------------------------------------------------------------------
     if (!unmapped_groups.empty() && !null_nodes.empty()) {
         std::unordered_set<size_t> used_null_slots;
@@ -1235,13 +1238,14 @@ bool try_apply_anon_redirect_cow(
         return false;
     }
 
-    char diag_buf[224];
+    char diag_buf[240];
     std::snprintf(diag_buf, sizeof(diag_buf),
-                  "cow_anon(src=%s,vmas=%u,synth=%u,ins=%u,cnt=%zu,stride=0x%zx,ctx_off=%d,ro=%u/%zu,name=%u/%zu)",
+                  "cow_anon(src=%s,vmas=%u,synth=%u,ins=%u,po=%u,cnt=%zu,stride=0x%zx,ctx_off=%d,ro=%u/%zu,name=%u/%zu)",
                   tbl.from_vma_name ? "vma" : "ctx",
                   stats.remapped_vmas,
                   stats.synthesized_areas,
                   stats.inserted_new,
+                  stats.patch_only_skipped,
                   tbl.count,
                   tbl.stride,
                   tbl.context_off,
@@ -1264,12 +1268,14 @@ NativePropSpoofStats apply_inplace_cow_fallback(
     const std::vector<std::vector<ExistingMatch>> &vma_existing,
     const std::vector<std::vector<std::pair<std::string, std::string>>> &vma_missing,
     uint32_t prior_skipped,
+    uint32_t patch_only_skipped,
     const std::string &anon_fail_reason,
     const prop_info *(*orig_find_fn)(const char *),
     void (*orig_read_cb_fn)(const prop_info *, T_NativeReadCb, void *),
     int (*orig_get_fn)(const char *, char *)) {
     NativePropSpoofStats stats{};
     stats.skipped_props = prior_skipped;
+    stats.patch_only_skipped = patch_only_skipped;
     stats.used_anon_redirect = false;
 
     for (size_t i = 0; i < vmas.size(); ++i) {
@@ -1358,15 +1364,16 @@ NativePropSpoofStats apply_inplace_cow_fallback(
     }
 
     stats.verified_ok = verify_native_prop_spoof(orig_find_fn, orig_read_cb_fn, orig_get_fn);
-    char diag_buf[192];
+    char diag_buf[208];
     if (!anon_fail_reason.empty()) {
         std::snprintf(diag_buf, sizeof(diag_buf),
-                      "cow_inplace(vmas=%u,ins=%u;anon_fail=%s)",
-                      stats.remapped_vmas, stats.inserted_new, anon_fail_reason.c_str());
+                      "cow_inplace(vmas=%u,ins=%u,po=%u;anon_fail=%s)",
+                      stats.remapped_vmas, stats.inserted_new, stats.patch_only_skipped,
+                      anon_fail_reason.c_str());
     } else {
         std::snprintf(diag_buf, sizeof(diag_buf),
-                      "cow_inplace(vmas=%u,ins=%u)",
-                      stats.remapped_vmas, stats.inserted_new);
+                      "cow_inplace(vmas=%u,ins=%u,po=%u)",
+                      stats.remapped_vmas, stats.inserted_new, stats.patch_only_skipped);
     }
     stats.diag = diag_buf;
     return stats;
@@ -1424,7 +1431,7 @@ NativePropSpoofStats apply_cow_prop_spoof(
     FILE *(*orig_fopen_fn)(const char *, const char *),
     int (*orig_fclose_fn)(FILE *)) {
     NativePropSpoofStats stats{};
-    if (!g_cfg.build.enabled || !orig_find_fn || g_cfg.build.prop_map.empty()) {
+    if (!g_cfg.build.any_prop_enabled() || !orig_find_fn || g_cfg.build.prop_map.empty()) {
         return stats;
     }
 
@@ -1435,9 +1442,11 @@ NativePropSpoofStats apply_cow_prop_spoof(
 
     ErrnoRestorer errno_guard;
 
-    // 1. 先预热全部待改键与跨分区基准键，触发 Bionic 懒加载属性区映射，再一次性拍 maps 快照
+    // 1. 预热待改键：宿主机已存在的归入 existing；宿主机不存在时，PROP_PATCH: 只修不插直接跳过，
+    //    仅用户显式配置的键进入 missing（允许 trie 尾插 / 128 KB 空区合成）
     std::vector<ExistingMatch> existing;
     std::vector<std::pair<std::string, std::string>> missing;
+    uint32_t patch_only_skipped = 0;
     existing.reserve(g_cfg.build.prop_map.size());
 
     for (const auto &kv : g_cfg.build.prop_map) {
@@ -1445,9 +1454,17 @@ NativePropSpoofStats apply_cow_prop_spoof(
         const prop_info *pi = orig_find_fn(kv.first.c_str());
         if (pi) {
             existing.push_back({reinterpret_cast<uintptr_t>(pi), kv.first, kv.second});
+        } else if (g_cfg.build.is_patch_only_prop(kv.first)) {
+            ++patch_only_skipped;
         } else {
             missing.emplace_back(kv.first, kv.second);
         }
+    }
+
+    if (existing.empty() && missing.empty()) {
+        stats.patch_only_skipped = patch_only_skipped;
+        stats.diag = "cow_noop(po=" + std::to_string(patch_only_skipped) + ")";
+        return stats;
     }
 
     static const char *const kAnchorKeys[] = {
@@ -1471,7 +1488,8 @@ NativePropSpoofStats apply_cow_prop_spoof(
     MapsSnapshot snap = capture_maps_snapshot(orig_fopen_fn, orig_fclose_fn);
     std::vector<PropAreaVmaInfo> vmas = extract_prop_vmas_from_snapshot(snap);
     if (vmas.empty()) {
-        stats.skipped_props = static_cast<uint32_t>(g_cfg.build.prop_map.size());
+        stats.skipped_props = static_cast<uint32_t>(existing.size() + missing.size());
+        stats.patch_only_skipped = patch_only_skipped;
         return stats;
     }
 
@@ -1553,6 +1571,7 @@ NativePropSpoofStats apply_cow_prop_spoof(
     NativePropSpoofStats anon_stats{};
     if (try_apply_anon_redirect_cow(
             snap, vmas, anchor_pas, vma_existing, vma_missing, unmapped_groups,
+            patch_only_skipped,
             orig_find_fn, orig_read_cb_fn, orig_get_fn, orig_fopen_fn, orig_fclose_fn,
             &anon_stats, &anon_fail_reason)) {
         anon_stats.skipped_props += unplaced_existing;
@@ -1568,8 +1587,8 @@ NativePropSpoofStats apply_cow_prop_spoof(
         fallback_skipped += static_cast<uint32_t>(grp.second.size());
     }
     return apply_inplace_cow_fallback(
-        vmas, vma_existing, vma_missing, fallback_skipped, anon_fail_reason,
-        orig_find_fn, orig_read_cb_fn, orig_get_fn);
+        vmas, vma_existing, vma_missing, fallback_skipped, patch_only_skipped,
+        anon_fail_reason, orig_find_fn, orig_read_cb_fn, orig_get_fn);
 }
 
 } // namespace mirage

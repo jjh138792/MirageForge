@@ -370,7 +370,8 @@ uint8_t prepare_stage_dir_in_worker(
     mkdir(stage_dir, 0755);
 
     if (root_slave) {
-        if (mount("tmpfs", stage_dir, "tmpfs", MS_NOSUID | MS_NODEV, "size=8M,mode=0755") == 0) {
+        // 属性区与 VFS 合并共享同一 tmpfs 暂存根，配额放宽至 16M（按需分配物理页）
+        if (mount("tmpfs", stage_dir, "tmpfs", MS_NOSUID | MS_NODEV, "size=16M,mode=0755") == 0) {
             mount(nullptr, stage_dir, nullptr, MS_PRIVATE, nullptr);
             char probe_f[192];
             std::snprintf(probe_f, sizeof(probe_f), "%s/.p", stage_dir);
@@ -388,7 +389,7 @@ uint8_t prepare_stage_dir_in_worker(
         }
 
         if (mount("tmpfs", stage_dir, "tmpfs", MS_NOSUID | MS_NODEV,
-                  "size=8M,mode=0755,context=u:object_r:system_file:s0") == 0) {
+                  "size=16M,mode=0755,context=u:object_r:system_file:s0") == 0) {
             mount(nullptr, stage_dir, nullptr, MS_PRIVATE, nullptr);
             *out_need_umount = true;
             return 2; // tmpfs-ctx

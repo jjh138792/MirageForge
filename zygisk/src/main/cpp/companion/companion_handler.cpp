@@ -379,71 +379,113 @@ void *companion_log_sink_thread(void *arg) {
     return nullptr;
 }
 
-struct PostVfsThreadCtx {
-    int vfs_fd = -1;
+struct PostNsThreadCtx {
+    int ns_fd = -1;
     std::string sid;
     std::string pkg_name;
     std::string proc_name;
+    std::string vfs_mode_str;
+    std::string cpu_mode_str;
     std::string gpu_mode_str;
     bool ocl_on = false;
+    bool prop_deferred = false;
     RuntimeStatusRecord base_status;
     bool probe_on = false;
 };
 
-void *companion_post_vfs_thread(void *arg) {
-    auto *ctx = static_cast<PostVfsThreadCtx *>(arg);
+void *companion_post_ns_thread(void *arg) {
+    auto *ctx = static_cast<PostNsThreadCtx *>(arg);
     if (!ctx) return nullptr;
 
-    int vfs_fd = ctx->vfs_fd;
-    MountNsExecSummary vfs_sum = companion_handle_vfs_mount_ns_sync(vfs_fd, ctx->base_status.pid);
+    int ns_fd = ctx->ns_fd;
+    MountNsExecSummary ns_sum = companion_handle_unified_mount_ns_sync(ns_fd, ctx->base_status.pid);
 
     uint8_t has_post_ack = 0;
-    if (read_full(vfs_fd, &has_post_ack, sizeof(has_post_ack)) && has_post_ack == 1) {
+    if (read_full(ns_fd, &has_post_ack, sizeof(has_post_ack)) && has_post_ack == 1) {
+        std::string final_prop_eff = read_str(ns_fd);
+        uint32_t final_prop_verified = 0;
+        uint32_t final_prop_inserted = 0;
         uint32_t final_mounted = 0;
         uint32_t final_req = 0;
         uint8_t final_zero_res = 0;
+        uint8_t file_io_plt_active = 0;
         uint32_t plt_segs = 0;
         uint32_t got_libs = 0;
         uint32_t java_build_fields = 0;
         uint8_t java_flags = 0;
         uint32_t total_ms = 0;
 
-        read_full(vfs_fd, &final_mounted, sizeof(final_mounted));
-        read_full(vfs_fd, &final_req, sizeof(final_req));
-        read_full(vfs_fd, &final_zero_res, sizeof(final_zero_res));
-        std::string full_diag = read_str(vfs_fd);
-        read_full(vfs_fd, &plt_segs, sizeof(plt_segs));
-        read_full(vfs_fd, &got_libs, sizeof(got_libs));
-        read_full(vfs_fd, &java_build_fields, sizeof(java_build_fields));
-        read_full(vfs_fd, &java_flags, sizeof(java_flags));
-        read_full(vfs_fd, &total_ms, sizeof(total_ms));
-        std::string blockers = read_str(vfs_fd);
+        read_full(ns_fd, &final_prop_verified, sizeof(final_prop_verified));
+        read_full(ns_fd, &final_prop_inserted, sizeof(final_prop_inserted));
+        read_full(ns_fd, &final_mounted, sizeof(final_mounted));
+        read_full(ns_fd, &final_req, sizeof(final_req));
+        read_full(ns_fd, &final_zero_res, sizeof(final_zero_res));
+        read_full(ns_fd, &file_io_plt_active, sizeof(file_io_plt_active));
+        std::string full_diag = read_str(ns_fd);
+        read_full(ns_fd, &plt_segs, sizeof(plt_segs));
+        read_full(ns_fd, &got_libs, sizeof(got_libs));
+        read_full(ns_fd, &java_build_fields, sizeof(java_build_fields));
+        read_full(ns_fd, &java_flags, sizeof(java_flags));
+        read_full(ns_fd, &total_ms, sizeof(total_ms));
+        std::string blockers = read_str(ns_fd);
 
         RuntimeStatusRecord updated = ctx->base_status;
         updated.timestamp = static_cast<int64_t>(std::time(nullptr));
+        if (!final_prop_eff.empty()) {
+            updated.prop_eff = final_prop_eff;
+        }
+        updated.prop_verified = final_prop_verified;
+        updated.prop_inserted = final_prop_inserted;
         updated.vfs_mounted = final_mounted;
         updated.vfs_requested = final_req;
-        updated.live_nodes = vfs_sum.live_nodes;
+        updated.live_nodes = ns_sum.live_nodes;
         updated.zero_residence = (final_zero_res == 1);
         updated.diag = full_diag;
 
         record_runtime_status_as_root(ctx->pkg_name, updated);
 
         int64_t ts_ms = flight_now_epoch_ms();
-        bool vfs_ok = (final_mounted > 0);
         std::vector<std::string> post_events;
-        post_events.reserve(4);
+        post_events.reserve(5);
 
-        post_events.push_back(build_flight_event_json(
-            ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
-            "3_vfs_mountns",
-            vfs_ok ? "OK" : "WARN",
-            "VFS_MOUNT_NS", "post_mount",
-            "/proc+/sys",
-            vfs_ok ? "MOUNTED" : "FALLBACK_PLT",
-            0,
-            "mounted=" + std::to_string(final_mounted) + "/" + std::to_string(final_req) +
-                " live=" + std::to_string(vfs_sum.live_nodes) + " " + vfs_sum.diag));
+        if (ctx->prop_deferred) {
+            bool prop_degraded = (updated.prop_req != updated.prop_eff);
+            post_events.push_back(build_flight_event_json(
+                ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
+                "2_prop_engine",
+                (updated.prop_req == "off") ? "INFO" : (prop_degraded ? "WARN" : "OK"),
+                "PROP_ENGINE", "post_mount_prop",
+                updated.prop_req + "->" + updated.prop_eff,
+                (updated.prop_req == "off") ? "DISABLED" : (prop_degraded ? "DEGRADED" : "ACTIVE"),
+                0,
+                "verified=" + std::to_string(updated.prop_verified) +
+                    " inserted=" + std::to_string(updated.prop_inserted) +
+                    " vmas=" + std::to_string(ns_sum.prop_vmas_ok) + "/" + std::to_string(ns_sum.prop_requested) +
+                    (full_diag.empty() ? "" : (" " + full_diag))));
+        }
+
+        if (final_req > 0) {
+            bool vfs_ok = (final_mounted > 0);
+            post_events.push_back(build_flight_event_json(
+                ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
+                "3_vfs_mountns",
+                vfs_ok ? "OK" : "WARN",
+                "VFS_MOUNT_NS", "post_mount",
+                "/proc+/sys",
+                vfs_ok ? "MOUNTED" : "MOUNT_FAILED",
+                0,
+                "mounted=" + std::to_string(final_mounted) + "/" + std::to_string(final_req) +
+                    " cpu_mode=" + ctx->cpu_mode_str +
+                    " live=" + std::to_string(ns_sum.live_nodes) + " " + ns_sum.diag));
+        } else {
+            post_events.push_back(build_flight_event_json(
+                ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
+                "3_vfs_mountns", "INFO", "VFS_MOUNT_NS", "mode_check",
+                "/proc+/sys",
+                (ctx->vfs_mode_str == "plt") ? "PLT_MODE" : "DISABLED",
+                0,
+                "vfs_mode=" + ctx->vfs_mode_str + " cpu_mode=" + ctx->cpu_mode_str));
+        }
 
         post_events.push_back(build_flight_event_json(
             ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
@@ -452,7 +494,7 @@ void *companion_post_vfs_thread(void *arg) {
             (plt_segs > 0 || got_libs > 0) ? "ACTIVE" : "ZERO_HOOK",
             0,
             "plt_segs=" + std::to_string(plt_segs) + " got_libs=" + std::to_string(got_libs) +
-                " file_io_plt=" + std::string(vfs_ok ? "0" : "1") +
+                " file_io_plt=" + std::string(file_io_plt_active ? "1" : "0") +
                 " gpu_mode=" + ctx->gpu_mode_str +
                 " ocl=" + std::string(ctx->ocl_on ? "1" : "0")));
 
@@ -482,12 +524,12 @@ void *companion_post_vfs_thread(void *arg) {
             append_line_as_root(
                 PROBE_LOG_PATH,
                 "[PROBE][" + ctx->pkg_name + "][ENGINE_DIAG] " + updated.prop_req + "->" + updated.prop_eff +
-                    " => " + updated.diag + " @@ post_vfs(pid=" + std::to_string(updated.pid) + ")"
+                    " => " + updated.diag + " @@ post_ns(pid=" + std::to_string(updated.pid) + ")"
             );
         }
     }
 
-    close(vfs_fd);
+    close(ns_fd);
     delete ctx;
     return nullptr;
 }
@@ -605,6 +647,7 @@ void companion_handler(int fd) {
     };
 
     bool any_on = flag_on("META:ENABLE_BUILD") ||
+                  flag_on("META:ENABLE_PROP") ||
                   flag_on("META:ENABLE_COW_PROP") ||
                   flag_on("META:ENABLE_GL") ||
                   flag_on("META:ENABLE_VFS") ||
@@ -658,10 +701,7 @@ void companion_handler(int fd) {
         write_str(fd, kv.second);
     }
 
-    // 1. Phase 1：同步处理系统属性 MountNS
-    (void)companion_handle_prop_mount_ns_sync(fd, app_pid);
-
-    // 2. 同步接收 Phase 1 状态并上报中枢
+    // 1. 同步接收 preAppSpecialize 阶段状态（属性与 VFS MountNS 已统一延迟至 postAppSpecialize）
     uint8_t has_pre_status = 0;
     if (!read_full(fd, &has_pre_status, sizeof(has_pre_status)) || has_pre_status == 0) {
         return;
@@ -685,15 +725,31 @@ void companion_handler(int fd) {
     std::string pre_blockers = read_str(fd);
     st.diag = read_str(fd);
 
-    record_runtime_status_as_root(pkg_name, st);
+    const bool want_ns       = (req_chan_mask & kChanBitVfs) != 0;
+    const bool prop_deferred = (st.prop_eff == "pending");
+
+    if (!want_ns || !prop_deferred) {
+        record_runtime_status_as_root(pkg_name, st);
+    }
 
     std::string model = entries.count("BUILD:MODEL") ? entries.at("BUILD:MODEL") : "Native";
     std::string gpu   = entries.count("GLES:RENDERER")
                             ? entries.at("GLES:RENDERER")
                             : (entries.count("VULKAN:DEVICE_NAME") ? entries.at("VULKAN:DEVICE_NAME") : "NativeGPU");
     bool gl_on        = flag_on("META:ENABLE_GL");
+    bool cpu_on       = flag_on("META:ENABLE_CPU");
+    bool mem_on       = flag_on("META:ENABLE_MEM");
     std::string gpu_mode = entries.count("META:GPU_MODE") ? entries.at("META:GPU_MODE")
                                                           : (gl_on ? "safe" : "off");
+    std::string cpu_mode = entries.count("META:CPU_MODE") ? entries.at("META:CPU_MODE")
+                                                          : (cpu_on ? "auto" : "off");
+    std::string vfs_mode = "off";
+    if (entries.count("META:VFS_MODE")) {
+        vfs_mode = entries.at("META:VFS_MODE");
+    } else if (flag_on("META:ENABLE_VFS") || cpu_on || mem_on || flag_on("META:ENABLE_VFS_NODES")) {
+        vfs_mode = flag_on("META:ENABLE_MOUNT_NS") ? "mount_ns" : "plt";
+    }
+
     bool ocl_on = false;
     if (gl_on) {
         for (const auto &kv : entries) {
@@ -703,11 +759,8 @@ void companion_handler(int fd) {
             }
         }
     }
-    int ram_gb       = entries.count("VFS:RAM_GB") ? std::atoi(entries.at("VFS:RAM_GB").c_str()) : 0;
-    bool probe_on    = flag_on("META:ENABLE_PROBE");
-    bool want_vfs_ns = (req_chan_mask & kChanBitVfs) != 0;
-    bool any_vfs_on  = flag_on("META:ENABLE_VFS") || flag_on("META:ENABLE_CPU") ||
-                       flag_on("META:ENABLE_MEM") || flag_on("META:ENABLE_VFS_NODES");
+    int ram_gb    = entries.count("VFS:RAM_GB") ? std::atoi(entries.at("VFS:RAM_GB").c_str()) : 0;
+    bool probe_on = flag_on("META:ENABLE_PROBE");
 
     int64_t now_ms = flight_now_epoch_ms();
     int64_t start_mono = flight_monotonic_ms();
@@ -722,35 +775,40 @@ void companion_handler(int fd) {
         model,
         uds_ok ? "UDS_HIT" : "DISK_FALLBACK",
         0,
-        "ver=" + version_snapshot + " gpu=" + gpu + "(" + gpu_mode + ")" +
+        "ver=" + version_snapshot +
+            " gpu=" + gpu + "(" + gpu_mode + ")" +
             " ocl=" + std::string(ocl_on ? "1" : "0") +
             " ram=" + (ram_gb > 0 ? (std::to_string(ram_gb) + "GB") : "native") +
             " prop=" + st.prop_req +
+            " vfs=" + vfs_mode +
+            " cpu=" + cpu_mode +
             " scope=" + proc_scope + "(" + proc_verdict.reason + ")" +
-            " vfs_ns=" + std::string(want_vfs_ns ? "1" : "0") +
+            " post_ns=" + std::string(want_ns ? "1" : "0") +
             " probe=" + std::string(probe_on ? "1" : "0")));
 
-    bool prop_degraded = (st.prop_req != st.prop_eff);
-    pre_events.push_back(build_flight_event_json(
-        now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
-        "2_prop_engine",
-        (st.prop_req == "off") ? "INFO" : (prop_degraded ? "WARN" : "OK"),
-        "PROP_ENGINE", "apply_props",
-        st.prop_req + "->" + st.prop_eff,
-        (st.prop_req == "off") ? "DISABLED" : (prop_degraded ? "DEGRADED" : "ACTIVE"),
-        0,
-        "verified=" + std::to_string(st.prop_verified) +
-            " inserted=" + std::to_string(st.prop_inserted) +
-            (st.diag.empty() ? "" : (" " + st.diag))));
+    if (!prop_deferred) {
+        bool prop_degraded = (st.prop_req != st.prop_eff);
+        pre_events.push_back(build_flight_event_json(
+            now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
+            "2_prop_engine",
+            (st.prop_req == "off") ? "INFO" : (prop_degraded ? "WARN" : "OK"),
+            "PROP_ENGINE", "apply_props",
+            st.prop_req + "->" + st.prop_eff,
+            (st.prop_req == "off") ? "DISABLED" : (prop_degraded ? "DEGRADED" : "ACTIVE"),
+            0,
+            "verified=" + std::to_string(st.prop_verified) +
+                " inserted=" + std::to_string(st.prop_inserted) +
+                (st.diag.empty() ? "" : (" " + st.diag))));
+    }
 
-    if (!want_vfs_ns) {
+    if (!want_ns) {
         pre_events.push_back(build_flight_event_json(
             now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
             "3_vfs_mountns", "INFO", "VFS_MOUNT_NS", "mode_check",
             "/proc+/sys",
-            any_vfs_on ? "PLT_MODE" : "DISABLED",
+            (vfs_mode == "plt") ? "PLT_MODE" : "DISABLED",
             0,
-            any_vfs_on ? "mount_ns=0 or no_vfs_file_work" : "vfs_disabled"));
+            "vfs_mode=" + vfs_mode + " cpu_mode=" + cpu_mode));
 
         if (!probe_on) {
             pre_events.push_back(build_flight_event_json(
@@ -759,7 +817,9 @@ void companion_handler(int fd) {
                 "elf_whitelist",
                 st.zero_residence ? "ZERO_HOOK" : "ACTIVE",
                 0,
-                "gpu_mode=" + gpu_mode + " ocl=" + std::string(ocl_on ? "1" : "0") +
+                "file_io_plt=" + std::string(vfs_mode == "plt" ? "1" : "0") +
+                    " gpu_mode=" + gpu_mode +
+                    " ocl=" + std::string(ocl_on ? "1" : "0") +
                     " pre_resident=" + std::string(st.zero_residence ? "0" : "1")));
 
             pre_events.push_back(build_flight_event_json(
@@ -767,8 +827,9 @@ void companion_handler(int fd) {
                 "5_java_binder", "OK", "JVM_ART", "java_hooks",
                 "Build/GLES/Binder", "SCHEDULED", 0,
                 "build=" + std::string(flag_on("META:ENABLE_BUILD") ? "1" : "0") +
+                    " cpu=" + std::string(cpu_on ? "1" : "0") +
                     " gl=" + std::string(gl_on ? "1" : "0") +
-                    " mem=" + std::string(flag_on("META:ENABLE_MEM") ? "1" : "0")));
+                    " mem=" + std::string(mem_on ? "1" : "0")));
 
             pre_events.push_back(build_flight_event_json(
                 now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
@@ -793,6 +854,7 @@ void companion_handler(int fd) {
                 "_Attached => " + model + " | " + gpu +
                 " | prop=" + st.prop_eff + "(" + std::to_string(st.prop_verified) +
                 ",+" + std::to_string(st.prop_inserted) + ")" +
+                " | vfs=" + vfs_mode +
                 " | scope=" + proc_scope + "(" + proc_verdict.reason + ")" +
                 " | zero_res=" + std::string(st.zero_residence ? "1" : "0") +
                 " | ipc=" + std::string(uds_ok ? "uds" : "disk") +
@@ -800,32 +862,35 @@ void companion_handler(int fd) {
         );
     }
 
-    // 3. 按需创建完全独立的 socketpair，通过 SCM_RIGHTS 移交 App 后立刻结束 companion_handler
+    // 2. 按需创建完全独立的 socketpair，通过 SCM_RIGHTS 移交 App 后立刻结束 companion_handler
     uint8_t granted_mask = 0;
     int tx_fds[2] = {-1, -1};
     int tx_cnt = 0;
 
-    if (want_vfs_ns) {
-        int vfs_sp[2] = {-1, -1};
-        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, vfs_sp) == 0) {
-            auto *p2_ctx = new PostVfsThreadCtx();
-            p2_ctx->vfs_fd = vfs_sp[0];
+    if (want_ns) {
+        int ns_sp[2] = {-1, -1};
+        if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ns_sp) == 0) {
+            auto *p2_ctx = new PostNsThreadCtx();
+            p2_ctx->ns_fd = ns_sp[0];
             p2_ctx->sid = sid;
             p2_ctx->pkg_name = pkg_name;
             p2_ctx->proc_name = proc_name;
+            p2_ctx->vfs_mode_str = vfs_mode;
+            p2_ctx->cpu_mode_str = cpu_mode;
             p2_ctx->gpu_mode_str = gpu_mode;
             p2_ctx->ocl_on = ocl_on;
+            p2_ctx->prop_deferred = prop_deferred;
             p2_ctx->base_status = st;
             p2_ctx->probe_on = probe_on;
 
             pthread_t tid;
-            if (pthread_create(&tid, nullptr, companion_post_vfs_thread, p2_ctx) == 0) {
+            if (pthread_create(&tid, nullptr, companion_post_ns_thread, p2_ctx) == 0) {
                 pthread_detach(tid);
                 granted_mask |= kChanBitVfs;
-                tx_fds[tx_cnt++] = vfs_sp[1];
+                tx_fds[tx_cnt++] = ns_sp[1];
             } else {
-                close(vfs_sp[0]);
-                close(vfs_sp[1]);
+                close(ns_sp[0]);
+                close(ns_sp[1]);
                 delete p2_ctx;
             }
         }

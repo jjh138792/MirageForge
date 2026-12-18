@@ -13,6 +13,7 @@ import {
   Gauge,
   ChevronDown,
   ChevronUp,
+  ChevronRight,
   ShieldCheck,
   RotateCcw,
   Sparkles,
@@ -34,13 +35,17 @@ import {
   normalizeAppOverrides,
   sanitizeProcessRules,
   sanitizeRefreshRate,
+  hasAnyPropDomain,
+  hasAnyFileDomain,
   updateAppRouteViaCli,
   refreshRuntimeStatus,
   forceStopApp,
   type AppRoute,
+  type CpuSpoofMode,
   type GpuSpoofMode,
   type ProcessScope,
   type PropSpoofMode,
+  type VfsSpoofMode,
 } from '../store/mirageStore';
 
 const props = defineProps<{
@@ -55,20 +60,25 @@ const { t } = useI18n();
 const showAdvanced = ref(false);
 const showOverrides = ref(false);
 const showPropModeModal = ref(false);
+const showVfsModeModal = ref(false);
+const showCpuModeModal = ref(false);
 const showGpuModeModal = ref(false);
 const fpsPresets = [0, 90, 120, 144, 165];
+
+// 记录用户在本应用内手动将文件引擎设为「关闭（仅改属性）」，避免再开其他域时强行弹回
+const userDisabledVfs = ref(false);
 
 const overrideRamStr = ref('');
 const overrideCoresStr = ref('');
 const overrideCustomProps = ref('');
 const processRulesDraft = ref('');
 
-// 系统属性行双击 / 长按手势状态
-let propLongPressTimer: ReturnType<typeof setTimeout> | null = null;
-let propLastTapTs = 0;
-let propPressTriggered = false;
-let propStartX = 0;
-let propStartY = 0;
+// CPU 行双击 / 长按手势状态
+let cpuLongPressTimer: ReturnType<typeof setTimeout> | null = null;
+let cpuLastTapTs = 0;
+let cpuPressTriggered = false;
+let cpuStartX = 0;
+let cpuStartY = 0;
 
 // GPU 行双击 / 长按手势状态
 let gpuLongPressTimer: ReturnType<typeof setTimeout> | null = null;
@@ -93,11 +103,8 @@ const selectedTpl = computed(() =>
   selectedTplId.value ? mirageStore.templates[selectedTplId.value] || null : null
 );
 
-const hasAnyVfsEnabled = computed(() => {
-  const r = currentRoute.value;
-  return Boolean(r && (r.cpu || r.mem || r.vfsNodes));
-});
-
+const hasAnyPropEnabled = computed(() => hasAnyPropDomain(currentRoute.value));
+const hasAnyFileEnabled = computed(() => hasAnyFileDomain(currentRoute.value));
 const hasOverrides = computed(() => !isAppOverridesEmpty(currentRoute.value?.overrides));
 
 const templateList = computed(() => Object.values(mirageStore.templates));
@@ -105,13 +112,6 @@ const templateList = computed(() => Object.values(mirageStore.templates));
 const propModeOptions = computed<
   Array<{ key: PropSpoofMode; label: string; short: string; desc: string; tag: string }>
 >(() => [
-  {
-    key: 'hook',
-    label: t('apps.propModeHook'),
-    short: 'Hook',
-    desc: t('apps.propModeHookDesc'),
-    tag: t('appDetail.tagFallback'),
-  },
   {
     key: 'cow',
     label: t('apps.propModeCow'),
@@ -125,6 +125,58 @@ const propModeOptions = computed<
     short: 'MountNS',
     desc: t('apps.propModeMountNsDesc'),
     tag: t('appDetail.tagZeroDirty'),
+  },
+  {
+    key: 'hook',
+    label: t('apps.propModeHook'),
+    short: 'Hook',
+    desc: t('apps.propModeHookDesc'),
+    tag: t('appDetail.tagFallback'),
+  },
+]);
+
+const vfsModeOptions = computed<
+  Array<{ key: VfsSpoofMode; label: string; short: string; desc: string; tag: string }>
+>(() => [
+  {
+    key: 'mount_ns',
+    label: t('appDetail.vfsMountNsLabel'),
+    short: t('appDetail.vfsModeMountNsShort'),
+    desc: t('appDetail.vfsMountNsDesc'),
+    tag: t('appDetail.vfsMountNsTag'),
+  },
+  {
+    key: 'plt',
+    label: t('appDetail.vfsPltLabel'),
+    short: t('appDetail.vfsModePltShort'),
+    desc: t('appDetail.vfsPltDesc'),
+    tag: t('appDetail.vfsPltTag'),
+  },
+  {
+    key: 'off',
+    label: t('appDetail.vfsOffLabel'),
+    short: t('appDetail.vfsModeOffShort'),
+    desc: t('appDetail.vfsOffDesc'),
+    tag: t('appDetail.vfsOffTag'),
+  },
+]);
+
+const cpuModeOptions = computed<
+  Array<{ key: CpuSpoofMode; label: string; short: string; desc: string; tag: string }>
+>(() => [
+  {
+    key: 'auto',
+    label: t('appDetail.cpuAutoLabel'),
+    short: t('appDetail.cpuAutoShort'),
+    desc: t('appDetail.cpuAutoDesc'),
+    tag: t('appDetail.cpuAutoTag'),
+  },
+  {
+    key: 'minimal',
+    label: t('appDetail.cpuMinimalLabel'),
+    short: t('appDetail.cpuMinimalShort'),
+    desc: t('appDetail.cpuMinimalDesc'),
+    tag: t('appDetail.cpuMinimalTag'),
   },
 ]);
 
@@ -193,6 +245,16 @@ function propModeShortLabel(mode?: PropSpoofMode): string {
   return 'Hook';
 }
 
+function vfsModeShortLabel(mode?: VfsSpoofMode): string {
+  if (mode === 'mount_ns') return t('appDetail.vfsModeMountNsShort');
+  if (mode === 'plt') return t('appDetail.vfsModePltShort');
+  return t('appDetail.vfsModeOffShort');
+}
+
+function cpuModeShortLabel(mode?: CpuSpoofMode): string {
+  return mode === 'minimal' ? t('appDetail.cpuMinimalShort') : t('appDetail.cpuAutoShort');
+}
+
 function gpuModeShortLabel(mode?: GpuSpoofMode): string {
   return mode === 'full' ? t('appDetail.gpuFullShort') : t('appDetail.gpuSafeShort');
 }
@@ -215,12 +277,14 @@ watch(
           r.sdkSpoof ||
           r.hdrSpoof ||
           r.refreshRate >= 90 ||
-          r.mountNs ||
           r.processScope !== 'smart')
     );
     showOverrides.value = Boolean(r && !isAppOverridesEmpty(r.overrides));
     showPropModeModal.value = false;
+    showVfsModeModal.value = false;
+    showCpuModeModal.value = false;
     showGpuModeModal.value = false;
+    userDisabledVfs.value = Boolean(r && (r.cpu || r.mem) && r.vfsMode === 'off');
     syncDrafts();
     if (props.app) {
       refreshRuntimeStatus();
@@ -236,7 +300,7 @@ watch(
 );
 
 onUnmounted(() => {
-  clearPropLongPress();
+  clearCpuLongPress();
   clearGpuLongPress();
 });
 
@@ -246,32 +310,36 @@ async function handleTemplateSelect(tplId: string) {
   const pkg = props.app.packageName;
 
   if (!tplId) {
+    userDisabledVfs.value = false;
     await updateAppRouteViaCli(pkg, null, false);
     showToast(t('appDetail.restoredNative', { label: props.app.appLabel }));
     return;
   }
 
   const existing = mirageStore.appRoutes[pkg];
+  // 新建应用极简安全默认：仅开启「系统属性与 Build」+ 全局默认属性引擎（纯 COW），文件引擎休眠
   const nextRoute: AppRoute = existing
     ? normalizeAppRoute({ ...existing, tplId })
     : normalizeAppRoute({
         tplId,
         build: true,
         propMode: settingsStore.defaultPropMode,
-        gl: true,
+        gl: false,
         gpuMode: 'safe',
-        vfs: true,
-        cpu: true,
-        mem: true,
-        vfsNodes: true,
+        cpu: false,
+        cpuMode: 'auto',
+        mem: false,
+        vfsMode: 'off',
         probe: false,
         sdkSpoof: false,
         hdrSpoof: false,
         refreshRate: 0,
-        mountNs: settingsStore.defaultMountNs,
         processScope: 'smart',
       });
 
+  if (!existing) {
+    userDisabledVfs.value = false;
+  }
   await updateAppRouteViaCli(pkg, nextRoute, false);
 }
 
@@ -282,16 +350,17 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
   let draft: AppRoute;
 
   if (preset === 'stealth') {
+    userDisabledVfs.value = false;
     draft = {
       ...base,
       build: true,
       propMode: 'mount_ns',
       gl: false,
       gpuMode: 'safe',
-      cpu: true,
-      mem: true,
-      vfsNodes: true,
-      mountNs: true,
+      cpu: false,
+      cpuMode: 'auto',
+      mem: false,
+      vfsMode: 'off',
       probe: false,
       sdkSpoof: false,
       hdrSpoof: false,
@@ -300,6 +369,7 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
     showToast(t('appDetail.presetStealthApplied'));
   } else if (preset === 'gaming') {
     const targetHz = sanitizeRefreshRate(selectedTpl.value?.MAX_REFRESH_RATE || 120) || 120;
+    userDisabledVfs.value = false;
     draft = {
       ...base,
       build: true,
@@ -307,9 +377,9 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       gl: true,
       gpuMode: 'safe',
       cpu: true,
+      cpuMode: 'auto',
       mem: true,
-      vfsNodes: true,
-      mountNs: settingsStore.defaultMountNs,
+      vfsMode: 'mount_ns',
       probe: false,
       sdkSpoof: false,
       hdrSpoof: true,
@@ -318,6 +388,9 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
     showAdvanced.value = true;
     showToast(t('appDetail.presetGamingApplied', { hz: targetHz }));
   } else {
+    const activeVfsMode: VfsSpoofMode =
+      settingsStore.defaultVfsMode === 'off' ? 'mount_ns' : settingsStore.defaultVfsMode;
+    userDisabledVfs.value = false;
     draft = {
       ...base,
       build: true,
@@ -325,9 +398,9 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       gl: true,
       gpuMode: 'full',
       cpu: true,
+      cpuMode: 'auto',
       mem: true,
-      vfsNodes: true,
-      mountNs: settingsStore.defaultMountNs,
+      vfsMode: activeVfsMode,
       probe: false,
       sdkSpoof: false,
       hdrSpoof: false,
@@ -340,32 +413,44 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
 }
 
 async function updateSwitch(
-  field: 'build' | 'cpu' | 'gl' | 'mem' | 'vfsNodes' | 'mountNs' | 'hdrSpoof' | 'probe' | 'sdkSpoof',
+  field: 'build' | 'cpu' | 'gl' | 'mem' | 'hdrSpoof' | 'probe' | 'sdkSpoof',
   value: boolean
 ) {
   if (!props.app || !currentRoute.value) return;
   const pkg = props.app.packageName;
-  const draft: AppRoute = { ...currentRoute.value, [field]: value };
+  const prev = currentRoute.value;
+  const hadCpuOrMem = prev.cpu || prev.mem;
+  const draft: AppRoute = { ...prev, [field]: value };
 
   if (field === 'build') {
-    if (value) {
-      draft.propMode =
-        currentRoute.value.propMode !== 'hook'
-          ? currentRoute.value.propMode
-          : settingsStore.defaultPropMode;
-    } else {
+    if (value && !hasAnyPropDomain(prev)) {
+      draft.propMode = settingsStore.defaultPropMode;
+    } else if (!value) {
       draft.sdkSpoof = false;
+    }
+  } else if (field === 'cpu' || field === 'mem') {
+    if (value) {
+      if (!hasAnyPropDomain(prev)) {
+        draft.propMode = settingsStore.defaultPropMode;
+      }
+      // 首次开启 CPU / 内存时自动按全局默认点亮文件引擎；若用户曾手动切为「关闭」则保持尊重
+      if (!hadCpuOrMem && !userDisabledVfs.value) {
+        draft.vfsMode = settingsStore.defaultVfsMode;
+      }
     }
   } else if (field === 'sdkSpoof' && value) {
     draft.build = true;
   } else if (field === 'hdrSpoof' && value && !draft.build && !draft.gl) {
     draft.gl = true;
-  } else if (field === 'mountNs' && value && !draft.cpu && !draft.mem && !draft.vfsNodes) {
-    draft.vfsNodes = true;
+  }
+
+  if (!hasAnyFileDomain(draft)) {
+    userDisabledVfs.value = false;
   }
 
   const normalized = normalizeAppRoute(draft);
   if (!isRouteAnyEnabled(normalized)) {
+    userDisabledVfs.value = false;
     await updateAppRouteViaCli(pkg, null, false);
     showToast(t('appDetail.allDisabledRestored'));
     return;
@@ -379,12 +464,47 @@ async function selectPropMode(mode: PropSpoofMode) {
   triggerHaptic('medium');
   const draft: AppRoute = {
     ...currentRoute.value,
-    build: true,
     propMode: mode,
   };
+  if (!hasAnyPropDomain(draft)) {
+    draft.build = true;
+  }
   showPropModeModal.value = false;
   await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
   showToast(t('appDetail.propModeSwitched', { mode: propModeShortLabel(mode) }));
+}
+
+async function selectVfsMode(mode: VfsSpoofMode) {
+  if (!props.app || !currentRoute.value) return;
+  triggerHaptic('medium');
+  userDisabledVfs.value = mode === 'off';
+  const draft: AppRoute = {
+    ...currentRoute.value,
+    vfsMode: mode,
+  };
+  showVfsModeModal.value = false;
+  await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
+  showToast(t('appDetail.vfsModeSwitched', { mode: vfsModeShortLabel(mode) }));
+}
+
+async function selectCpuMode(mode: CpuSpoofMode) {
+  if (!props.app || !currentRoute.value) return;
+  triggerHaptic('medium');
+  const prev = currentRoute.value;
+  const draft: AppRoute = {
+    ...prev,
+    cpu: true,
+    cpuMode: mode,
+  };
+  if (!hasAnyPropDomain(prev)) {
+    draft.propMode = settingsStore.defaultPropMode;
+  }
+  if (!(prev.cpu || prev.mem) && !userDisabledVfs.value) {
+    draft.vfsMode = settingsStore.defaultVfsMode;
+  }
+  showCpuModeModal.value = false;
+  await updateAppRouteViaCli(props.app.packageName, normalizeAppRoute(draft), false);
+  showToast(t('appDetail.cpuModeSwitched', { mode: cpuModeShortLabel(mode) }));
 }
 
 async function selectGpuMode(mode: GpuSpoofMode) {
@@ -425,53 +545,53 @@ async function saveProcessRules() {
   showToast(t(clean ? 'appDetail.customRulesSaved' : 'appDetail.customRulesCleared'));
 }
 
-function clearPropLongPress() {
-  if (propLongPressTimer) {
-    clearTimeout(propLongPressTimer);
-    propLongPressTimer = null;
+function clearCpuLongPress() {
+  if (cpuLongPressTimer) {
+    clearTimeout(cpuLongPressTimer);
+    cpuLongPressTimer = null;
   }
 }
 
-function onBuildRowPointerDown(e: PointerEvent) {
-  propPressTriggered = false;
-  propStartX = e.clientX;
-  propStartY = e.clientY;
-  clearPropLongPress();
-  propLongPressTimer = setTimeout(() => {
-    propPressTriggered = true;
-    propLongPressTimer = null;
+function onCpuRowPointerDown(e: PointerEvent) {
+  cpuPressTriggered = false;
+  cpuStartX = e.clientX;
+  cpuStartY = e.clientY;
+  clearCpuLongPress();
+  cpuLongPressTimer = setTimeout(() => {
+    cpuPressTriggered = true;
+    cpuLongPressTimer = null;
     triggerHaptic('medium');
-    showPropModeModal.value = true;
+    showCpuModeModal.value = true;
   }, 420);
 }
 
-function onBuildRowPointerMove(e: PointerEvent) {
-  if (!propLongPressTimer) return;
-  if (Math.hypot(e.clientX - propStartX, e.clientY - propStartY) > 10) {
-    clearPropLongPress();
+function onCpuRowPointerMove(e: PointerEvent) {
+  if (!cpuLongPressTimer) return;
+  if (Math.hypot(e.clientX - cpuStartX, e.clientY - cpuStartY) > 10) {
+    clearCpuLongPress();
   }
 }
 
-function onBuildRowPointerUp() {
-  clearPropLongPress();
-  if (propPressTriggered) {
-    propPressTriggered = false;
-    propLastTapTs = 0;
+function onCpuRowPointerUp() {
+  clearCpuLongPress();
+  if (cpuPressTriggered) {
+    cpuPressTriggered = false;
+    cpuLastTapTs = 0;
     return;
   }
   const now = Date.now();
-  if (now - propLastTapTs < 320) {
-    propLastTapTs = 0;
+  if (now - cpuLastTapTs < 320) {
+    cpuLastTapTs = 0;
     triggerHaptic('medium');
-    showPropModeModal.value = true;
+    showCpuModeModal.value = true;
   } else {
-    propLastTapTs = now;
+    cpuLastTapTs = now;
   }
 }
 
-function onBuildRowPointerCancel() {
-  clearPropLongPress();
-  propPressTriggered = false;
+function onCpuRowPointerCancel() {
+  clearCpuLongPress();
+  cpuPressTriggered = false;
 }
 
 function clearGpuLongPress() {
@@ -563,6 +683,7 @@ async function clearOverrides() {
 async function resetToNative() {
   if (!props.app) return;
   triggerHaptic('medium');
+  userDisabledVfs.value = false;
   await updateAppRouteViaCli(props.app.packageName, null, false);
   showToast(t('appDetail.restoredNative', { label: props.app.appLabel }));
 }
@@ -718,7 +839,7 @@ function formatRuntimeTime(ts: number): string {
             </div>
           </div>
 
-          <!-- 5 大核心细粒度开关（系统属性与 GPU 均支持双击/长按切引擎模式） -->
+          <!-- 4 大硬件域开关（与模板 4 大分类 1:1 严格对齐；CPU/GPU 支持双击/长按切子模式） + 2 槽位底层引擎条 -->
           <div v-if="currentRoute" class="section-card liquid-glass" v-touch-glass>
             <div class="sec-head">
               <span class="sec-title-plain">{{ t('appDetail.switchesTitle') }}</span>
@@ -726,54 +847,56 @@ function formatRuntimeTime(ts: number): string {
             </div>
 
             <div class="toggle-stack">
-              <!-- 定制行 1：伪装系统属性（双击 / 长按切换 Hook / 纯 COW / MountNS） -->
+              <!-- 域 1：系统属性与 Build（默认唯一开启） -->
+              <LeftToggleRow
+                :model-value="currentRoute.build"
+                :title="t('apps.swBuild')"
+                :badge="t('appDetail.safeDefaultBadge')"
+                :description="t('apps.swBuildHint')"
+                @update:model-value="(v) => updateSwitch('build', v)"
+              />
+
+              <!-- 域 2：CPU 拓扑与频率（双击 / 长按切换 完整拓扑 / 仅 cpuinfo） -->
               <div
                 class="prop-engine-row"
-                :class="{ active: currentRoute.build }"
-                @pointerdown="onBuildRowPointerDown"
-                @pointermove="onBuildRowPointerMove"
-                @pointerup="onBuildRowPointerUp"
-                @pointercancel="onBuildRowPointerCancel"
+                :class="{ active: currentRoute.cpu }"
+                @pointerdown="onCpuRowPointerDown"
+                @pointermove="onCpuRowPointerMove"
+                @pointerup="onCpuRowPointerUp"
+                @pointercancel="onCpuRowPointerCancel"
                 @contextmenu.prevent
               >
                 <div
                   class="switch-hitbox tactile-press"
                   @pointerdown.stop
                   @pointerup.stop
-                  @click.stop="updateSwitch('build', !currentRoute.build)"
+                  @click.stop="updateSwitch('cpu', !currentRoute.cpu)"
                 >
-                  <div class="mf-switch" :class="{ on: currentRoute.build }">
+                  <div class="mf-switch" :class="{ on: currentRoute.cpu }">
                     <div class="mf-switch-thumb"></div>
                   </div>
                 </div>
 
                 <div class="prop-row-copy">
                   <div class="prop-row-head">
-                    <span class="prop-row-title">{{ t('apps.swBuild') }}</span>
+                    <span class="prop-row-title">{{ t('apps.swCpu') }}</span>
                     <span
                       class="mode-pill"
                       :class="[
-                        currentRoute.build ? currentRoute.propMode : 'muted',
+                        currentRoute.cpu ? `cpu-${currentRoute.cpuMode}` : 'muted',
                       ]"
                     >
-                      {{ currentRoute.build ? propModeShortLabel(currentRoute.propMode) : t('appDetail.disabledShort') }}
+                      {{ currentRoute.cpu ? cpuModeShortLabel(currentRoute.cpuMode) : t('appDetail.disabledShort') }}
                     </span>
                   </div>
-                  <div class="prop-row-desc">{{ t('apps.swBuildHint') }}</div>
+                  <div class="prop-row-desc">{{ t('appDetail.swCpuDesc') }}</div>
                 </div>
               </div>
 
-              <LeftToggleRow
-                :model-value="currentRoute.cpu"
-                :title="t('apps.swCpu')"
-                :description="t('appDetail.swCpuDesc')"
-                @update:model-value="(v) => updateSwitch('cpu', v)"
-              />
-
-              <!-- 定制行 2：伪装 GPU（双击 / 长按切换 安全兼容 / 全量标识，0 侵入驱动与 HWUI） -->
+              <!-- 域 3：GPU · Vulkan · OpenCL（标注有风险；双击 / 长按切换 安全兼容 / 全量标识） -->
               <div
                 class="prop-engine-row"
-                :class="{ active: currentRoute.gl }"
+                :class="{ active: currentRoute.gl, risky: currentRoute.gl }"
                 @pointerdown="onGpuRowPointerDown"
                 @pointermove="onGpuRowPointerMove"
                 @pointerup="onGpuRowPointerUp"
@@ -793,7 +916,10 @@ function formatRuntimeTime(ts: number): string {
 
                 <div class="prop-row-copy">
                   <div class="prop-row-head">
-                    <span class="prop-row-title">{{ t('apps.swGl') }}</span>
+                    <div class="title-with-risk">
+                      <span class="prop-row-title">{{ t('apps.swGl') }}</span>
+                      <span class="risk-pill">{{ t('appDetail.riskBadge') }}</span>
+                    </div>
                     <span
                       class="mode-pill"
                       :class="[
@@ -809,20 +935,73 @@ function formatRuntimeTime(ts: number): string {
                 </div>
               </div>
 
+              <!-- 域 4：内存与内核信息（标注有风险） -->
               <LeftToggleRow
                 :model-value="currentRoute.mem"
                 :title="t('apps.swMem')"
+                :badge="t('appDetail.riskBadge')"
+                danger
                 :description="t('appDetail.swMemDesc')"
                 @update:model-value="(v) => updateSwitch('mem', v)"
               />
+            </div>
 
-              <LeftToggleRow
-                :model-value="currentRoute.vfsNodes"
-                :title="t('apps.swVfsNodes')"
-                :badge="currentRoute.mountNs ? 'MountNS' : 'PLT'"
-                :description="t('appDetail.swVfsNodesDesc')"
-                @update:model-value="(v) => updateSwitch('vfsNodes', v)"
-              />
+            <!-- 2 槽位公共底层引擎条（属性引擎 + 三态文件引擎） -->
+            <div class="engine-deck-wrap">
+              <div class="engine-deck-head">
+                <span class="engine-deck-title">{{ t('appDetail.engineDeckTitle') }}</span>
+                <span class="engine-deck-hint">{{ t('appDetail.engineDeckHint') }}</span>
+              </div>
+
+              <div class="engine-deck-grid">
+                <button
+                  type="button"
+                  class="engine-slot tactile-press"
+                  :class="{
+                    active: hasAnyPropEnabled,
+                    dormant: !hasAnyPropEnabled,
+                    [currentRoute.propMode]: hasAnyPropEnabled,
+                  }"
+                  :disabled="!hasAnyPropEnabled"
+                  @click="triggerHaptic('light'); showPropModeModal = true"
+                >
+                  <div class="slot-top">
+                    <span class="slot-label">{{ t('appDetail.propEngineSlotTitle') }}</span>
+                    <ChevronRight v-if="hasAnyPropEnabled" :size="13" class="slot-arrow" />
+                  </div>
+                  <div class="slot-val">
+                    {{
+                      hasAnyPropEnabled
+                        ? propModeShortLabel(currentRoute.propMode)
+                        : t('appDetail.engineDormantShort')
+                    }}
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  class="engine-slot tactile-press"
+                  :class="{
+                    active: hasAnyFileEnabled,
+                    dormant: !hasAnyFileEnabled,
+                    [`vfs-${currentRoute.vfsMode}`]: hasAnyFileEnabled,
+                  }"
+                  :disabled="!hasAnyFileEnabled"
+                  @click="triggerHaptic('light'); showVfsModeModal = true"
+                >
+                  <div class="slot-top">
+                    <span class="slot-label">{{ t('appDetail.fileEngineSlotTitle') }}</span>
+                    <ChevronRight v-if="hasAnyFileEnabled" :size="13" class="slot-arrow" />
+                  </div>
+                  <div class="slot-val">
+                    {{
+                      hasAnyFileEnabled
+                        ? vfsModeShortLabel(currentRoute.vfsMode)
+                        : t('appDetail.engineDormantShort')
+                    }}
+                  </div>
+                </button>
+              </div>
             </div>
           </div>
 
@@ -898,15 +1077,6 @@ function formatRuntimeTime(ts: number): string {
                     :badge="t('appDetail.hdrBadge')"
                     :description="t('appDetail.swHdrDesc')"
                     @update:model-value="(v) => updateSwitch('hdrSpoof', v)"
-                  />
-
-                  <LeftToggleRow
-                    :model-value="currentRoute.mountNs"
-                    :disabled="!hasAnyVfsEnabled"
-                    :title="t('appDetail.swMountNsTitle')"
-                    :badge="t('appDetail.swMountNsBadge')"
-                    :description="t('appDetail.swMountNsDesc')"
-                    @update:model-value="(v) => updateSwitch('mountNs', v)"
                   />
 
                   <LeftToggleRow
@@ -1007,7 +1177,7 @@ function formatRuntimeTime(ts: number): string {
           </div>
         </div>
 
-        <!-- 3. 系统属性三引擎模式选择器（双击 / 长按触发） -->
+        <!-- 3. 属性引擎选择器（点击引擎条槽位触发） -->
         <Transition name="view-morph">
           <div
             v-if="showPropModeModal && currentRoute"
@@ -1030,7 +1200,7 @@ function formatRuntimeTime(ts: number): string {
                   v-for="opt in propModeOptions"
                   :key="opt.key"
                   class="mode-option tactile-press"
-                  :class="{ selected: currentRoute.build && currentRoute.propMode === opt.key }"
+                  :class="{ selected: hasAnyPropEnabled && currentRoute.propMode === opt.key }"
                   @click="selectPropMode(opt.key)"
                 >
                   <div class="mode-opt-main">
@@ -1042,9 +1212,9 @@ function formatRuntimeTime(ts: number): string {
                   </div>
                   <div
                     class="mode-opt-check"
-                    :class="{ on: currentRoute.build && currentRoute.propMode === opt.key }"
+                    :class="{ on: hasAnyPropEnabled && currentRoute.propMode === opt.key }"
                   >
-                    <Check v-if="currentRoute.build && currentRoute.propMode === opt.key" :size="14" />
+                    <Check v-if="hasAnyPropEnabled && currentRoute.propMode === opt.key" :size="14" />
                   </div>
                 </button>
               </div>
@@ -1052,7 +1222,97 @@ function formatRuntimeTime(ts: number): string {
           </div>
         </Transition>
 
-        <!-- 4. GPU 双模式选择器（双击 / 长按触发） -->
+        <!-- 4. 文件引擎三态选择器（点击引擎条槽位触发） -->
+        <Transition name="view-morph">
+          <div
+            v-if="showVfsModeModal && currentRoute"
+            class="mode-sheet-backdrop"
+            @click.self="showVfsModeModal = false"
+          >
+            <div class="mode-sheet liquid-glass liquid-glass-elevated">
+              <div class="sheet-head">
+                <div>
+                  <h3>{{ t('appDetail.vfsModeSheetTitle') }}</h3>
+                  <p>{{ t('appDetail.vfsModeSheetDesc') }}</p>
+                </div>
+                <button class="sheet-close tactile-press" @click="showVfsModeModal = false">
+                  <X :size="16" />
+                </button>
+              </div>
+
+              <div class="mode-option-list">
+                <button
+                  v-for="opt in vfsModeOptions"
+                  :key="opt.key"
+                  class="mode-option tactile-press"
+                  :class="{ selected: hasAnyFileEnabled && currentRoute.vfsMode === opt.key }"
+                  @click="selectVfsMode(opt.key)"
+                >
+                  <div class="mode-opt-main">
+                    <div class="mode-opt-title">
+                      <span>{{ opt.label }}</span>
+                      <span class="mode-opt-tag">{{ opt.tag }}</span>
+                    </div>
+                    <p class="mode-opt-desc">{{ opt.desc }}</p>
+                  </div>
+                  <div
+                    class="mode-opt-check"
+                    :class="{ on: hasAnyFileEnabled && currentRoute.vfsMode === opt.key }"
+                  >
+                    <Check v-if="hasAnyFileEnabled && currentRoute.vfsMode === opt.key" :size="14" />
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+        </Transition>
+
+        <!-- 5. CPU 拓扑模式选择器（双击 / 长按 CPU 行触发） -->
+        <Transition name="view-morph">
+          <div
+            v-if="showCpuModeModal && currentRoute"
+            class="mode-sheet-backdrop"
+            @click.self="showCpuModeModal = false"
+          >
+            <div class="mode-sheet liquid-glass liquid-glass-elevated">
+              <div class="sheet-head">
+                <div>
+                  <h3>{{ t('appDetail.cpuModeSheetTitle') }}</h3>
+                  <p>{{ t('appDetail.cpuModeSheetDesc') }}</p>
+                </div>
+                <button class="sheet-close tactile-press" @click="showCpuModeModal = false">
+                  <X :size="16" />
+                </button>
+              </div>
+
+              <div class="mode-option-list">
+                <button
+                  v-for="opt in cpuModeOptions"
+                  :key="opt.key"
+                  class="mode-option tactile-press"
+                  :class="{ selected: currentRoute.cpu && currentRoute.cpuMode === opt.key }"
+                  @click="selectCpuMode(opt.key)"
+                >
+                  <div class="mode-opt-main">
+                    <div class="mode-opt-title">
+                      <span>{{ opt.label }}</span>
+                      <span class="mode-opt-tag">{{ opt.tag }}</span>
+                    </div>
+                    <p class="mode-opt-desc">{{ opt.desc }}</p>
+                  </div>
+                  <div
+                    class="mode-opt-check"
+                    :class="{ on: currentRoute.cpu && currentRoute.cpuMode === opt.key }"
+                  >
+                    <Check v-if="currentRoute.cpu && currentRoute.cpuMode === opt.key" :size="14" />
+                  </div>
+                </button>
+              </div>
+            </div>
+          </div>
+        </Transition>
+
+        <!-- 6. GPU 双模式选择器（双击 / 长按 GPU 行触发） -->
         <Transition name="view-morph">
           <div
             v-if="showGpuModeModal && currentRoute"
@@ -1420,7 +1680,7 @@ function formatRuntimeTime(ts: number): string {
   gap: 9px;
 }
 
-/* 定制模式行（系统属性 & GPU 共用：左开关 + 右模式徽章 + 双击/长按） */
+/* 定制模式行（CPU & GPU 共用：左开关 + 右模式徽章 + 双击/长按） */
 .prop-engine-row {
   display: flex;
   align-items: center;
@@ -1437,6 +1697,10 @@ function formatRuntimeTime(ts: number): string {
 
 .prop-engine-row.active {
   border-color: rgba(var(--accent-primary-rgb), 0.36);
+}
+
+.prop-engine-row.risky {
+  border-color: rgba(245, 158, 11, 0.42);
 }
 
 .switch-hitbox {
@@ -1458,10 +1722,29 @@ function formatRuntimeTime(ts: number): string {
   gap: 8px;
 }
 
+.title-with-risk {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
 .prop-row-title {
   font-size: 13px;
   font-weight: 700;
   color: var(--text-primary);
+}
+
+.risk-pill {
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1.5px 6px;
+  border-radius: 6px;
+  color: #f43f5e;
+  background: rgba(244, 63, 94, 0.14);
+  border: 1px solid rgba(244, 63, 94, 0.34);
+  flex-shrink: 0;
 }
 
 .mode-pill {
@@ -1474,20 +1757,14 @@ function formatRuntimeTime(ts: number): string {
   letter-spacing: 0.01em;
 }
 
-.mode-pill.hook {
-  color: var(--text-secondary);
-  background: rgba(148, 163, 184, 0.16);
-  border-color: rgba(148, 163, 184, 0.35);
-}
-
-.mode-pill.cow,
+.mode-pill.cpu-auto,
 .mode-pill.gpu-full {
   color: var(--accent-primary);
   background: rgba(var(--accent-primary-rgb), 0.16);
   border-color: rgba(var(--accent-primary-rgb), 0.42);
 }
 
-.mode-pill.mount_ns,
+.mode-pill.cpu-minimal,
 .mode-pill.gpu-safe {
   color: #10b981;
   background: rgba(16, 185, 129, 0.16);
@@ -1504,6 +1781,119 @@ function formatRuntimeTime(ts: number): string {
   color: var(--text-secondary);
   margin-top: 3px;
   line-height: 1.45;
+}
+
+/* 2 槽位公共底层引擎条 */
+.engine-deck-wrap {
+  margin-top: 3px;
+  padding-top: 11px;
+  border-top: 1px dashed var(--glass-border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.engine-deck-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.engine-deck-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--text-primary);
+}
+
+.engine-deck-hint {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.engine-deck-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.engine-slot {
+  text-align: left;
+  padding: 10px 11px;
+  border-radius: 15px;
+  background: var(--subcard-bg);
+  border: 1px solid var(--glass-border);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color 0.2s ease, opacity 0.2s ease;
+}
+
+.engine-slot.dormant {
+  opacity: 0.56;
+  cursor: default;
+}
+
+.engine-slot.cow,
+.engine-slot.vfs-plt {
+  border-color: rgba(var(--accent-primary-rgb), 0.42);
+  background: rgba(var(--accent-primary-rgb), 0.1);
+}
+
+.engine-slot.mount_ns,
+.engine-slot.vfs-mount_ns {
+  border-color: rgba(16, 185, 129, 0.44);
+  background: rgba(16, 185, 129, 0.1);
+}
+
+.engine-slot.hook,
+.engine-slot.vfs-off {
+  border-color: rgba(148, 163, 184, 0.4);
+  background: rgba(148, 163, 184, 0.1);
+}
+
+.slot-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.slot-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.slot-arrow {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.slot-val {
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.engine-slot.mount_ns .slot-val,
+.engine-slot.vfs-mount_ns .slot-val {
+  color: #10b981;
+}
+
+.engine-slot.cow .slot-val,
+.engine-slot.vfs-plt .slot-val {
+  color: var(--accent-primary);
+}
+
+.engine-slot.dormant .slot-val {
+  color: var(--text-muted);
+  font-weight: 700;
 }
 
 .adv-header {

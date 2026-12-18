@@ -34,6 +34,7 @@ import {
   setDockStyle,
   setRefractionLevel,
   setDefaultPropMode,
+  setDefaultVfsMode,
   setEngineSetting,
   applyAllVisualSettings,
 } from './settingsStore';
@@ -44,11 +45,15 @@ import {
 } from './deviceInfoStore';
 import {
   createDefaultAutoSpoof,
+  hasAnyFileDomain,
+  hasAnyPropDomain,
   isAppOverridesEmpty,
+  sanitizeCpuMode,
   sanitizeGpuMode,
   sanitizeProcessScope,
   sanitizePropMode,
   sanitizeRefreshRate,
+  sanitizeVfsMode,
   type AppRoute,
   type AuditReport,
   type AutoSpoofConfig,
@@ -66,6 +71,7 @@ import {
   type TelemetryEvent,
   type ThemeMode,
   type UpdateInfo,
+  type VfsSpoofMode,
   type WatcherRuntimeState,
 } from './types';
 
@@ -85,6 +91,7 @@ export {
   setDockStyle,
   setRefractionLevel,
   setDefaultPropMode,
+  setDefaultVfsMode,
   setEngineSetting,
   applyAllVisualSettings,
   hostDeviceState,
@@ -947,11 +954,21 @@ function normalizeAutoSpoofConfig(raw?: Partial<AutoSpoofConfig> | null): AutoSp
   const def = createDefaultAutoSpoof();
   if (!raw) return def;
   const build = raw.build !== false;
-  const gl = raw.gl !== false;
-  const cpu = raw.cpu !== false;
-  const mem = raw.mem !== false;
-  const vfsNodes = raw.vfsNodes !== false;
-  const anyVfs = cpu || mem || vfsNodes;
+  const gl = Boolean(raw.gl);
+  const cpu = Boolean(raw.cpu);
+  const mem = Boolean(raw.mem);
+  const anyFile = cpu || mem || gl;
+
+  let vfsMode: VfsSpoofMode;
+  if (raw.vfsMode && String(raw.vfsMode).trim().length > 0) {
+    vfsMode = sanitizeVfsMode(raw.vfsMode);
+  } else if (cpu || mem || raw.vfsNodes) {
+    vfsMode = raw.mountNs !== false ? 'mount_ns' : 'plt';
+  } else {
+    vfsMode = 'mount_ns';
+  }
+
+  const vfsNodes = anyFile && vfsMode !== 'off';
   const excludes = Array.isArray(raw.excludePackages)
     ? Array.from(new Set(raw.excludePackages.map((s) => String(s || '').trim()).filter(Boolean)))
     : [];
@@ -960,13 +977,15 @@ function normalizeAutoSpoofConfig(raw?: Partial<AutoSpoofConfig> | null): AutoSp
     enabled: Boolean(raw.enabled),
     tplId: String(raw.tplId || ''),
     build,
-    propMode: build ? sanitizePropMode(raw.propMode || 'cow') : 'hook',
+    propMode: sanitizePropMode(raw.propMode || 'cow'),
     gl,
     gpuMode: gl ? sanitizeGpuMode(raw.gpuMode || 'safe') : 'safe',
     cpu,
+    cpuMode: cpu ? sanitizeCpuMode(raw.cpuMode || 'auto') : 'auto',
     mem,
+    vfsMode,
     vfsNodes,
-    mountNs: Boolean(raw.mountNs) && anyVfs,
+    mountNs: vfsNodes && vfsMode === 'mount_ns',
     hdrSpoof: Boolean(raw.hdrSpoof) && (build || gl),
     refreshRate: sanitizeRefreshRate(raw.refreshRate),
     processScope: sanitizeProcessScope(raw.processScope || 'smart'),
@@ -1008,14 +1027,16 @@ function buildRouteSetCliCmd(pkg: string, rawRoute: AppRoute, restart: boolean):
     `--gl ${nr.gl ? 1 : 0}`,
     `--gpu-mode ${nr.gpuMode}`,
     `--hdr ${nr.hdrSpoof ? 1 : 0}`,
-    `--vfs ${nr.vfs ? 1 : 0}`,
     `--cpu ${nr.cpu ? 1 : 0}`,
+    `--cpu-mode ${nr.cpuMode}`,
     `--mem ${nr.mem ? 1 : 0}`,
+    `--vfs-mode ${nr.vfsMode}`,
+    `--vfs ${nr.vfs ? 1 : 0}`,
     `--vfs-nodes ${nr.vfsNodes ? 1 : 0}`,
+    `--mount-ns ${nr.mountNs ? 1 : 0}`,
     `--probe ${nr.probe ? 1 : 0}`,
     `--sdk ${nr.sdkSpoof ? 1 : 0}`,
     `--fps ${nr.refreshRate}`,
-    `--mount-ns ${nr.mountNs ? 1 : 0}`,
     `--process-scope ${nr.processScope}`,
     rulesB64 ? `--process-rules-b64 "${rulesB64}"` : '',
     ovrB64 ? `--overrides-b64 "${ovrB64}"` : '',
@@ -1344,7 +1365,7 @@ export async function batchRestartAppsViaCli(pkgs: string[]): Promise<number> {
 export async function applyGlobalPropModeToAllRoutes(mode: PropSpoofMode) {
   const clean = sanitizePropMode(mode);
   const targets = Object.entries(mirageStore.appRoutes)
-    .filter(([, r]) => r.build)
+    .filter(([, r]) => hasAnyPropDomain(r))
     .map(([pkg]) => pkg);
   if (targets.length === 0) {
     showToast(translate('store.noBuildSpoofApps'));
@@ -1365,6 +1386,30 @@ export async function applyGlobalPropModeToAllRoutes(mode: PropSpoofMode) {
   showToast(translate('store.syncedPropModeToast', { mode: label, count: changed }));
 }
 
+export async function applyGlobalVfsModeToAllRoutes(mode: VfsSpoofMode) {
+  const clean = sanitizeVfsMode(mode);
+  const targets = Object.entries(mirageStore.appRoutes)
+    .filter(([, r]) => hasAnyFileDomain(r))
+    .map(([pkg]) => pkg);
+  if (targets.length === 0) {
+    showToast(translate('settingsView.noFileDomainApps'));
+    return;
+  }
+  const changed = await batchUpdateRoutesViaCli(
+    targets,
+    (_pkg, existing) => (existing ? { ...existing, vfsMode: clean } : null),
+    false
+  );
+  const label =
+    clean === 'mount_ns'
+      ? 'MountNS'
+      : clean === 'plt'
+      ? translate('settingsView.vfsModePlt')
+      : translate('settingsView.vfsModeOff');
+  triggerHaptic('success');
+  showToast(translate('settingsView.syncedVfsModeToast', { mode: label, count: changed }));
+}
+
 export async function applyGlobalEngineFlagToAllRoutes(
   field: 'mountNs' | 'cowProp',
   enabled: boolean
@@ -1373,18 +1418,7 @@ export async function applyGlobalEngineFlagToAllRoutes(
     await applyGlobalPropModeToAllRoutes(enabled ? 'cow' : 'hook');
     return;
   }
-  const targets = Object.keys(mirageStore.appRoutes);
-  if (targets.length === 0) {
-    showToast(translate('store.noConfiguredApps'));
-    return;
-  }
-  const changed = await batchUpdateRoutesViaCli(
-    targets,
-    (_pkg, existing) => (existing ? { ...existing, mountNs: enabled && existing.vfs } : null),
-    false
-  );
-  triggerHaptic('success');
-  showToast(translate('store.syncedMountNsToast', { count: changed }));
+  await applyGlobalVfsModeToAllRoutes(enabled ? 'mount_ns' : 'plt');
 }
 
 export async function runRedTeamAuditViaCli(pkg: string): Promise<AuditReport | null> {
@@ -1397,7 +1431,9 @@ export async function runRedTeamAuditViaCli(pkg: string): Promise<AuditReport | 
       timestamp: Math.floor(Date.now() / 1000),
       configured: Boolean(route),
       tplId: route?.tplId || '',
-      propMode: route?.build ? route.propMode : 'off',
+      propMode: hasAnyPropDomain(route) ? route!.propMode : 'off',
+      vfsMode: route?.vfs ? route.vfsMode : 'off',
+      cpuMode: route?.cpu ? route.cpuMode : 'off',
       gpuMode: route?.gl ? route.gpuMode : 'off',
       mountNs: Boolean(route?.mountNs),
       processScope: route?.processScope || 'smart',

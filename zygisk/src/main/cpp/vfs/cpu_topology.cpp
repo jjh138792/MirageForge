@@ -255,7 +255,7 @@ bool patch_host_cpuinfo_in_place(std::string *out_content) {
 // 5 段扩展: start-end:min_khz:max_khz[:cpu_part[:cpu_implementer]]
 void init_vfs_clusters_lightweight() {
     g_cfg.vfs.clusters.clear();
-    if (!g_cfg.vfs.enable_cpu && !g_cfg.vfs.enable_vfs_nodes) return;
+    if (!g_cfg.vfs.is_file_engine_active() || !g_cfg.vfs.enable_cpu) return;
     if (g_cfg.vfs.cpu_clusters_spec.empty()) return;
 
     auto segs = split_str(g_cfg.vfs.cpu_clusters_spec, ';');
@@ -345,14 +345,16 @@ int resolve_configured_cpu_cores() noexcept {
 }
 
 bool synthesize_cpu_vfs_node(const std::string &norm, std::string *out_content, int *out_dyn_core) {
+    if (!g_cfg.vfs.is_file_engine_active() || !g_cfg.vfs.enable_cpu) return false;
+
     if (norm == "/proc/cpuinfo") {
-        if (!g_cfg.vfs.enable_cpu) return false;
         return patch_host_cpuinfo_in_place(out_content);
     }
 
-    if (!g_cfg.vfs.enable_vfs_nodes) return false;
-    const int cores = resolve_configured_cpu_cores();
+    // MINIMAL 极简档仅伪装 /proc/cpuinfo，不触碰 /sys/devices/system/cpu 拓扑树
+    if (g_cfg.vfs.cpu_mode == CpuSpoofMode::MINIMAL) return false;
 
+    const int cores = resolve_configured_cpu_cores();
     const char *cpu_sub = nullptr;
     if (norm.rfind("/sys/devices/system/cpu/", 0) == 0) {
         cpu_sub = norm.c_str() + 24;

@@ -51,6 +51,19 @@ std::string compute_residence_blockers() {
     return out.empty() ? "NONE" : out;
 }
 
+void append_diag(std::string &dst, const std::string &part) {
+    if (part.empty()) return;
+    if (!dst.empty()) dst.push_back('|');
+    dst += part;
+}
+
+bool is_cow_noop_patch_only_ok(const NativePropSpoofStats &st) noexcept {
+    return st.verified_ok == 0 &&
+           st.remapped_vmas == 0 &&
+           st.skipped_props == 0 &&
+           st.patch_only_skipped > 0;
+}
+
 } // namespace
 
 class MirageForgeModule : public zygisk::ModuleBase {
@@ -136,23 +149,22 @@ public:
 
         if (!g_cfg.is_any_enabled()) {
             uint8_t zero = 0;
-            write_full(fd, &zero, sizeof(zero)); // Phase 1 prop_ns = 0
             write_full(fd, &zero, sizeof(zero)); // has_pre_status = 0
             close(fd);
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
             return;
         }
 
-        if (g_cfg.has_effective_vfs_work() || g_cfg.build.enabled) {
+        if (g_cfg.has_effective_vfs_work() || g_cfg.build.any_prop_enabled()) {
             init_vfs_symbols();
         }
-        if (g_cfg.vfs.enable_cpu || g_cfg.vfs.enable_vfs_nodes) {
+        if (g_cfg.vfs.is_file_engine_active() && g_cfg.vfs.enable_cpu) {
             init_vfs_clusters_lightweight();
         }
-        if (g_cfg.build.enabled || g_cfg.probe.enabled) {
+        if (g_cfg.build.any_prop_enabled() || g_cfg.probe.enabled) {
             init_bionic_prop_symbols();
         }
-        if (g_cfg.build.enabled) {
+        if (g_cfg.build.any_prop_enabled()) {
             prepare_bionic_prop_map_defaults();
         }
         if (g_cfg.gl.enabled) {
@@ -161,81 +173,50 @@ public:
             if (g_cfg.gl.has_any_opencl()) init_opencl_symbols();
         }
 
-        const bool want_prop_ns = (g_cfg.build.enabled &&
+        const bool want_prop_ns = (g_cfg.build.any_prop_enabled() &&
                                    g_cfg.build.prop_mode == PropSpoofMode::MOUNT_NS &&
                                    !g_cfg.build.prop_map.empty());
-        const bool want_vfs_ns  = (has_effective_vfs_file_work() && g_cfg.vfs.enable_mount_ns);
+        const bool want_vfs_ns  = (g_cfg.has_effective_vfs_work() &&
+                                   g_cfg.vfs.is_mount_ns_active());
+        const bool want_post_ns = want_prop_ns || want_vfs_ns;
 
-        // 1. Phase 1：系统属性 MountNS（preAppSpecialize 同步挂载并立刻 MAP_SHARED 钉入地址空间）
-        MountNsExecSummary prop_ns_sum = request_prop_mount_ns_in_pre_specialize(fd);
-
-        if (!want_prop_ns && want_vfs_ns && getppid() > 1) {
+        // 1. 保留轻量 unshare(CLONE_NEWNS) 兜底（防止少数未被 Zygote 自动隔离的进程降权后无法建命名空间）
+        if (want_post_ns && getppid() > 1) {
             unshare(CLONE_NEWNS);
         }
 
-        // 2. 系统属性三引擎自适应执行与降级：MountNS -> 匿名重定向 COW / 原地 COW -> Hook
+        // 2. 属性引擎执行：MountNS 统一延后至 postAppSpecialize 与 VFS 同步挂载；COW / Hook 在此立即生效
         final_prop_verified_ = 0;
         final_prop_inserted_ = 0;
-        status_diag_ = prop_ns_sum.diag;
+        status_diag_.clear();
 
-        if (g_cfg.build.enabled && !g_cfg.build.prop_map.empty()) {
+        if (g_cfg.build.any_prop_enabled() && !g_cfg.build.prop_map.empty()) {
             g_cfg.build.effective_prop_mode = g_cfg.build.prop_mode;
-
-            if (g_cfg.build.effective_prop_mode == PropSpoofMode::MOUNT_NS) {
-                if (prop_ns_sum.prop_verified > 0) {
-                    final_prop_verified_ = prop_ns_sum.prop_verified;
-                    final_prop_inserted_ = prop_ns_sum.prop_inserted;
-                } else {
-                    g_cfg.build.effective_prop_mode = PropSpoofMode::COW;
-                    if (!status_diag_.empty()) status_diag_ += "|";
-                    status_diag_ += "prop_ns_fallback=cow";
-                }
-            }
-
-            if (g_cfg.build.effective_prop_mode == PropSpoofMode::COW) {
-                NativePropSpoofStats cow_st = apply_cow_prop_spoof(
-                    orig_system_property_find,
-                    orig_system_property_read_callback,
-                    orig_system_property_get,
-                    orig_fopen,
-                    orig_fclose
-                );
-                if (cow_st.verified_ok > 0) {
-                    final_prop_verified_ = cow_st.verified_ok;
-                    final_prop_inserted_ = cow_st.inserted_new;
-                    if (!status_diag_.empty()) status_diag_ += "|";
-                    if (!cow_st.diag.empty()) {
-                        status_diag_ += cow_st.diag;
-                    } else {
-                        status_diag_ += "cow_vmas=" + std::to_string(cow_st.remapped_vmas) +
-                                        ",ins=" + std::to_string(cow_st.inserted_new);
-                    }
-                } else {
-                    g_cfg.build.effective_prop_mode = PropSpoofMode::HOOK;
-                    if (!status_diag_.empty()) status_diag_ += "|";
-                    status_diag_ += "cow_fallback=hook";
-                }
-            }
-
-            if (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK) {
-                freeze_bionic_prop_arena();
-                final_prop_verified_ = static_cast<uint32_t>(g_cfg.build.prop_map.size());
+            if (!want_prop_ns) {
+                run_cow_or_hook_prop_engine();
             }
         }
 
-        // 3. 同步汇报 Phase 1 状态并按需通过 SCM_RIGHTS 接收独立 socketpair
+        // 3. 同步汇报 pre 阶段状态，并按需通过 SCM_RIGHTS 接收合并后的统一 MountNS 与探针日志通道
         bool will_hook_binder = needs_binder_tx_router();
         bool pre_resident = needs_any_plt_hooks() || will_hook_binder;
         uint8_t has_pre_status = 1;
-        uint8_t req_chan_mask = (want_vfs_ns ? kChanBitVfs : 0u) | (g_cfg.probe.enabled ? kChanBitLog : 0u);
+        uint8_t req_chan_mask = (want_post_ns ? kChanBitVfs : 0u) | (g_cfg.probe.enabled ? kChanBitLog : 0u);
         uint8_t pre_zero_res = pre_resident ? 0 : 1;
         uint32_t pre_dt_ms = flight_elapsed_ms();
         std::string pre_blockers = compute_residence_blockers();
 
+        std::string prop_req_str = g_cfg.build.any_prop_enabled()
+                                       ? prop_mode_to_str(g_cfg.build.prop_mode)
+                                       : "off";
+        std::string prop_eff_str = !g_cfg.build.any_prop_enabled()
+                                       ? "off"
+                                       : (want_prop_ns ? "pending" : prop_mode_to_str(g_cfg.build.effective_prop_mode));
+
         write_full(fd, &has_pre_status, sizeof(has_pre_status));
         write_full(fd, &req_chan_mask, sizeof(req_chan_mask));
-        write_str(fd, g_cfg.build.enabled ? prop_mode_to_str(g_cfg.build.prop_mode) : "off");
-        write_str(fd, g_cfg.build.enabled ? prop_mode_to_str(g_cfg.build.effective_prop_mode) : "off");
+        write_str(fd, prop_req_str);
+        write_str(fd, prop_eff_str);
         write_full(fd, &final_prop_verified_, sizeof(final_prop_verified_));
         write_full(fd, &final_prop_inserted_, sizeof(final_prop_inserted_));
         write_full(fd, &pre_zero_res, sizeof(pre_zero_res));
@@ -251,8 +232,8 @@ public:
 
         int idx = 0;
         if (rx_cnt > 0 && (granted_mask & kChanBitVfs) && idx < rx_cnt && rx_fds[idx] >= 0) {
-            phase2_vfs_fd_ = rx_fds[idx++];
-            api->exemptFd(phase2_vfs_fd_);
+            phase2_ns_fd_ = rx_fds[idx++];
+            api->exemptFd(phase2_ns_fd_);
         }
         if (rx_cnt > 0 && (granted_mask & kChanBitLog) && idx < rx_cnt && rx_fds[idx] >= 0) {
             g_probe_log_fd = rx_fds[idx++];
@@ -267,9 +248,10 @@ public:
         }
 
         g_cfg.active = true;
-        pending_vfs_ns_ = want_vfs_ns;
+        pending_post_ns_ = want_post_ns;
+        pending_prop_ns_ = want_prop_ns;
 
-        if (pending_vfs_ns_) {
+        if (pending_post_ns_) {
             return;
         }
 
@@ -277,9 +259,7 @@ public:
         if (needs_any_plt_hooks()) {
             init_linker_symbols();
             scan_and_commit_plt_hooks();
-        } else if (!need_resident_hooks_ &&
-                   (!g_cfg.build.enabled ||
-                    (g_cfg.build.build_map.empty() && g_cfg.build.version_map.empty()))) {
+        } else if (!need_resident_hooks_ && !g_cfg.build.has_java_build_reflection()) {
             api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
         }
     }
@@ -289,26 +269,38 @@ public:
         g_post_specialized.store(true, std::memory_order_release);
 
         bool will_hook_binder = needs_binder_tx_router();
-        MountNsExecSummary vfs_sum{};
-        bool did_phase2_vfs = false;
+        MountNsExecSummary ns_sum{};
+        bool did_post_ns = false;
 
-        // 1. Phase 2：在 KernelSU / Zygisk Next unmount 结束后挂载 VFS MountNS
-        if (pending_vfs_ns_) {
-            did_phase2_vfs = true;
-            if (phase2_vfs_fd_ >= 0) {
-                vfs_sum = request_vfs_mount_ns_in_post_specialize(phase2_vfs_fd_);
-                if (!vfs_sum.diag.empty()) {
-                    if (!status_diag_.empty()) status_diag_ += "|";
-                    status_diag_ += vfs_sum.diag;
-                }
+        // 1. 统一 MountNS（KernelSU / Zygisk Next unmount 结束后同步挂载属性区 + VFS 节点）
+        if (pending_post_ns_) {
+            did_post_ns = true;
+            if (phase2_ns_fd_ >= 0) {
+                ns_sum = request_unified_mount_ns_in_post_specialize(phase2_ns_fd_);
+                append_diag(status_diag_, ns_sum.diag);
             } else {
-                vfs_sum.diag = "missing_socketpair_fallback_plt";
-                if (!status_diag_.empty()) status_diag_ += "|";
-                status_diag_ += vfs_sum.diag;
+                ns_sum.diag = "missing_ns_socketpair";
+                append_diag(status_diag_, ns_sum.diag);
+            }
+
+            // 属性区 MountNS 核验与按需 COW 降级（不涉及 PLT 文件 Hook 静默回退）
+            if (pending_prop_ns_) {
+                bool prop_ns_ok = (ns_sum.prop_verified > 0) ||
+                                  (ns_sum.prop_requested == 0 && ns_sum.prop_patch_only_skipped > 0);
+                if (prop_ns_ok) {
+                    g_cfg.build.effective_prop_mode = PropSpoofMode::MOUNT_NS;
+                    final_prop_verified_ = ns_sum.prop_verified;
+                    final_prop_inserted_ = ns_sum.prop_inserted;
+                } else {
+                    g_cfg.build.effective_prop_mode = PropSpoofMode::COW;
+                    append_diag(status_diag_, "prop_ns_fallback=cow");
+                    run_cow_or_hook_prop_engine();
+                }
+                pending_prop_ns_ = false;
             }
 
             need_resident_hooks_ = needs_any_plt_hooks() || will_hook_binder;
-            pending_vfs_ns_ = false;
+            pending_post_ns_ = false;
 
             if (needs_any_plt_hooks()) {
                 init_linker_symbols();
@@ -316,9 +308,9 @@ public:
             }
         }
 
-        // 2. Java 层 Build 反射 / GLES JNI / BinderTxRouter / DisplayInfo 已有缓存同步
+        // 2. Java 层 Build 反射（含单开 CPU 反射 SOC_*）/ GLES JNI / BinderTxRouter / DisplayInfo
         uint32_t java_build_fields = 0;
-        if (g_cfg.build.enabled) {
+        if (g_cfg.build.has_java_build_reflection()) {
             java_build_fields = static_cast<uint32_t>(
                 g_cfg.build.build_map.size() + g_cfg.build.version_map.size());
             reflect_java_build_fields(env);
@@ -334,7 +326,7 @@ public:
             try_lazy_spoof_display_modes();
         }
 
-        // 3. 汇总 Stage 4 / 5 / 6 精确测量数据
+        // 3. 汇总 Stage 2/3/4/5/6 精确测量数据
         uint32_t plt_segs = get_hooked_elf_segment_count();
         uint32_t got_libs = get_direct_got_patched_lib_count();
         bool display_active = g_binder_display_hooked.load(std::memory_order_acquire) ||
@@ -349,26 +341,35 @@ public:
                             !g_binder_router_hooked.load(std::memory_order_acquire) &&
                             !g_java_gles_hooked.load(std::memory_order_acquire);
         uint8_t final_zero_res = can_zero_res ? 1 : 0;
+        uint8_t file_io_plt_active = should_use_file_io_plt() ? 1 : 0;
         uint32_t total_ms = flight_elapsed_ms();
         std::string blockers = can_zero_res ? "NONE" : compute_residence_blockers();
 
-        // 4. 若走了 Phase 2 VFS 通道，通过该通道一次性回传完整 6 阶段账本数据并关闭通道
-        if (did_phase2_vfs && phase2_vfs_fd_ >= 0) {
+        // 4. 若走了统一 MountNS 通道，一次性回传完整 6 阶段账本数据并关闭通道
+        if (did_post_ns && phase2_ns_fd_ >= 0) {
             uint8_t has_post_ack = 1;
-            write_full(phase2_vfs_fd_, &has_post_ack, sizeof(has_post_ack));
-            write_full(phase2_vfs_fd_, &vfs_sum.vfs_mounted, sizeof(vfs_sum.vfs_mounted));
-            write_full(phase2_vfs_fd_, &vfs_sum.vfs_requested, sizeof(vfs_sum.vfs_requested));
-            write_full(phase2_vfs_fd_, &final_zero_res, sizeof(final_zero_res));
-            write_str(phase2_vfs_fd_, status_diag_);
-            write_full(phase2_vfs_fd_, &plt_segs, sizeof(plt_segs));
-            write_full(phase2_vfs_fd_, &got_libs, sizeof(got_libs));
-            write_full(phase2_vfs_fd_, &java_build_fields, sizeof(java_build_fields));
-            write_full(phase2_vfs_fd_, &java_flags, sizeof(java_flags));
-            write_full(phase2_vfs_fd_, &total_ms, sizeof(total_ms));
-            write_str(phase2_vfs_fd_, blockers);
+            std::string final_prop_eff = g_cfg.build.any_prop_enabled()
+                                             ? prop_mode_to_str(g_cfg.build.effective_prop_mode)
+                                             : "off";
 
-            close(phase2_vfs_fd_);
-            phase2_vfs_fd_ = -1;
+            write_full(phase2_ns_fd_, &has_post_ack, sizeof(has_post_ack));
+            write_str(phase2_ns_fd_, final_prop_eff);
+            write_full(phase2_ns_fd_, &final_prop_verified_, sizeof(final_prop_verified_));
+            write_full(phase2_ns_fd_, &final_prop_inserted_, sizeof(final_prop_inserted_));
+            write_full(phase2_ns_fd_, &ns_sum.vfs_mounted, sizeof(ns_sum.vfs_mounted));
+            write_full(phase2_ns_fd_, &ns_sum.vfs_requested, sizeof(ns_sum.vfs_requested));
+            write_full(phase2_ns_fd_, &final_zero_res, sizeof(final_zero_res));
+            write_full(phase2_ns_fd_, &file_io_plt_active, sizeof(file_io_plt_active));
+            write_str(phase2_ns_fd_, status_diag_);
+            write_full(phase2_ns_fd_, &plt_segs, sizeof(plt_segs));
+            write_full(phase2_ns_fd_, &got_libs, sizeof(got_libs));
+            write_full(phase2_ns_fd_, &java_build_fields, sizeof(java_build_fields));
+            write_full(phase2_ns_fd_, &java_flags, sizeof(java_flags));
+            write_full(phase2_ns_fd_, &total_ms, sizeof(total_ms));
+            write_str(phase2_ns_fd_, blockers);
+
+            close(phase2_ns_fd_);
+            phase2_ns_fd_ = -1;
         } else if (g_probe_log_fd >= 0) {
             emit_flight_event_pipe(
                 "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
@@ -376,7 +377,7 @@ public:
                 (plt_segs > 0 || got_libs > 0) ? "ACTIVE" : "SKIPPED",
                 0,
                 "plt_segs=" + std::to_string(plt_segs) + " got_libs=" + std::to_string(got_libs) +
-                    " file_io_plt=" + std::string(should_use_file_io_plt() ? "1" : "0") +
+                    " file_io_plt=" + std::string(file_io_plt_active ? "1" : "0") +
                     " gpu_mode=" + std::string(g_cfg.gl.enabled ? gpu_mode_to_str(g_cfg.gl.gpu_mode) : "off") +
                     " ocl=" + std::string((g_cfg.gl.enabled && g_cfg.gl.has_any_opencl()) ? "1" : "0"));
 
@@ -409,10 +410,42 @@ public:
     }
 
 private:
+    void run_cow_or_hook_prop_engine() {
+        if (g_cfg.build.effective_prop_mode == PropSpoofMode::COW) {
+            NativePropSpoofStats cow_st = apply_cow_prop_spoof(
+                orig_system_property_find,
+                orig_system_property_read_callback,
+                orig_system_property_get,
+                orig_fopen,
+                orig_fclose
+            );
+            if (cow_st.verified_ok > 0 || is_cow_noop_patch_only_ok(cow_st)) {
+                final_prop_verified_ = cow_st.verified_ok;
+                final_prop_inserted_ = cow_st.inserted_new;
+                if (!cow_st.diag.empty()) {
+                    append_diag(status_diag_, cow_st.diag);
+                } else {
+                    append_diag(status_diag_,
+                                "cow_vmas=" + std::to_string(cow_st.remapped_vmas) +
+                                    ",ins=" + std::to_string(cow_st.inserted_new));
+                }
+            } else {
+                g_cfg.build.effective_prop_mode = PropSpoofMode::HOOK;
+                append_diag(status_diag_, "cow_fallback=hook");
+            }
+        }
+
+        if (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK) {
+            freeze_bionic_prop_arena();
+            final_prop_verified_ = static_cast<uint32_t>(g_cfg.build.prop_map.size());
+        }
+    }
+
     Api *api = nullptr;
     JNIEnv *env = nullptr;
-    int phase2_vfs_fd_ = -1;
-    bool pending_vfs_ns_ = false;
+    int phase2_ns_fd_ = -1;
+    bool pending_post_ns_ = false;
+    bool pending_prop_ns_ = false;
     bool need_resident_hooks_ = false;
     uint32_t final_prop_verified_ = 0;
     uint32_t final_prop_inserted_ = 0;

@@ -7,12 +7,14 @@ import { syncSystemBarsTheme, triggerHaptic } from '../bridge/ksu-io';
 import { setRefractionIntensity } from '../utils/lensEngine';
 import {
   sanitizePropMode,
+  sanitizeVfsMode,
   type AccentTheme,
   type AppSettings,
   type DockStyle,
   type PropSpoofMode,
   type RefractionLevel,
   type ThemeMode,
+  type VfsSpoofMode,
 } from './types';
 
 function readStr<T extends string>(key: string, valid: readonly T[], def: T): T {
@@ -32,13 +34,20 @@ function readInitialPropMode(): PropSpoofMode {
   if (typeof localStorage === 'undefined') return 'cow';
   const saved = localStorage.getItem('mirage_default_prop_mode');
   if (saved) return sanitizePropMode(saved);
-  // 无缝兼容老版本 defaultCowProp 设置
-  const legacyCow = localStorage.getItem('mirage_default_cow_prop');
-  if (legacyCow === '1' || legacyCow === 'true') return 'cow';
-  return 'hook';
+  // v1.5.0 默认纯 COW（0 属性 Hook）
+  return 'cow';
+}
+
+function readInitialVfsMode(): VfsSpoofMode {
+  if (typeof localStorage === 'undefined') return 'mount_ns';
+  const saved = localStorage.getItem('mirage_default_vfs_mode');
+  if (saved) return sanitizeVfsMode(saved);
+  // v1.5.0 默认 MountNS（零静默回退 PLT）
+  return 'mount_ns';
 }
 
 const initPropMode = readInitialPropMode();
+const initVfsMode = readInitialVfsMode();
 
 export const settingsStore = reactive<AppSettings & { resolvedTheme: 'light' | 'dark' }>({
   themeMode: readStr('mirage_theme', ['auto', 'light', 'dark'] as const, 'auto'),
@@ -46,8 +55,9 @@ export const settingsStore = reactive<AppSettings & { resolvedTheme: 'light' | '
   accentColor: readStr('mirage_accent', ['violet', 'cyan', 'emerald', 'rose', 'amber'] as const, 'violet'),
   dockStyle: readStr('mirage_dock_style', ['floating', 'docked'] as const, 'floating'),
   refractionLevel: readStr('mirage_refraction', ['standard', 'vivid', 'off'] as const, 'standard'),
-  defaultMountNs: readBool('mirage_default_mount_ns', false),
   defaultPropMode: initPropMode,
+  defaultVfsMode: initVfsMode,
+  defaultMountNs: initVfsMode === 'mount_ns',
   defaultCowProp: initPropMode === 'cow',
   autoRestartOnSave: readBool('mirage_auto_restart', false),
 });
@@ -114,6 +124,15 @@ export function setDefaultPropMode(mode: PropSpoofMode) {
   triggerHaptic('light');
 }
 
+export function setDefaultVfsMode(mode: VfsSpoofMode) {
+  const clean = sanitizeVfsMode(mode);
+  settingsStore.defaultVfsMode = clean;
+  settingsStore.defaultMountNs = clean === 'mount_ns';
+  localStorage.setItem('mirage_default_vfs_mode', clean);
+  localStorage.setItem('mirage_default_mount_ns', clean === 'mount_ns' ? '1' : '0');
+  triggerHaptic('light');
+}
+
 export function setEngineSetting(
   key: 'defaultMountNs' | 'defaultCowProp' | 'autoRestartOnSave',
   val: boolean
@@ -122,12 +141,12 @@ export function setEngineSetting(
     setDefaultPropMode(val ? 'cow' : 'hook');
     return;
   }
+  if (key === 'defaultMountNs') {
+    setDefaultVfsMode(val ? 'mount_ns' : 'plt');
+    return;
+  }
   settingsStore[key] = val;
-  const map = {
-    defaultMountNs: 'mirage_default_mount_ns',
-    autoRestartOnSave: 'mirage_auto_restart',
-  };
-  localStorage.setItem(map[key], val ? '1' : '0');
+  localStorage.setItem('mirage_auto_restart', val ? '1' : '0');
   triggerHaptic('light');
 }
 
