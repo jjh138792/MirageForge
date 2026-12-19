@@ -15,12 +15,39 @@
 
 namespace mirage {
 
-constexpr const char *NEUTRAL_STAGE_ROOT = "/data/local/tmp/.st_ns";
+// Tier 2 私有 tmpfs 暂存根（仅降级时创建，0700 且挂载后 MNT_DETACH 销毁）
+constexpr const char *PRIVATE_STAGE_ROOT = "/data/adb/mirage_forge/.run";
+// Tier 3 去特征化实体 bind 暂存根（仅极端无 tmpfs 时创建，不含 mirage/adb 特征且严禁 unlink）
+constexpr const char *TIER3_STAGE_ROOT   = "/data/local/tmp/.rt_s";
+// 历史遗留路径（仅用于清理旧版空目录，新代码绝不再创建）
+constexpr const char *LEGACY_STAGE_ROOT  = "/data/local/tmp/.st_ns";
+
 constexpr uint32_t kMaxVfsMountJobs      = 192;
 constexpr uint32_t kMaxPropMountJobs     = 64;
 constexpr uint32_t kMaxLiveUpdateNodes   = 12;
 constexpr uint32_t kMaxTopoPolicies      = 8;
 constexpr uint32_t kMaxTopoMismatchCores = 16;
+
+enum : uint8_t {
+    STAGE_MODE_NONE        = 0,
+    STAGE_MODE_ANON_XATTR  = 1, // Tier 1: fsopen/fsmount/open_tree/move_mount + xattr（零落盘）
+    STAGE_MODE_ANON_CTX    = 2, // Tier 1: fsopen/fsmount/open_tree/move_mount + context=（零落盘）
+    STAGE_MODE_TMPFS_XATTR = 3, // Tier 2: 私有 .run/<pid> tmpfs + xattr
+    STAGE_MODE_TMPFS_CTX   = 4, // Tier 2: 私有 .run/<pid> tmpfs + context=
+    STAGE_MODE_DATA_XATTR  = 5, // Tier 3: .rt_s/<pid> 实体只读 bind（不 unlink，无 deleted）
+};
+
+inline bool is_tier1_anon_mode(uint8_t mode) noexcept {
+    return mode == STAGE_MODE_ANON_XATTR || mode == STAGE_MODE_ANON_CTX;
+}
+
+inline bool is_tmpfs_stage_mode(uint8_t mode) noexcept {
+    return mode >= STAGE_MODE_ANON_XATTR && mode <= STAGE_MODE_TMPFS_CTX;
+}
+
+inline bool is_force_ctx_stage_mode(uint8_t mode) noexcept {
+    return mode == STAGE_MODE_ANON_CTX || mode == STAGE_MODE_TMPFS_CTX;
+}
 
 enum : uint8_t {
     LIVE_NODE_NONE    = 0,
@@ -69,10 +96,21 @@ struct PropMountCompJob {
     std::vector<std::pair<std::string, std::string>> insertable_kvs;
 };
 
+// Tier 1 分离挂载描述符（在私有 throwaway ns 克隆完成后跨命名空间 move_mount 移入目标 App）
+struct DetachedPropMount {
+    size_t job_idx       = 0;
+    const char *tgt_path = nullptr;
+    int tree_fd          = -1;
+    bool ro_preapplied   = false;
+    uint32_t patched     = 0;
+    uint32_t inserted    = 0;
+};
+
 std::string format_meminfo_fixed_width(int ram_gb, int jitter_permille);
 const char *stage_mode_to_str(uint8_t mode) noexcept;
 
 void cleanup_stale_stage_dirs_throttled();
+void remove_dir_recursive_shallow(const std::string &path, int depth = 0);
 
 bool apply_cloned_selinux_label(const char *src_path, const char *tgt_path, bool force_ctx_mounted) noexcept;
 bool apply_vfs_readable_selinux_label(const char *src_path, bool force_ctx_mounted) noexcept;
@@ -81,9 +119,31 @@ bool write_vfs_small_file(const char *path, const char *data, size_t len, bool f
 bool read_sysfs_small_file(const char *path, char *out_buf, size_t out_cap, size_t *out_len) noexcept;
 void snapshot_sysfs_subdir_shallow(const char *src_dir, const char *dst_dir, bool force_ctx_mounted, int depth = 0) noexcept;
 
-uint8_t prepare_stage_dir_in_worker(
-    const char *stage_dir,
+// Tier 1 新挂载 API（GKI 5.10+ 匿名零落盘 tmpfs + 分离挂载克隆 + 原子只读移挂）
+uint8_t try_prepare_tier1_anon_stage(
+    char *out_anchor_buf,
+    size_t anchor_cap,
+    uint8_t *out_fail_stage,
+    int32_t *out_errno) noexcept;
+
+bool open_tree_clone_ro(
+    const char *src_path,
+    int *out_tree_fd,
+    bool *out_ro_preapplied,
+    int32_t *out_errno = nullptr) noexcept;
+
+bool attach_detached_mount_ro(
+    int tree_fd,
+    const char *tgt_path,
+    bool ro_preapplied,
+    int32_t *out_errno = nullptr) noexcept;
+
+// Tier 2 / Tier 3 降级暂存目录准备（仅在 Tier 1 不可用或移挂失败时按需调用）
+uint8_t prepare_fallback_stage_dir_in_worker(
+    int32_t app_pid,
     bool root_slave,
+    char *out_stage_dir,
+    size_t out_cap,
     bool *out_need_umount,
     uint8_t *out_fail_stage,
     int32_t *out_errno) noexcept;
@@ -94,13 +154,33 @@ bool check_target_mnt_ns_isolated(
     char *out_app_ns_path,
     size_t out_sz) noexcept;
 
-// 接管 items 中的所有 FD，拉起活体刷新线程；无论成功与否均由本函数负责生命周期
-uint32_t spawn_companion_live_vfs_thread(pid_t app_pid, std::vector<LiveVfsItem> items);
+// 交由 Companion 单线程 epoll + pidfd + timerfd 事件环统一托管活体节点与 Tier 3 退出清理；
+// 无论成功与否均由本函数接管 items 中所有 FD 的生命周期，返回已托管的活体节点数
+uint32_t register_companion_mount_session(
+    pid_t app_pid,
+    std::vector<LiveVfsItem> items,
+    const std::string &tier3_cleanup_dir = "");
 
 // 属性 MountNS 协同接口（由 mount_ns_prop.cpp 实现，供统一 MountNS 入口与 Worker 复用）
 std::vector<PropMountAppJob> plan_prop_mount_ns_jobs(uint32_t *out_patch_only_skipped);
 bool write_prop_jobs_ipc(int fd, const std::vector<PropMountAppJob> &jobs) noexcept;
 bool read_prop_jobs_ipc(int fd, std::vector<PropMountCompJob> *out_jobs);
+
+void stage_prop_mounts_detached_in_worker(
+    const char *stage_root,
+    bool is_force_ctx,
+    const std::vector<PropMountCompJob> &jobs,
+    std::vector<DetachedPropMount> *out_detached,
+    int32_t *out_last_errno);
+
+uint32_t attach_detached_prop_mounts_in_worker(
+    std::vector<DetachedPropMount> &detached,
+    uint8_t *out_results,
+    uint32_t *out_patched,
+    uint32_t *out_inserted,
+    int32_t *out_last_errno) noexcept;
+
+void close_detached_prop_mounts(std::vector<DetachedPropMount> &detached) noexcept;
 
 void execute_prop_mounts_in_worker(
     const char *pid_stage_dir,

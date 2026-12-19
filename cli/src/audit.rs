@@ -166,7 +166,6 @@ fn inspect_smaps_props(pid: i32) -> (u32, u32, u32, u64) {
     let mut in_private_prop_vma = false;
 
     for line in raw.lines() {
-        // VMA 头部行格式: "7a000000-7a020000 r--s 00000000 ..."
         let is_vma_hdr = line.as_bytes().first().map(|b| b.is_ascii_hexdigit()).unwrap_or(false)
             && line.contains('-');
         if is_vma_hdr {
@@ -178,8 +177,6 @@ fn inspect_smaps_props(pid: i32) -> (u32, u32, u32, u64) {
                         shared += 1;
                     } else if perms.ends_with('p') {
                         private += 1;
-                        // 仅统计 MAP_PRIVATE 属性 VMA 的真实 COW 私有脏页，
-                        // 排除 Linux smaps 对 mapcount==1 的 tmpfs r--s 共享页产生的 Private_Dirty 误报
                         in_private_prop_vma = true;
                     }
                 }
@@ -221,6 +218,8 @@ fn inspect_mountinfo(pid: i32) -> (u32, u32, u32) {
         let fstype = rcols[0];
         let is_fake_bind = fstype == "tmpfs"
             || root.contains(".st_ns")
+            || root.contains(".rt_s")
+            || root.contains("/.run/")
             || root.contains("mnt_stage")
             || root.contains("mirage")
             || root.contains("deleted");
@@ -230,12 +229,13 @@ fn inspect_mountinfo(pid: i32) -> (u32, u32, u32) {
         } else if mp.starts_with("/proc/") && is_fake_bind {
             proc_m += 1;
         } else if mp.starts_with("/sys/") && is_fake_bind {
-            // 排除系统原生 cgroup/fs tmpfs 挂载，只计硬件伪装节点
             if mp.starts_with("/sys/devices/")
                 || mp.starts_with("/sys/bus/")
                 || mp.starts_with("/sys/class/")
                 || mp.starts_with("/sys/firmware/")
                 || root.contains(".st_ns")
+                || root.contains(".rt_s")
+                || root.contains("/.run/")
                 || root.contains("mnt_stage")
             {
                 sys_m += 1;
@@ -246,18 +246,53 @@ fn inspect_mountinfo(pid: i32) -> (u32, u32, u32) {
     (proc_m, sys_m, prop_m)
 }
 
+fn extract_leading_pid(name: &str) -> Option<i32> {
+    let digits: String = name.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<i32>().ok().filter(|&p| p > 1)
+}
+
+fn count_all_entries(dir: &Path) -> u32 {
+    if !dir.is_dir() {
+        return 0;
+    }
+    fs::read_dir(dir)
+        .map(|rd| rd.flatten().count() as u32)
+        .unwrap_or(0)
+}
+
+fn count_stale_tier3_entries(dir: &Path) -> u32 {
+    if !dir.is_dir() {
+        return 0;
+    }
+    let mut stale = 0u32;
+    if let Ok(rd) = fs::read_dir(dir) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            let is_alive = fname
+                .to_str()
+                .and_then(extract_leading_pid)
+                .map(|pid| Path::new(&format!("/proc/{}", pid)).exists())
+                .unwrap_or(false);
+            if !is_alive {
+                stale += 1;
+            }
+        }
+    }
+    stale
+}
+
 fn inspect_host_pollution() -> (u32, u32) {
     let (p1, s1, pr1) = inspect_mountinfo(1);
     let leaked = p1 + s1 + pr1;
 
-    let stage_dir = Path::new("/data/local/tmp/.st_ns");
-    let residue = if stage_dir.is_dir() {
-        fs::read_dir(stage_dir)
-            .map(|rd| rd.flatten().count() as u32)
-            .unwrap_or(0)
-    } else {
-        0
-    };
+    // 同步巡检历史遗留 (.st_ns)、Tier 2 私有 tmpfs 根 (.run) 与 Tier 3 去特征化目录 (.rt_s 死进程残留)
+    let residue = count_all_entries(Path::new("/data/local/tmp/.st_ns"))
+        + count_all_entries(Path::new("/data/adb/mirage_forge/.run"))
+        + count_stale_tier3_entries(Path::new("/data/local/tmp/.rt_s"));
+
     (leaked, residue)
 }
 
@@ -687,7 +722,7 @@ pub fn audit_package(pkg: &str) -> AuditReport {
                 host_leaked_mounts, stage_dir_residue
             )
         },
-        detail: "已核验 /proc/1/mountinfo 与 /data/local/tmp/.st_ns".into(),
+        detail: "已核验 /proc/1/mountinfo 与暂存根目录 (.st_ns / .rt_s / .run)".into(),
         summary_code: Some(if host_clean { "host_clean" } else { "host_polluted" }.into()),
         detail_code: Some("host_checked_paths".into()),
         params: make_params(&[
@@ -775,5 +810,18 @@ pub fn audit_package(pkg: &str) -> AuditReport {
         checks,
         suggestions,
         suggestion_codes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_leading_pid() {
+        assert_eq!(extract_leading_pid("12345_u"), Some(12345));
+        assert_eq!(extract_leading_pid("9876"), Some(9876));
+        assert_eq!(extract_leading_pid("1_u"), None);
+        assert_eq!(extract_leading_pid("tmp"), None);
     }
 }

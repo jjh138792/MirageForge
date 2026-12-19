@@ -12,86 +12,568 @@
 #include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
+#include <mutex>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/xattr.h>
 #include <unistd.h>
+#include <unordered_map>
 #include "vfs/mem_sysinfo.hpp"
 
 #ifndef MSG_CMSG_CLOEXEC
 #define MSG_CMSG_CLOEXEC 0x40000000
 #endif
 
+#ifndef AT_EMPTY_PATH
+#define AT_EMPTY_PATH 0x1000
+#endif
+
+// Linux 5.2+ 新挂载与 pidfd API 全架构统一系统调用号（arm64 / arm / x86_64 / x86）
+#ifndef __NR_open_tree
+#define __NR_open_tree 428
+#endif
+#ifndef __NR_move_mount
+#define __NR_move_mount 429
+#endif
+#ifndef __NR_fsopen
+#define __NR_fsopen 430
+#endif
+#ifndef __NR_fsconfig
+#define __NR_fsconfig 431
+#endif
+#ifndef __NR_fsmount
+#define __NR_fsmount 432
+#endif
+#ifndef __NR_pidfd_open
+#define __NR_pidfd_open 434
+#endif
+#ifndef __NR_mount_setattr
+#define __NR_mount_setattr 442
+#endif
+
 namespace mirage {
 
 namespace {
 
-struct LiveVfsThreadArgs {
-    pid_t app_pid = 0;
-    std::vector<LiveVfsItem> items;
+constexpr unsigned int kFsopenCloexec        = 0x00000001u;
+constexpr unsigned int kFsconfigSetString    = 1u;
+constexpr unsigned int kFsconfigCmdCreate    = 6u;
+constexpr unsigned int kFsmountCloexec       = 0x00000001u;
+constexpr unsigned int kMountAttrRdonly      = 0x00000001u;
+constexpr unsigned int kMountAttrNosuid      = 0x00000002u;
+constexpr unsigned int kMountAttrNodev       = 0x00000004u;
+constexpr unsigned int kOpenTreeClone        = 1u;
+constexpr unsigned int kOpenTreeCloexec      = static_cast<unsigned int>(O_CLOEXEC);
+constexpr unsigned int kMoveMountFEmptyPath  = 0x00000004u;
+
+constexpr size_t   kMaxTrackedSessions = 64;
+constexpr uint64_t kEpollTagWake       = 1ULL;
+constexpr uint64_t kEpollTagTimer      = 2ULL;
+constexpr uint64_t kEpollTagPidBit     = 1ULL << 32;
+
+struct MirageMountAttr {
+    uint64_t attr_set    = 0;
+    uint64_t attr_clr    = 0;
+    uint64_t propagation = 0;
+    uint64_t userns_fd   = 0;
 };
 
-std::atomic<int> g_active_live_threads{0};
+inline int sys_fsopen(const char *fsname, unsigned int flags) noexcept {
+    return static_cast<int>(syscall(__NR_fsopen, fsname, flags));
+}
 
-void *companion_live_vfs_thread(void *arg) {
-    auto *ctx = static_cast<LiveVfsThreadArgs *>(arg);
-    if (!ctx) return nullptr;
+inline int sys_fsconfig(int fsfd, unsigned int cmd, const char *key, const void *value, int aux) noexcept {
+    return static_cast<int>(syscall(__NR_fsconfig, fsfd, cmd, key, value, aux));
+}
 
-    uint32_t tick = 1;
-    while (ctx->app_pid > 0 && kill(ctx->app_pid, 0) == 0) {
-        for (int s = 0; s < 5; ++s) {
-            usleep(500000);
-            if (kill(ctx->app_pid, 0) != 0) goto done;
+inline int sys_fsmount(int fsfd, unsigned int flags, unsigned int attr_flags) noexcept {
+    return static_cast<int>(syscall(__NR_fsmount, fsfd, flags, attr_flags));
+}
+
+inline int sys_open_tree(int dfd, const char *pathname, unsigned int flags) noexcept {
+    return static_cast<int>(syscall(__NR_open_tree, dfd, pathname, flags));
+}
+
+inline int sys_move_mount(
+    int from_dfd,
+    const char *from_path,
+    int to_dfd,
+    const char *to_path,
+    unsigned int flags) noexcept {
+    return static_cast<int>(syscall(__NR_move_mount, from_dfd, from_path, to_dfd, to_path, flags));
+}
+
+inline int sys_mount_setattr(
+    int dfd,
+    const char *path,
+    unsigned int flags,
+    MirageMountAttr *attr,
+    size_t size) noexcept {
+    return static_cast<int>(syscall(__NR_mount_setattr, dfd, path, flags, attr, size));
+}
+
+inline int sys_pidfd_open(pid_t pid, unsigned int flags) noexcept {
+    return static_cast<int>(syscall(__NR_pidfd_open, pid, flags));
+}
+
+inline bool is_pid_dead(pid_t pid) noexcept {
+    return pid <= 1 || (kill(pid, 0) != 0 && errno == ESRCH);
+}
+
+inline void close_live_items(std::vector<LiveVfsItem> &items) noexcept {
+    for (auto &it : items) {
+        if (it.fd >= 0) {
+            close(it.fd);
+            it.fd = -1;
+        }
+    }
+    items.clear();
+}
+
+void cleanup_tier3_dir_safe(const std::string &dir_path) {
+    if (dir_path.empty()) return;
+    remove_dir_recursive_shallow(dir_path, 0);
+    // 若外层去特征化目录已空，一并回收保持零痕迹（非空时 ENOTEMPTY 无害忽略）
+    rmdir(TIER3_STAGE_ROOT);
+}
+
+bool mount_anon_tmpfs_onto_anchor(
+    const char *anchor,
+    bool force_ctx,
+    uint8_t *out_fail_stage,
+    int32_t *out_errno) noexcept {
+    int fsfd = sys_fsopen("tmpfs", kFsopenCloexec);
+    if (fsfd < 0) {
+        if (out_fail_stage) *out_fail_stage = 3;
+        if (out_errno) *out_errno = errno;
+        return false;
+    }
+
+    bool cfg_ok =
+        (sys_fsconfig(fsfd, kFsconfigSetString, "size", "16M", 0) == 0) &&
+        (sys_fsconfig(fsfd, kFsconfigSetString, "mode", "0755", 0) == 0);
+    if (cfg_ok && force_ctx) {
+        cfg_ok = (sys_fsconfig(fsfd, kFsconfigSetString, "context", "u:object_r:system_file:s0", 0) == 0);
+    }
+    if (!cfg_ok || sys_fsconfig(fsfd, kFsconfigCmdCreate, nullptr, nullptr, 0) != 0) {
+        if (out_fail_stage) *out_fail_stage = 3;
+        if (out_errno) *out_errno = errno;
+        close(fsfd);
+        return false;
+    }
+
+    int mfd = sys_fsmount(fsfd, kFsmountCloexec, kMountAttrNosuid | kMountAttrNodev);
+    int saved_err = errno;
+    close(fsfd);
+    if (mfd < 0) {
+        if (out_fail_stage) *out_fail_stage = 4;
+        if (out_errno) *out_errno = saved_err;
+        return false;
+    }
+
+    int rc = sys_move_mount(mfd, "", AT_FDCWD, anchor, kMoveMountFEmptyPath);
+    saved_err = errno;
+    close(mfd);
+    if (rc != 0) {
+        if (out_fail_stage) *out_fail_stage = 4;
+        if (out_errno) *out_errno = saved_err;
+        return false;
+    }
+
+    mount(nullptr, anchor, nullptr, MS_PRIVATE, nullptr);
+    return true;
+}
+
+// ============================================================================
+// Companion 单线程生命周期事件环（epoll + pidfd_open + timerfd）：
+// - 淘汰每应用独立 pthread + usleep 轮询，统一以单线程驱动活体刷新与进程退出回收
+// - 空闲或仅监听 pidfd 时自动撤防 timerfd，零额外唤醒与 CPU 开销
+// - 进程退出瞬间通过 pidfd 释放活体 FD 并秒级清理 Tier 3 实体暂存目录
+// ============================================================================
+class CompanionLifecycleHub {
+public:
+    static CompanionLifecycleHub &instance() {
+        static CompanionLifecycleHub s_hub;
+        return s_hub;
+    }
+
+    uint32_t register_session(
+        pid_t app_pid,
+        std::vector<LiveVfsItem> items,
+        const std::string &cleanup_dir) {
+        if (app_pid <= 1 || (items.empty() && cleanup_dir.empty())) {
+            close_live_items(items);
+            return 0;
+        }
+        if (is_pid_dead(app_pid)) {
+            close_live_items(items);
+            cleanup_tier3_dir_safe(cleanup_dir);
+            return 0;
         }
 
-        ++tick;
-        for (size_t i = 0; i < ctx->items.size(); ++i) {
-            const auto &it = ctx->items[i];
-            if (it.fd < 0) continue;
+        const uint32_t live_cnt = static_cast<uint32_t>(items.size());
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (!ensure_started_locked()) {
+                close_live_items(items);
+                return 0;
+            }
+            PendingSession ps{};
+            ps.pid = app_pid;
+            ps.items = std::move(items);
+            ps.cleanup_dir = cleanup_dir;
+            pending_.push_back(std::move(ps));
+        }
 
-            if (it.kind == LIVE_NODE_MEMINFO && it.param_a > 0) {
-                int jitter = static_cast<int>(((tick * 7u + static_cast<uint32_t>(i) * 5u) % 37u)) - 18;
-                std::string next = format_meminfo_fixed_width(it.param_a, jitter);
-                if (!next.empty()) {
-                    ssize_t r = pwrite(it.fd, next.data(), next.size(), 0);
-                    (void)r;
-                }
-            } else if (it.kind == LIVE_NODE_CPUFREQ && it.param_b > it.param_a && it.param_a > 0) {
-                uint32_t step = (tick * 3u + static_cast<uint32_t>(i) * 2u) % 7u;
-                long freq = static_cast<long>(it.param_a) +
-                            (static_cast<long>(it.param_b - it.param_a) * static_cast<long>(step)) / 6L;
-                freq = (freq / 19200L) * 19200L;
-                if (freq < it.param_a) freq = it.param_a;
-                if (freq > it.param_b) freq = it.param_b;
+        uint64_t one = 1;
+        ssize_t wr = write(wake_fd_, &one, sizeof(one));
+        (void)wr;
+        return live_cnt;
+    }
 
-                char fbuf[32];
-                int fn = std::snprintf(fbuf, sizeof(fbuf), "%ld\n", freq);
-                if (fn > 0) {
-                    ssize_t r = pwrite(it.fd, fbuf, static_cast<size_t>(fn), 0);
-                    (void)r;
-                    int tr = ftruncate(it.fd, static_cast<off_t>(fn));
-                    (void)tr;
-                }
+private:
+    struct PendingSession {
+        pid_t pid = 0;
+        std::vector<LiveVfsItem> items;
+        std::string cleanup_dir;
+    };
+
+    struct TrackedSession {
+        pid_t pid = 0;
+        int pidfd = -1;
+        uint64_t seq = 0;
+        std::vector<LiveVfsItem> items;
+        std::string cleanup_dir;
+    };
+
+    CompanionLifecycleHub() = default;
+
+    bool ensure_started_locked() {
+        if (started_) return true;
+
+        int ep = epoll_create1(EPOLL_CLOEXEC);
+        int wf = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        int tf = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+        if (ep < 0 || wf < 0 || tf < 0) {
+            if (ep >= 0) close(ep);
+            if (wf >= 0) close(wf);
+            if (tf >= 0) close(tf);
+            return false;
+        }
+
+        struct epoll_event ev{};
+        ev.events = EPOLLIN;
+        ev.data.u64 = kEpollTagWake;
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, wf, &ev) != 0) {
+            close(ep);
+            close(wf);
+            close(tf);
+            return false;
+        }
+
+        ev.events = EPOLLIN;
+        ev.data.u64 = kEpollTagTimer;
+        if (epoll_ctl(ep, EPOLL_CTL_ADD, tf, &ev) != 0) {
+            close(ep);
+            close(wf);
+            close(tf);
+            return false;
+        }
+
+        epoll_fd_ = ep;
+        wake_fd_  = wf;
+        timer_fd_ = tf;
+
+        pthread_t tid;
+        if (pthread_create(&tid, nullptr, &CompanionLifecycleHub::thread_entry, this) != 0) {
+            close(epoll_fd_);
+            close(wake_fd_);
+            close(timer_fd_);
+            epoll_fd_ = wake_fd_ = timer_fd_ = -1;
+            return false;
+        }
+        pthread_detach(tid);
+        started_ = true;
+        return true;
+    }
+
+    static void *thread_entry(void *arg) {
+        static_cast<CompanionLifecycleHub *>(arg)->event_loop();
+        return nullptr;
+    }
+
+    static uint64_t make_pid_tag(pid_t pid) noexcept {
+        return kEpollTagPidBit | static_cast<uint64_t>(static_cast<uint32_t>(pid));
+    }
+
+    static pid_t extract_pid_from_tag(uint64_t tag) noexcept {
+        return static_cast<pid_t>(static_cast<uint32_t>(tag & 0xFFFFFFFFULL));
+    }
+
+    void close_session_resources(TrackedSession &s, bool allow_dir_cleanup) {
+        if (s.pidfd >= 0) {
+            epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, s.pidfd, nullptr);
+            close(s.pidfd);
+            s.pidfd = -1;
+        }
+        close_live_items(s.items);
+        if (allow_dir_cleanup && !s.cleanup_dir.empty()) {
+            cleanup_tier3_dir_safe(s.cleanup_dir);
+            s.cleanup_dir.clear();
+        }
+    }
+
+    void reap_session(pid_t pid) {
+        auto it = sessions_.find(pid);
+        if (it == sessions_.end()) return;
+        close_session_resources(it->second, /*allow_dir_cleanup=*/true);
+        sessions_.erase(it);
+    }
+
+    void sweep_dead_sessions() {
+        std::vector<pid_t> dead;
+        for (const auto &kv : sessions_) {
+            if (is_pid_dead(kv.first)) {
+                dead.push_back(kv.first);
+            }
+        }
+        for (pid_t p : dead) {
+            reap_session(p);
+        }
+    }
+
+    void evict_oldest_if_full() {
+        if (sessions_.size() < kMaxTrackedSessions) return;
+        sweep_dead_sessions();
+        if (sessions_.size() < kMaxTrackedSessions) return;
+
+        auto oldest = sessions_.end();
+        for (auto it = sessions_.begin(); it != sessions_.end(); ++it) {
+            if (oldest == sessions_.end() || it->second.seq < oldest->second.seq) {
+                oldest = it;
+            }
+        }
+        if (oldest != sessions_.end()) {
+            // 若旧进程仍存活则不删除其 Tier 3 挂载实体目录，防止引发 (deleted)
+            bool dead = is_pid_dead(oldest->first);
+            close_session_resources(oldest->second, dead);
+            sessions_.erase(oldest);
+        }
+    }
+
+    void sync_timer_arming() noexcept {
+        bool need_timer = false;
+        for (const auto &kv : sessions_) {
+            if (!kv.second.items.empty() || kv.second.pidfd < 0) {
+                need_timer = true;
+                break;
+            }
+        }
+
+        if (need_timer && !timer_armed_) {
+            struct itimerspec its{};
+            its.it_interval.tv_sec  = 2;
+            its.it_interval.tv_nsec = 500000000L; // 2.5s 统一活体节拍
+            its.it_value            = its.it_interval;
+            if (timerfd_settime(timer_fd_, 0, &its, nullptr) == 0) {
+                timer_armed_ = true;
+            }
+        } else if (!need_timer && timer_armed_) {
+            struct itimerspec its{};
+            if (timerfd_settime(timer_fd_, 0, &its, nullptr) == 0) {
+                timer_armed_ = false;
             }
         }
     }
 
-done:
-    for (const auto &it : ctx->items) {
-        if (it.fd >= 0) close(it.fd);
+    void drain_pending() {
+        std::vector<PendingSession> batch;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            batch.swap(pending_);
+        }
+
+        for (auto &ps : batch) {
+            auto prev = sessions_.find(ps.pid);
+            if (prev != sessions_.end()) {
+                std::string keep_dir = ps.cleanup_dir.empty() ? prev->second.cleanup_dir : ps.cleanup_dir;
+                close_session_resources(prev->second, /*allow_dir_cleanup=*/false);
+                sessions_.erase(prev);
+                ps.cleanup_dir = std::move(keep_dir);
+            }
+
+            evict_oldest_if_full();
+
+            int pfd = sys_pidfd_open(ps.pid, 0);
+            if (pfd < 0 && errno == ESRCH) {
+                close_live_items(ps.items);
+                cleanup_tier3_dir_safe(ps.cleanup_dir);
+                continue;
+            }
+
+            if (pfd >= 0) {
+                struct epoll_event ev{};
+                ev.events = EPOLLIN;
+                ev.data.u64 = make_pid_tag(ps.pid);
+                if (epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, pfd, &ev) != 0) {
+                    close(pfd);
+                    pfd = -1;
+                }
+            }
+
+            TrackedSession ts{};
+            ts.pid = ps.pid;
+            ts.pidfd = pfd;
+            ts.seq = ++seq_gen_;
+            ts.items = std::move(ps.items);
+            ts.cleanup_dir = std::move(ps.cleanup_dir);
+            sessions_[ts.pid] = std::move(ts);
+        }
+
+        sync_timer_arming();
     }
-    delete ctx;
-    g_active_live_threads.fetch_sub(1, std::memory_order_relaxed);
-    return nullptr;
+
+    void handle_timer_tick() {
+        uint64_t expirations = 0;
+        while (read(timer_fd_, &expirations, sizeof(expirations)) > 0) {}
+
+        ++tick_;
+        std::vector<pid_t> dead;
+        for (const auto &kv : sessions_) {
+            if (is_pid_dead(kv.first)) {
+                dead.push_back(kv.first);
+                continue;
+            }
+            const auto &items = kv.second.items;
+            for (size_t i = 0; i < items.size(); ++i) {
+                const auto &it = items[i];
+                if (it.fd < 0) continue;
+
+                if (it.kind == LIVE_NODE_MEMINFO && it.param_a > 0) {
+                    int jitter = static_cast<int>(
+                        ((tick_ * 7u + static_cast<uint32_t>(i) * 5u +
+                          static_cast<uint32_t>(kv.first) * 3u) % 37u)) - 18;
+                    std::string next = format_meminfo_fixed_width(it.param_a, jitter);
+                    if (!next.empty()) {
+                        ssize_t r = pwrite(it.fd, next.data(), next.size(), 0);
+                        (void)r;
+                    }
+                } else if (it.kind == LIVE_NODE_CPUFREQ && it.param_b > it.param_a && it.param_a > 0) {
+                    uint32_t step = (tick_ * 3u + static_cast<uint32_t>(i) * 2u) % 7u;
+                    long freq = static_cast<long>(it.param_a) +
+                                (static_cast<long>(it.param_b - it.param_a) * static_cast<long>(step)) / 6L;
+                    freq = (freq / 19200L) * 19200L;
+                    if (freq < it.param_a) freq = it.param_a;
+                    if (freq > it.param_b) freq = it.param_b;
+
+                    char fbuf[32];
+                    int fn = std::snprintf(fbuf, sizeof(fbuf), "%ld\n", freq);
+                    if (fn > 0) {
+                        ssize_t r = pwrite(it.fd, fbuf, static_cast<size_t>(fn), 0);
+                        (void)r;
+                        int tr = ftruncate(it.fd, static_cast<off_t>(fn));
+                        (void)tr;
+                    }
+                }
+            }
+        }
+
+        for (pid_t p : dead) {
+            reap_session(p);
+        }
+        sync_timer_arming();
+    }
+
+    void event_loop() {
+        struct epoll_event events[16];
+        while (true) {
+            int n = epoll_wait(epoll_fd_, events, 16, -1);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                usleep(50000);
+                continue;
+            }
+
+            bool need_drain = false;
+            bool need_tick  = false;
+            for (int i = 0; i < n; ++i) {
+                uint64_t tag = events[i].data.u64;
+                if (tag == kEpollTagWake) {
+                    uint64_t val = 0;
+                    while (read(wake_fd_, &val, sizeof(val)) > 0) {}
+                    need_drain = true;
+                } else if (tag == kEpollTagTimer) {
+                    need_tick = true;
+                } else if ((tag & kEpollTagPidBit) != 0) {
+                    reap_session(extract_pid_from_tag(tag));
+                }
+            }
+
+            if (need_drain) drain_pending();
+            if (need_tick)  handle_timer_tick();
+            sync_timer_arming();
+        }
+    }
+
+    std::mutex mtx_;
+    bool started_ = false;
+    std::vector<PendingSession> pending_;
+
+    // 以下成员仅由单线程 event_loop 独占访问，无需加锁
+    int epoll_fd_ = -1;
+    int wake_fd_  = -1;
+    int timer_fd_ = -1;
+    bool timer_armed_ = false;
+    uint32_t tick_ = 1;
+    uint64_t seq_gen_ = 0;
+    std::unordered_map<pid_t, TrackedSession> sessions_;
+};
+
+void sweep_stage_root(const char *root_dir, bool remove_root_if_empty) {
+    DIR *dir = opendir(root_dir);
+    if (!dir) return;
+
+    size_t remaining = 0;
+    struct dirent *ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+            ++remaining;
+            continue;
+        }
+        pid_t old_pid = static_cast<pid_t>(std::atoi(ent->d_name));
+        if (old_pid <= 0 || !is_pid_dead(old_pid)) {
+            ++remaining;
+            continue;
+        }
+
+        std::string sub = std::string(root_dir) + "/" + ent->d_name;
+        remove_dir_recursive_shallow(sub, 0);
+    }
+    closedir(dir);
+
+    if (remove_root_if_empty && remaining == 0) {
+        rmdir(root_dir);
+    }
 }
+
+} // namespace
 
 void remove_dir_recursive_shallow(const std::string &path, int depth) {
     if (depth > 4) return;
     DIR *dir = opendir(path.c_str());
-    if (!dir) return;
+    if (!dir) {
+        rmdir(path.c_str());
+        return;
+    }
     struct dirent *ent = nullptr;
     while ((ent = readdir(dir)) != nullptr) {
         if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
@@ -106,8 +588,6 @@ void remove_dir_recursive_shallow(const std::string &path, int depth) {
     closedir(dir);
     rmdir(path.c_str());
 }
-
-} // namespace
 
 bool send_fds_over_unix(int sock, uint8_t tag, const int *fds, int fd_count) noexcept {
     if (sock < 0 || fd_count < 0 || fd_count > 4) return false;
@@ -237,10 +717,12 @@ std::string format_meminfo_fixed_width(int ram_gb, int jitter_permille) {
 
 const char *stage_mode_to_str(uint8_t mode) noexcept {
     switch (mode) {
-        case 1:  return "tmpfs-xattr";
-        case 2:  return "tmpfs-ctx";
-        case 3:  return "data-xattr";
-        default: return "none";
+        case STAGE_MODE_ANON_XATTR:  return "t1-anon-xattr";
+        case STAGE_MODE_ANON_CTX:    return "t1-anon-ctx";
+        case STAGE_MODE_TMPFS_XATTR: return "t2-tmpfs-xattr";
+        case STAGE_MODE_TMPFS_CTX:   return "t2-tmpfs-ctx";
+        case STAGE_MODE_DATA_XATTR:  return "t3-data-xattr";
+        default:                     return "none";
     }
 }
 
@@ -252,18 +734,10 @@ void cleanup_stale_stage_dirs_throttled() {
         return;
     }
 
-    DIR *dir = opendir(NEUTRAL_STAGE_ROOT);
-    if (!dir) return;
-    struct dirent *ent = nullptr;
-    while ((ent = readdir(dir)) != nullptr) {
-        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
-        pid_t old_pid = static_cast<pid_t>(std::atoi(ent->d_name));
-        if (old_pid <= 0 || kill(old_pid, 0) == 0) continue;
-
-        std::string sub = std::string(NEUTRAL_STAGE_ROOT) + "/" + ent->d_name;
-        remove_dir_recursive_shallow(sub, 0);
-    }
-    closedir(dir);
+    // 仅清理已存在的残留目录，绝不反向创建任何目录
+    sweep_stage_root(PRIVATE_STAGE_ROOT, /*remove_root_if_empty=*/false);
+    sweep_stage_root(TIER3_STAGE_ROOT, /*remove_root_if_empty=*/true);
+    sweep_stage_root(LEGACY_STAGE_ROOT, /*remove_root_if_empty=*/true);
 }
 
 bool apply_cloned_selinux_label(const char *src_path, const char *tgt_path, bool force_ctx_mounted) noexcept {
@@ -357,9 +831,135 @@ void snapshot_sysfs_subdir_shallow(
     closedir(dir);
 }
 
-uint8_t prepare_stage_dir_in_worker(
-    const char *stage_dir,
+uint8_t try_prepare_tier1_anon_stage(
+    char *out_anchor_buf,
+    size_t anchor_cap,
+    uint8_t *out_fail_stage,
+    int32_t *out_errno) noexcept {
+    if (!out_anchor_buf || anchor_cap < 16) return STAGE_MODE_NONE;
+    out_anchor_buf[0] = '\0';
+
+    if (unshare(CLONE_NEWNS) != 0) {
+        if (out_fail_stage) *out_fail_stage = 1;
+        if (out_errno) *out_errno = errno;
+        return STAGE_MODE_NONE;
+    }
+    if (mount(nullptr, "/", nullptr, MS_REC | MS_SLAVE, nullptr) != 0) {
+        if (out_fail_stage) *out_fail_stage = 1;
+        if (out_errno) *out_errno = errno;
+        return STAGE_MODE_NONE;
+    }
+
+    static const char *const kAnchors[] = {
+        "/mnt",
+        "/storage",
+        "/acct",
+        "/oem",
+    };
+    const char *anchor = nullptr;
+    for (const char *cand : kAnchors) {
+        struct stat st{};
+        if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+            anchor = cand;
+            break;
+        }
+    }
+    if (!anchor) {
+        if (out_fail_stage) *out_fail_stage = 2;
+        if (out_errno) *out_errno = ENOENT;
+        return STAGE_MODE_NONE;
+    }
+
+    mount(nullptr, anchor, nullptr, MS_PRIVATE, nullptr);
+
+    if (mount_anon_tmpfs_onto_anchor(anchor, /*force_ctx=*/false, out_fail_stage, out_errno)) {
+        char probe_f[64];
+        std::snprintf(probe_f, sizeof(probe_f), "%s/.p", anchor);
+        int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
+        if (pfd >= 0) {
+            close(pfd);
+            int probe_tfd = -1;
+            bool ro_ok = false;
+            int32_t ot_err = 0;
+            bool ot_ok = open_tree_clone_ro(probe_f, &probe_tfd, &ro_ok, &ot_err);
+            if (probe_tfd >= 0) close(probe_tfd);
+
+            if (!ot_ok) {
+                unlink(probe_f);
+                umount2(anchor, MNT_DETACH);
+                if (out_fail_stage) *out_fail_stage = 5;
+                if (out_errno) *out_errno = ot_err;
+                return STAGE_MODE_NONE;
+            }
+
+            static constexpr const char *kSysFileCtx = "u:object_r:system_file:s0";
+            bool xattr_ok = (lsetxattr(probe_f, "security.selinux", kSysFileCtx,
+                                       std::strlen(kSysFileCtx) + 1, 0) == 0);
+            unlink(probe_f);
+
+            if (xattr_ok) {
+                std::snprintf(out_anchor_buf, anchor_cap, "%s", anchor);
+                return STAGE_MODE_ANON_XATTR;
+            }
+        }
+        umount2(anchor, MNT_DETACH);
+    } else {
+        return STAGE_MODE_NONE;
+    }
+
+    if (mount_anon_tmpfs_onto_anchor(anchor, /*force_ctx=*/true, out_fail_stage, out_errno)) {
+        std::snprintf(out_anchor_buf, anchor_cap, "%s", anchor);
+        return STAGE_MODE_ANON_CTX;
+    }
+
+    return STAGE_MODE_NONE;
+}
+
+bool open_tree_clone_ro(
+    const char *src_path,
+    int *out_tree_fd,
+    bool *out_ro_preapplied,
+    int32_t *out_errno) noexcept {
+    if (!src_path || !out_tree_fd) return false;
+    *out_tree_fd = -1;
+    if (out_ro_preapplied) *out_ro_preapplied = false;
+
+    int tfd = sys_open_tree(AT_FDCWD, src_path, kOpenTreeClone | kOpenTreeCloexec);
+    if (tfd < 0) {
+        if (out_errno) *out_errno = errno;
+        return false;
+    }
+
+    MirageMountAttr attr{};
+    attr.attr_set = kMountAttrRdonly;
+    bool ro_ok = (sys_mount_setattr(tfd, "", AT_EMPTY_PATH, &attr, sizeof(attr)) == 0);
+
+    *out_tree_fd = tfd;
+    if (out_ro_preapplied) *out_ro_preapplied = ro_ok;
+    return true;
+}
+
+bool attach_detached_mount_ro(
+    int tree_fd,
+    const char *tgt_path,
+    bool ro_preapplied,
+    int32_t *out_errno) noexcept {
+    if (tree_fd < 0 || !tgt_path || tgt_path[0] != '/') return false;
+    if (sys_move_mount(tree_fd, "", AT_FDCWD, tgt_path, kMoveMountFEmptyPath) != 0) {
+        if (out_errno) *out_errno = errno;
+        return false;
+    }
+    if (!ro_preapplied) {
+        mount(nullptr, tgt_path, nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+    }
+    return true;
+}
+
+uint8_t prepare_fallback_stage_dir_in_worker(
+    int32_t app_pid,
     bool root_slave,
+    char *out_stage_dir,
+    size_t out_cap,
     bool *out_need_umount,
     uint8_t *out_fail_stage,
     int32_t *out_errno) noexcept {
@@ -367,52 +967,70 @@ uint8_t prepare_stage_dir_in_worker(
     const size_t kCtxLen = std::strlen(kSysFileCtx) + 1;
 
     *out_need_umount = false;
-    mkdir(stage_dir, 0755);
+    if (!out_stage_dir || out_cap < 64) return STAGE_MODE_NONE;
+    out_stage_dir[0] = '\0';
 
     if (root_slave) {
-        // 属性区与 VFS 合并共享同一 tmpfs 暂存根，配额放宽至 16M（按需分配物理页）
-        if (mount("tmpfs", stage_dir, "tmpfs", MS_NOSUID | MS_NODEV, "size=16M,mode=0755") == 0) {
-            mount(nullptr, stage_dir, nullptr, MS_PRIVATE, nullptr);
-            char probe_f[192];
-            std::snprintf(probe_f, sizeof(probe_f), "%s/.p", stage_dir);
-            int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
-            if (pfd >= 0) {
-                close(pfd);
-                if (lsetxattr(probe_f, "security.selinux", kSysFileCtx, kCtxLen, 0) == 0) {
+        mkdir(PRIVATE_STAGE_ROOT, 0700);
+        char t2_dir[160];
+        std::snprintf(t2_dir, sizeof(t2_dir), "%s/%d_u", PRIVATE_STAGE_ROOT, app_pid);
+        if (mkdir(t2_dir, 0755) == 0 || errno == EEXIST) {
+            if (mount("tmpfs", t2_dir, "tmpfs", MS_NOSUID | MS_NODEV, "size=16M,mode=0755") == 0) {
+                mount(nullptr, t2_dir, nullptr, MS_PRIVATE, nullptr);
+                char probe_f[192];
+                std::snprintf(probe_f, sizeof(probe_f), "%s/.p", t2_dir);
+                int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
+                if (pfd >= 0) {
+                    close(pfd);
+                    if (lsetxattr(probe_f, "security.selinux", kSysFileCtx, kCtxLen, 0) == 0) {
+                        unlink(probe_f);
+                        std::snprintf(out_stage_dir, out_cap, "%s", t2_dir);
+                        *out_need_umount = true;
+                        return STAGE_MODE_TMPFS_XATTR;
+                    }
                     unlink(probe_f);
-                    *out_need_umount = true;
-                    return 1; // tmpfs-xattr
                 }
-                unlink(probe_f);
+                umount2(t2_dir, MNT_DETACH);
             }
-            umount2(stage_dir, MNT_DETACH);
-        }
 
-        if (mount("tmpfs", stage_dir, "tmpfs", MS_NOSUID | MS_NODEV,
-                  "size=16M,mode=0755,context=u:object_r:system_file:s0") == 0) {
-            mount(nullptr, stage_dir, nullptr, MS_PRIVATE, nullptr);
-            *out_need_umount = true;
-            return 2; // tmpfs-ctx
+            if (mount("tmpfs", t2_dir, "tmpfs", MS_NOSUID | MS_NODEV,
+                      "size=16M,mode=0755,context=u:object_r:system_file:s0") == 0) {
+                mount(nullptr, t2_dir, nullptr, MS_PRIVATE, nullptr);
+                std::snprintf(out_stage_dir, out_cap, "%s", t2_dir);
+                *out_need_umount = true;
+                return STAGE_MODE_TMPFS_CTX;
+            }
+            rmdir(t2_dir);
         }
     }
 
-    char probe_f[192];
-    std::snprintf(probe_f, sizeof(probe_f), "%s/.p", stage_dir);
-    int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
-    if (pfd >= 0) {
-        close(pfd);
-        if (lsetxattr(probe_f, "security.selinux", kSysFileCtx, kCtxLen, 0) == 0) {
+    mkdir(TIER3_STAGE_ROOT, 0755);
+    char t3_dir[160];
+    std::snprintf(t3_dir, sizeof(t3_dir), "%s/%d_u", TIER3_STAGE_ROOT, app_pid);
+    if (mkdir(t3_dir, 0755) == 0 || errno == EEXIST) {
+        char probe_f[192];
+        std::snprintf(probe_f, sizeof(probe_f), "%s/.p", t3_dir);
+        int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
+        if (pfd >= 0) {
+            close(pfd);
+            if (lsetxattr(probe_f, "security.selinux", kSysFileCtx, kCtxLen, 0) == 0) {
+                unlink(probe_f);
+                std::snprintf(out_stage_dir, out_cap, "%s", t3_dir);
+                return STAGE_MODE_DATA_XATTR;
+            }
+            *out_fail_stage = 4;
+            *out_errno = errno;
             unlink(probe_f);
-            return 3; // data-xattr
+        } else {
+            *out_fail_stage = 4;
+            *out_errno = errno;
         }
-        *out_fail_stage = 4;
-        *out_errno = errno;
-        unlink(probe_f);
+        rmdir(t3_dir);
     } else {
         *out_fail_stage = 4;
         *out_errno = errno;
     }
-    return 0;
+    return STAGE_MODE_NONE;
 }
 
 bool check_target_mnt_ns_isolated(
@@ -434,33 +1052,12 @@ bool check_target_mnt_ns_isolated(
            (l_ppid <= 0 || std::strcmp(app_ns_id, ppid_ns_id) != 0);
 }
 
-uint32_t spawn_companion_live_vfs_thread(pid_t app_pid, std::vector<LiveVfsItem> items) {
-    if (items.empty()) return 0;
-    if (g_active_live_threads.load(std::memory_order_relaxed) >= 24) {
-        for (const auto &it : items) {
-            if (it.fd >= 0) close(it.fd);
-        }
-        return 0;
-    }
-
-    uint32_t count = static_cast<uint32_t>(items.size());
-    auto *targs = new LiveVfsThreadArgs();
-    targs->app_pid = app_pid;
-    targs->items = std::move(items);
-
-    g_active_live_threads.fetch_add(1, std::memory_order_relaxed);
-    pthread_t tid;
-    if (pthread_create(&tid, nullptr, companion_live_vfs_thread, targs) == 0) {
-        pthread_detach(tid);
-        return count;
-    }
-
-    g_active_live_threads.fetch_sub(1, std::memory_order_relaxed);
-    for (const auto &it : targs->items) {
-        if (it.fd >= 0) close(it.fd);
-    }
-    delete targs;
-    return 0;
+uint32_t register_companion_mount_session(
+    pid_t app_pid,
+    std::vector<LiveVfsItem> items,
+    const std::string &tier3_cleanup_dir) {
+    return CompanionLifecycleHub::instance().register_session(
+        app_pid, std::move(items), tier3_cleanup_dir);
 }
 
 } // namespace mirage

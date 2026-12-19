@@ -25,6 +25,110 @@
 
 namespace mirage {
 
+namespace {
+
+// 复制目标属性区到 src_path、执行「只修不插 + 显式尾插」两段式补丁并打好原 SELinux 上下文
+bool stage_single_prop_job(
+    const char *src_path,
+    const PropMountCompJob &pj,
+    bool is_force_ctx,
+    uint32_t *out_local_patched,
+    uint32_t *out_local_inserted,
+    int32_t *out_last_errno) noexcept {
+    if (out_local_patched) *out_local_patched = 0;
+    if (out_local_inserted) *out_local_inserted = 0;
+
+    const char *tgt = pj.tgt_path.c_str();
+    if (!src_path || !tgt || tgt[0] != '/') return false;
+
+    int rfd = open(tgt, O_RDONLY | O_CLOEXEC);
+    if (rfd < 0) {
+        if (out_last_errno) *out_last_errno = errno;
+        return false;
+    }
+
+    struct stat st{};
+    if (fstat(rfd, &st) != 0 ||
+        st.st_size <= static_cast<off_t>(sizeof(PropAreaHeaderRaw)) ||
+        st.st_size > 512 * 1024) {
+        close(rfd);
+        return false;
+    }
+    size_t fsz = static_cast<size_t>(st.st_size);
+
+    int wfd = open(src_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0444);
+    if (wfd < 0) {
+        if (out_last_errno) *out_last_errno = errno;
+        close(rfd);
+        return false;
+    }
+
+    char cbuf[4096];
+    size_t copied = 0;
+    while (copied < fsz) {
+        ssize_t nr = read(rfd, cbuf, sizeof(cbuf));
+        if (nr <= 0) break;
+        ssize_t nw = write(wfd, cbuf, static_cast<size_t>(nr));
+        if (nw != nr) break;
+        copied += static_cast<size_t>(nw);
+    }
+    close(rfd);
+
+    uint32_t local_patched = 0;
+    uint32_t local_inserted = 0;
+    bool patched_ok = false;
+
+    if (copied == fsz) {
+        void *mem = mmap(nullptr, fsz, PROT_READ | PROT_WRITE, MAP_SHARED, wfd, 0);
+        if (mem != MAP_FAILED) {
+            // 第 1 段：只修不插（allow_insert=false），绝不向属性区插入宿主不存在的分区键
+            if (!pj.patch_only_kvs.empty()) {
+                PropAreaPatchResult pres_po = patch_prop_area_buffer(
+                    static_cast<uint8_t *>(mem),
+                    fsz,
+                    pj.patch_only_kvs,
+                    /*allow_insert=*/false,
+                    /*out_touched_keys=*/nullptr
+                );
+                local_patched += pres_po.patched_existing;
+            }
+
+            // 第 2 段：用户显式属性 / 标准基础键允许尾插（allow_insert=true）
+            if (!pj.insertable_kvs.empty()) {
+                PropAreaPatchResult pres_ins = patch_prop_area_buffer(
+                    static_cast<uint8_t *>(mem),
+                    fsz,
+                    pj.insertable_kvs,
+                    /*allow_insert=*/true,
+                    /*out_touched_keys=*/nullptr
+                );
+                local_patched += pres_ins.patched_existing;
+                local_inserted += pres_ins.inserted_new;
+            }
+
+            munmap(mem, fsz);
+            if (local_patched > 0 || local_inserted > 0) {
+                patched_ok = true;
+            }
+        } else if (out_last_errno) {
+            *out_last_errno = errno;
+        }
+    }
+    close(wfd);
+
+    if (!patched_ok || !apply_cloned_selinux_label(src_path, tgt, is_force_ctx)) {
+        unlink(src_path);
+        return false;
+    }
+
+    chmod(src_path, 0444);
+    if (out_local_patched) *out_local_patched = local_patched;
+    if (out_local_inserted) *out_local_inserted = local_inserted;
+    return true;
+}
+
+} // namespace
+
 // ============================================================================
 // App 侧：规划属性区 MountNS 任务（严格执行 PROP_PATCH: 只修不插与可尾插两段切分）
 // ============================================================================
@@ -59,7 +163,6 @@ std::vector<PropMountAppJob> plan_prop_mount_ns_jobs(uint32_t *out_patch_only_sk
         if (pi) {
             existing.push_back({reinterpret_cast<uintptr_t>(pi), kv.first, kv.second});
         } else if (g_cfg.build.is_patch_only_prop(kv.first)) {
-            // 自动展开的分区变体或厂商别名在宿主不存在时直接跳过，绝不进 trie 尾插
             ++patch_only_skipped;
         } else {
             missing.emplace_back(kv.first, kv.second);
@@ -71,7 +174,6 @@ std::vector<PropMountAppJob> plan_prop_mount_ns_jobs(uint32_t *out_patch_only_sk
         return {};
     }
 
-    // 仅当存在用户显式配置且宿主缺失的属性时，预热基准键确保常规分区已懒加载映射
     if (!missing.empty()) {
         static const char *const kWarmupKeys[] = {
             "ro.build.id",
@@ -223,7 +325,82 @@ bool read_prop_jobs_ipc(int fd, std::vector<PropMountCompJob> *out_jobs) {
 }
 
 // ============================================================================
-// Companion 统一 Worker 侧：在共享的 tmpfs 暂存根中执行属性区补丁与只读绑定
+// Tier 1 阶段 A（throwaway ns）：在匿名 tmpfs 上完成补丁并克隆为只读分离挂载 FD
+// ============================================================================
+void stage_prop_mounts_detached_in_worker(
+    const char *stage_root,
+    bool is_force_ctx,
+    const std::vector<PropMountCompJob> &jobs,
+    std::vector<DetachedPropMount> *out_detached,
+    int32_t *out_last_errno) {
+    if (!stage_root || !out_detached) return;
+    const size_t limit = jobs.size() < kMaxPropMountJobs ? jobs.size() : kMaxPropMountJobs;
+    out_detached->reserve(limit);
+
+    for (size_t i = 0; i < limit; ++i) {
+        char src_path[180];
+        std::snprintf(src_path, sizeof(src_path), "%s/p%zu", stage_root, i);
+
+        uint32_t local_patched = 0;
+        uint32_t local_inserted = 0;
+        if (!stage_single_prop_job(
+                src_path, jobs[i], is_force_ctx, &local_patched, &local_inserted, out_last_errno)) {
+            continue;
+        }
+
+        int tree_fd = -1;
+        bool ro_preapplied = false;
+        if (!open_tree_clone_ro(src_path, &tree_fd, &ro_preapplied, out_last_errno)) {
+            continue;
+        }
+
+        DetachedPropMount dm{};
+        dm.job_idx = i;
+        dm.tgt_path = jobs[i].tgt_path.c_str();
+        dm.tree_fd = tree_fd;
+        dm.ro_preapplied = ro_preapplied;
+        dm.patched = local_patched;
+        dm.inserted = local_inserted;
+        out_detached->push_back(dm);
+    }
+}
+
+// ============================================================================
+// Tier 1 阶段 B（目标 App ns）：通过 move_mount 将分离挂载精准移入目标属性路径
+// ============================================================================
+uint32_t attach_detached_prop_mounts_in_worker(
+    std::vector<DetachedPropMount> &detached,
+    uint8_t *out_results,
+    uint32_t *out_patched,
+    uint32_t *out_inserted,
+    int32_t *out_last_errno) noexcept {
+    uint32_t mounted = 0;
+    for (auto &dm : detached) {
+        if (dm.tree_fd < 0 || !dm.tgt_path) continue;
+        if (attach_detached_mount_ro(dm.tree_fd, dm.tgt_path, dm.ro_preapplied, out_last_errno)) {
+            if (out_results && dm.job_idx < kMaxPropMountJobs) out_results[dm.job_idx] = 1;
+            if (out_patched) *out_patched += dm.patched;
+            if (out_inserted) *out_inserted += dm.inserted;
+            ++mounted;
+        }
+        close(dm.tree_fd);
+        dm.tree_fd = -1;
+    }
+    return mounted;
+}
+
+void close_detached_prop_mounts(std::vector<DetachedPropMount> &detached) noexcept {
+    for (auto &dm : detached) {
+        if (dm.tree_fd >= 0) {
+            close(dm.tree_fd);
+            dm.tree_fd = -1;
+        }
+    }
+}
+
+// ============================================================================
+// Tier 2 / Tier 3 降级路径（目标 App ns）：传统 MS_BIND 只读挂载
+// 注意：Tier 3 严禁 unlink 挂载成功的源文件，防止 mountinfo 出现 (deleted) 暴露
 // ============================================================================
 void execute_prop_mounts_in_worker(
     const char *pid_stage_dir,
@@ -242,95 +419,27 @@ void execute_prop_mounts_in_worker(
         const char *tgt = pj.tgt_path.c_str();
         if (!tgt || tgt[0] != '/') continue;
 
-        int rfd = open(tgt, O_RDONLY | O_CLOEXEC);
-        if (rfd < 0) {
-            if (out_last_errno) *out_last_errno = errno;
-            continue;
-        }
-
-        struct stat st{};
-        if (fstat(rfd, &st) != 0 ||
-            st.st_size <= static_cast<off_t>(sizeof(PropAreaHeaderRaw)) ||
-            st.st_size > 512 * 1024) {
-            close(rfd);
-            continue;
-        }
-        size_t fsz = static_cast<size_t>(st.st_size);
-
         char src_path[180];
         std::snprintf(src_path, sizeof(src_path), "%s/p%zu", pid_stage_dir, i);
-        int wfd = open(src_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0444);
-        if (wfd < 0) {
-            if (out_last_errno) *out_last_errno = errno;
-            close(rfd);
+
+        uint32_t local_patched = 0;
+        uint32_t local_inserted = 0;
+        if (!stage_single_prop_job(
+                src_path, pj, is_force_ctx, &local_patched, &local_inserted, out_last_errno)) {
             continue;
         }
 
-        char cbuf[4096];
-        size_t copied = 0;
-        while (copied < fsz) {
-            ssize_t nr = read(rfd, cbuf, sizeof(cbuf));
-            if (nr <= 0) break;
-            ssize_t nw = write(wfd, cbuf, static_cast<size_t>(nr));
-            if (nw != nr) break;
-            copied += static_cast<size_t>(nw);
-        }
-        close(rfd);
-
-        bool patched_ok = false;
-        if (copied == fsz) {
-            void *mem = mmap(nullptr, fsz, PROT_READ | PROT_WRITE, MAP_SHARED, wfd, 0);
-            if (mem != MAP_FAILED) {
-                uint32_t local_patched = 0;
-                uint32_t local_inserted = 0;
-
-                // 第 1 段：只修不插（allow_insert=false），绝不向属性区插入宿主不存在的分区键
-                if (!pj.patch_only_kvs.empty()) {
-                    PropAreaPatchResult pres_po = patch_prop_area_buffer(
-                        static_cast<uint8_t *>(mem),
-                        fsz,
-                        pj.patch_only_kvs,
-                        /*allow_insert=*/false,
-                        /*out_touched_keys=*/nullptr
-                    );
-                    local_patched += pres_po.patched_existing;
-                }
-
-                // 第 2 段：用户显式属性 / 标准基础键允许尾插（allow_insert=true）
-                if (!pj.insertable_kvs.empty()) {
-                    PropAreaPatchResult pres_ins = patch_prop_area_buffer(
-                        static_cast<uint8_t *>(mem),
-                        fsz,
-                        pj.insertable_kvs,
-                        /*allow_insert=*/true,
-                        /*out_touched_keys=*/nullptr
-                    );
-                    local_patched += pres_ins.patched_existing;
-                    local_inserted += pres_ins.inserted_new;
-                }
-
-                munmap(mem, fsz);
-                if (local_patched > 0 || local_inserted > 0) {
-                    *out_patched += local_patched;
-                    *out_inserted += local_inserted;
-                    patched_ok = true;
-                }
-            } else if (out_last_errno) {
-                *out_last_errno = errno;
+        if (mount(src_path, tgt, nullptr, MS_BIND, nullptr) == 0) {
+            mount(nullptr, tgt, nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+            out_results[i] = 1;
+            *out_patched += local_patched;
+            *out_inserted += local_inserted;
+        } else {
+            if (out_last_errno) *out_last_errno = errno;
+            if (stage_mode == STAGE_MODE_DATA_XATTR) {
+                unlink(src_path);
             }
         }
-        close(wfd);
-
-        if (patched_ok && apply_cloned_selinux_label(src_path, tgt, is_force_ctx)) {
-            chmod(src_path, 0444);
-            if (mount(src_path, tgt, nullptr, MS_BIND, nullptr) == 0) {
-                mount(nullptr, tgt, nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
-                out_results[i] = 1;
-            } else if (out_last_errno) {
-                *out_last_errno = errno;
-            }
-        }
-        if (stage_mode == 3) unlink(src_path);
     }
 }
 
