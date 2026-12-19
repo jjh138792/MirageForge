@@ -85,7 +85,7 @@ fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
                      gpu_mode         TEXT    NOT NULL DEFAULT 'safe',
                      enable_hdr       INTEGER NOT NULL DEFAULT 0,
                      enable_cpu       INTEGER NOT NULL DEFAULT 0,
-                     cpu_mode         TEXT    NOT NULL DEFAULT 'auto',
+                     cpu_mode         TEXT    NOT NULL DEFAULT 'minimal',
                      enable_mem       INTEGER NOT NULL DEFAULT 0,
                      vfs_mode         TEXT    NOT NULL DEFAULT 'off',
                      enable_vfs_nodes INTEGER NOT NULL DEFAULT 0,
@@ -137,7 +137,7 @@ fn init_schema(conn: &mut Connection) -> rusqlite::Result<()> {
             }
             if !table_has_column(&tx, "routes", "cpu_mode")? {
                 tx.execute(
-                    "ALTER TABLE routes ADD COLUMN cpu_mode TEXT NOT NULL DEFAULT 'auto'",
+                    "ALTER TABLE routes ADD COLUMN cpu_mode TEXT NOT NULL DEFAULT 'minimal'",
                     [],
                 )?;
             }
@@ -307,7 +307,7 @@ pub fn parse_legacy_routes_text(routes_raw: &str) -> BTreeMap<String, AppRoute> 
                 vfs: false,
                 vfs_mode,
                 cpu,
-                cpu_mode: "auto".into(),
+                cpu_mode: "minimal".into(),
                 mem,
                 vfs_nodes: false,
                 probe: parts[5] == "1",
@@ -1026,7 +1026,7 @@ mod tests {
             vfs: false,
             vfs_mode: "off".into(),
             cpu: true,
-            cpu_mode: "minimal".into(),
+            cpu_mode: "auto".into(),
             mem: false,
             vfs_nodes: false,
             probe: false,
@@ -1060,7 +1060,7 @@ mod tests {
         let lr = &loaded_routes["com.example.app"];
         assert!(!lr.build);
         assert!(lr.cpu);
-        assert_eq!(lr.cpu_mode, "minimal");
+        assert_eq!(lr.cpu_mode, "auto");
         assert_eq!(lr.prop_mode, "cow");
         assert!(lr.cow_prop);
         assert_eq!(lr.vfs_mode, "off");
@@ -1075,6 +1075,7 @@ mod tests {
         assert!(loaded_auto.build);
         assert!(!loaded_auto.gl);
         assert!(!loaded_auto.cpu);
+        assert_eq!(loaded_auto.cpu_mode, "minimal");
         assert!(!loaded_auto.mem);
         assert_eq!(loaded_auto.prop_mode, "cow");
         assert_eq!(loaded_auto.vfs_mode, "mount_ns");
@@ -1129,7 +1130,7 @@ mod tests {
         assert!(!routes["app.plt"].mount_ns);
         assert_eq!(routes["app.prop"].vfs_mode, "off");
         assert!(!routes["app.prop"].vfs);
-        assert_eq!(routes["app.ns"].cpu_mode, "auto");
+        assert_eq!(routes["app.ns"].cpu_mode, "minimal");
 
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(format!("{}-wal", tmp));
@@ -1154,7 +1155,7 @@ mod tests {
         assert_eq!(r.tpl_id, "vivo_x200_pro");
         assert_eq!(r.prop_mode, "mount_ns");
         assert_eq!(r.vfs_mode, "mount_ns");
-        assert_eq!(r.cpu_mode, "auto");
+        assert_eq!(r.cpu_mode, "minimal");
         assert_eq!(r.gpu_mode, "full");
         assert_eq!(r.process_scope, "custom");
         assert_eq!(r.process_rules, "+main,-:webview");

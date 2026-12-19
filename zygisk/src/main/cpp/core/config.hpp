@@ -253,7 +253,7 @@ struct CpuClusterSpec {
 struct VfsModuleConfig {
     bool enabled = false;
     VfsSpoofMode vfs_mode = VfsSpoofMode::OFF;
-    CpuSpoofMode cpu_mode = CpuSpoofMode::AUTO;
+    CpuSpoofMode cpu_mode = CpuSpoofMode::MINIMAL;
     bool enable_cpu = false;
     bool enable_mem = false;
     bool enable_vfs_nodes = false; // 兼容衍生位：等价于 is_file_engine_active()

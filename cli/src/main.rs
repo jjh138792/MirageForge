@@ -805,7 +805,7 @@ fn main() {
                     "off".into()
                 };
 
-                let cpu_mode = sanitize_cpu_mode(get_opt(&args, "--cpu-mode", "auto"));
+                let cpu_mode = sanitize_cpu_mode(get_opt(&args, "--cpu-mode", "minimal"));
                 let gpu_mode = sanitize_gpu_mode(get_opt(&args, "--gpu-mode", "safe"));
                 let process_scope =
                     sanitize_process_scope(get_opt(&args, "--process-scope", "smart"));

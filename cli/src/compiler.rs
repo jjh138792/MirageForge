@@ -93,7 +93,7 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
     let cpu_mode = if route.cpu {
         sanitize_cpu_mode(&route.cpu_mode)
     } else {
-        "auto".into()
+        "minimal".into()
     };
     let process_scope = sanitize_process_scope(&route.process_scope);
     let process_rules = sanitize_process_rules(&route.process_rules);
@@ -441,7 +441,7 @@ mod tests {
             vfs: false,
             vfs_mode: "off".into(),
             cpu: false,
-            cpu_mode: "auto".into(),
+            cpu_mode: "minimal".into(),
             mem: false,
             vfs_nodes: false,
             probe: false,

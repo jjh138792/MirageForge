@@ -742,7 +742,7 @@ void companion_handler(int fd) {
     std::string gpu_mode = entries.count("META:GPU_MODE") ? entries.at("META:GPU_MODE")
                                                           : (gl_on ? "safe" : "off");
     std::string cpu_mode = entries.count("META:CPU_MODE") ? entries.at("META:CPU_MODE")
-                                                          : (cpu_on ? "auto" : "off");
+                                                          : (cpu_on ? "minimal" : "off");
     std::string vfs_mode = "off";
     if (entries.count("META:VFS_MODE")) {
         vfs_mode = entries.at("META:VFS_MODE");

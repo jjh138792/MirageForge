@@ -111,7 +111,7 @@ function getRouteSummaryBadges(pkg: string): string[] {
     tags.push(t('appsView.badgeProp', { mode: modeTxt }));
   }
   if (r.cpu) {
-    tags.push(r.cpuMode === 'minimal' ? t('appsView.badgeCpuMin') : 'CPU');
+    tags.push(r.cpuMode === 'auto' ? t('appsView.badgeCpuFull') : t('appsView.badgeCpuMin'));
   }
   if (r.gl) {
     tags.push(r.gpuMode === 'full' ? t('appsView.badgeGpuFull') : t('appsView.badgeGpuSafe'));
@@ -230,7 +230,7 @@ async function confirmBatchBindTemplate() {
             gl: false,
             gpuMode: 'safe',
             cpu: false,
-            cpuMode: 'auto',
+            cpuMode: 'minimal',
             mem: false,
             vfsMode: 'off',
             probe: false,
@@ -634,8 +634,8 @@ async function toggleSystemApps() {
                 <span>{{ t('appsView.fieldCpuMode') }}</span>
                 <select v-model="batchCpuMode" class="liquid-select">
                   <option value="keep">{{ t('appsView.optKeep') }}</option>
-                  <option value="auto">{{ t('appsView.optCpuAuto') }}</option>
                   <option value="minimal">{{ t('appsView.optCpuMinimal') }}</option>
+                  <option value="auto">{{ t('appsView.optCpuAuto') }}</option>
                 </select>
               </label>
 

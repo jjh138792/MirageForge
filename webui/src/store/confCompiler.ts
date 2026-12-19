@@ -142,7 +142,7 @@ export function normalizeAppRoute(raw: Partial<AppRoute> & { tplId: string }): A
 
   const vfs = anyFile && vfsMode !== 'off';
   const gpuMode = gl ? sanitizeGpuMode(raw.gpuMode) : 'safe';
-  const cpuMode = cpu ? sanitizeCpuMode(raw.cpuMode) : 'auto';
+  const cpuMode = cpu ? sanitizeCpuMode(raw.cpuMode) : 'minimal';
   const processScope = sanitizeProcessScope(raw.processScope);
   const processRules = sanitizeProcessRules(raw.processRules);
   const overrides = normalizeAppOverrides(raw.overrides);
@@ -230,7 +230,7 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
   const vfsActive = anyFile && vfsMode !== 'off';
   const mountNsActive = vfsActive && vfsMode === 'mount_ns';
   const gpuMode = route.gl ? route.gpuMode : 'safe';
-  const cpuMode = route.cpu ? route.cpuMode : 'auto';
+  const cpuMode = route.cpu ? route.cpuMode : 'minimal';
   const effectiveFps = sanitizeRefreshRate(route.refreshRate);
   const enableHdr = (route.build || route.gl) && route.hdrSpoof;
   const effectiveSdkSpoof = route.build && route.sdkSpoof;

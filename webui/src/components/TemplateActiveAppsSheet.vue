@@ -46,7 +46,7 @@ const boundApps = computed(() => {
         flags.push(t('appsView.badgeProp', { mode: modeTxt }));
       }
       if (route.cpu) {
-        flags.push(route.cpuMode === 'minimal' ? t('appsView.badgeCpuMin') : 'CPU');
+        flags.push(route.cpuMode === 'auto' ? t('appsView.badgeCpuFull') : t('appsView.badgeCpuMin'));
       }
       if (route.gl) {
         flags.push(route.gpuMode === 'full' ? t('appsView.badgeGpuFull') : t('appsView.badgeGpuSafe'));

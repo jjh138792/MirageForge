@@ -165,18 +165,18 @@ const cpuModeOptions = computed<
   Array<{ key: CpuSpoofMode; label: string; short: string; desc: string; tag: string }>
 >(() => [
   {
-    key: 'auto',
-    label: t('appDetail.cpuAutoLabel'),
-    short: t('appDetail.cpuAutoShort'),
-    desc: t('appDetail.cpuAutoDesc'),
-    tag: t('appDetail.cpuAutoTag'),
-  },
-  {
     key: 'minimal',
     label: t('appDetail.cpuMinimalLabel'),
     short: t('appDetail.cpuMinimalShort'),
     desc: t('appDetail.cpuMinimalDesc'),
     tag: t('appDetail.cpuMinimalTag'),
+  },
+  {
+    key: 'auto',
+    label: t('appDetail.cpuAutoLabel'),
+    short: t('appDetail.cpuAutoShort'),
+    desc: t('appDetail.cpuAutoDesc'),
+    tag: t('appDetail.cpuAutoTag'),
   },
 ]);
 
@@ -252,7 +252,7 @@ function vfsModeShortLabel(mode?: VfsSpoofMode): string {
 }
 
 function cpuModeShortLabel(mode?: CpuSpoofMode): string {
-  return mode === 'minimal' ? t('appDetail.cpuMinimalShort') : t('appDetail.cpuAutoShort');
+  return mode === 'auto' ? t('appDetail.cpuAutoShort') : t('appDetail.cpuMinimalShort');
 }
 
 function gpuModeShortLabel(mode?: GpuSpoofMode): string {
@@ -327,7 +327,7 @@ async function handleTemplateSelect(tplId: string) {
         gl: false,
         gpuMode: 'safe',
         cpu: false,
-        cpuMode: 'auto',
+        cpuMode: 'minimal',
         mem: false,
         vfsMode: 'off',
         probe: false,
@@ -358,7 +358,7 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       gl: false,
       gpuMode: 'safe',
       cpu: false,
-      cpuMode: 'auto',
+      cpuMode: 'minimal',
       mem: false,
       vfsMode: 'off',
       probe: false,
@@ -377,7 +377,7 @@ async function applyScenePreset(preset: 'stealth' | 'gaming' | 'full') {
       gl: true,
       gpuMode: 'safe',
       cpu: true,
-      cpuMode: 'auto',
+      cpuMode: 'minimal',
       mem: true,
       vfsMode: 'mount_ns',
       probe: false,

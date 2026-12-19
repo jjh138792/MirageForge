@@ -142,8 +142,8 @@ pub fn sanitize_vfs_mode(raw: &str) -> String {
 
 pub fn sanitize_cpu_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "minimal" | "l0" | "cpuinfo" => "minimal".into(),
-        _ => "auto".into(),
+        "auto" | "full" | "topo" => "auto".into(),
+        _ => "minimal".into(),
     }
 }
 
@@ -181,7 +181,7 @@ pub fn sanitize_process_rules(raw: &str) -> String {
 
 fn default_true() -> bool { true }
 fn default_gpu_mode_safe() -> String { "safe".into() }
-fn default_cpu_mode_auto() -> String { "auto".into() }
+fn default_cpu_mode_minimal() -> String { "minimal".into() }
 fn default_process_scope_smart() -> String { "smart".into() }
 fn default_one_u32() -> u32 { 1 }
 
@@ -473,7 +473,7 @@ impl From<AppRouteDe> for AppRoute {
             .cpu_mode
             .as_deref()
             .map(sanitize_cpu_mode)
-            .unwrap_or_else(default_cpu_mode_auto);
+            .unwrap_or_else(default_cpu_mode_minimal);
         let process_scope = raw
             .process_scope
             .as_deref()
@@ -531,7 +531,7 @@ impl AppRoute {
         }
         self.cpu_mode = sanitize_cpu_mode(&self.cpu_mode);
         if !self.cpu {
-            self.cpu_mode = "auto".into();
+            self.cpu_mode = "minimal".into();
         }
 
         self.vfs_mode = sanitize_vfs_mode(&self.vfs_mode);
@@ -673,7 +673,7 @@ impl From<AutoSpoofConfigDe> for AutoSpoofConfig {
                 .cpu_mode
                 .as_deref()
                 .map(sanitize_cpu_mode)
-                .unwrap_or_else(default_cpu_mode_auto),
+                .unwrap_or_else(default_cpu_mode_minimal),
             mem: raw.mem,
             vfs_mode,
             vfs_nodes: false,
@@ -703,7 +703,7 @@ impl Default for AutoSpoofConfig {
             gl: false,
             gpu_mode: "safe".into(),
             cpu: false,
-            cpu_mode: "auto".into(),
+            cpu_mode: "minimal".into(),
             mem: false,
             vfs_mode: "mount_ns".into(),
             vfs_nodes: false,
@@ -725,7 +725,7 @@ impl AutoSpoofConfig {
         }
         self.cpu_mode = sanitize_cpu_mode(&self.cpu_mode);
         if !self.cpu {
-            self.cpu_mode = "auto".into();
+            self.cpu_mode = "minimal".into();
         }
         self.vfs_mode = sanitize_vfs_mode(&self.vfs_mode);
         let any_file = self.cpu || self.mem || self.gl;

@@ -340,8 +340,8 @@ export function sanitizeVfsMode(raw: unknown): VfsSpoofMode {
 
 export function sanitizeCpuMode(raw: unknown): CpuSpoofMode {
   const s = String(raw || '').trim().toLowerCase();
-  if (s === 'minimal' || s === 'l0' || s === 'cpuinfo') return 'minimal';
-  return 'auto';
+  if (s === 'auto' || s === 'full' || s === 'topo') return 'auto';
+  return 'minimal';
 }
 
 export function sanitizeGpuMode(raw: unknown): GpuSpoofMode {
@@ -411,7 +411,7 @@ export function createDefaultAutoSpoof(): AutoSpoofConfig {
     gl: false,
     gpuMode: 'safe',
     cpu: false,
-    cpuMode: 'auto',
+    cpuMode: 'minimal',
     mem: false,
     vfsMode: 'mount_ns',
     vfsNodes: false,

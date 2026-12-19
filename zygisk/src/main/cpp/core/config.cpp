@@ -142,10 +142,10 @@ const char *cpu_mode_to_str(CpuSpoofMode m) noexcept {
 }
 
 CpuSpoofMode parse_cpu_mode(const std::string &s) noexcept {
-    if (s == "minimal" || s == "MINIMAL" || s == "l0" || s == "cpuinfo") {
-        return CpuSpoofMode::MINIMAL;
+    if (s == "auto" || s == "AUTO" || s == "full" || s == "topo") {
+        return CpuSpoofMode::AUTO;
     }
-    return CpuSpoofMode::AUTO;
+    return CpuSpoofMode::MINIMAL;
 }
 
 const char *gpu_mode_to_str(GpuSpoofMode m) noexcept {

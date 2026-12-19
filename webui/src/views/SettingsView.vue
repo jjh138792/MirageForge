@@ -120,8 +120,8 @@ const vfsModeOptions = computed<Array<{ key: VfsSpoofMode; label: string }>>(() 
 ]);
 
 const cpuModeOptions = computed<Array<{ key: CpuSpoofMode; label: string }>>(() => [
-  { key: 'auto', label: t('settingsView.cpuModeAuto') },
   { key: 'minimal', label: t('settingsView.cpuModeMinimal') },
+  { key: 'auto', label: t('settingsView.cpuModeAuto') },
 ]);
 
 const gpuModeOptions = computed<Array<{ key: GpuSpoofMode; label: string }>>(() => [

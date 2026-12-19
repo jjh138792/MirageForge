@@ -981,7 +981,7 @@ function normalizeAutoSpoofConfig(raw?: Partial<AutoSpoofConfig> | null): AutoSp
     gl,
     gpuMode: gl ? sanitizeGpuMode(raw.gpuMode || 'safe') : 'safe',
     cpu,
-    cpuMode: cpu ? sanitizeCpuMode(raw.cpuMode || 'auto') : 'auto',
+    cpuMode: cpu ? sanitizeCpuMode(raw.cpuMode || 'minimal') : 'minimal',
     mem,
     vfsMode,
     vfsNodes,
