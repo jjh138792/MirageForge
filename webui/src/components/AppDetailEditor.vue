@@ -24,6 +24,7 @@ import {
   RefreshCw,
 } from 'lucide-vue-next';
 import LeftToggleRow from './LeftToggleRow.vue';
+import LiquidSelect, { type LiquidSelectOption } from './LiquidSelect.vue';
 import { useI18n } from '../i18n';
 import { showToast, triggerHaptic, type InstalledAppInfo } from '../bridge/ksu-io';
 import {
@@ -108,6 +109,25 @@ const hasAnyFileEnabled = computed(() => hasAnyFileDomain(currentRoute.value));
 const hasOverrides = computed(() => !isAppOverridesEmpty(currentRoute.value?.overrides));
 
 const templateList = computed(() => Object.values(mirageStore.templates));
+
+const templateSelectOptions = computed<LiquidSelectOption[]>(() => [
+  {
+    value: '',
+    label: t('apps.nativeMode'),
+    muted: true,
+  },
+  ...templateList.value.map((tpl) => {
+    const metaParts: string[] = [];
+    if (tpl.MODEL) metaParts.push(tpl.MODEL);
+    if (tpl.RAM_GB > 0) metaParts.push(`${tpl.RAM_GB}GB`);
+    if (tpl.CPU_CORES > 0) metaParts.push(`${tpl.CPU_CORES}C`);
+    return {
+      value: tpl.id,
+      label: tpl.name || tpl.id,
+      sublabel: metaParts.length > 0 ? metaParts.join(' · ') : tpl.id,
+    };
+  }),
+]);
 
 const propModeOptions = computed<
   Array<{ key: PropSpoofMode; label: string; short: string; desc: string; tag: string }>
@@ -317,7 +337,6 @@ async function handleTemplateSelect(tplId: string) {
   }
 
   const existing = mirageStore.appRoutes[pkg];
-  // 新建应用极简安全默认：仅开启「系统属性与 Build」+ 全局默认属性引擎（纯 COW），文件引擎休眠
   const nextRoute: AppRoute = existing
     ? normalizeAppRoute({ ...existing, tplId })
     : normalizeAppRoute({
@@ -433,7 +452,6 @@ async function updateSwitch(
       if (!hasAnyPropDomain(prev)) {
         draft.propMode = settingsStore.defaultPropMode;
       }
-      // 首次开启 CPU / 内存时自动按全局默认点亮文件引擎；若用户曾手动切为「关闭」则保持尊重
       if (!hadCpuOrMem && !userDisabledVfs.value) {
         draft.vfsMode = settingsStore.defaultVfsMode;
       }
@@ -757,16 +775,11 @@ function formatRuntimeTime(ts: number): string {
               </button>
             </div>
 
-            <select
-              class="liquid-select tpl-select"
-              :value="selectedTplId"
-              @change="(e) => handleTemplateSelect((e.target as HTMLSelectElement).value)"
-            >
-              <option value="">{{ t('apps.nativeMode') }}</option>
-              <option v-for="tpl in templateList" :key="tpl.id" :value="tpl.id">
-                {{ tpl.name }}
-              </option>
-            </select>
+            <LiquidSelect
+              :model-value="selectedTplId"
+              :options="templateSelectOptions"
+              @update:model-value="handleTemplateSelect"
+            />
 
             <!-- 一键场景快捷预设 -->
             <div v-if="currentRoute" class="preset-bar">
@@ -856,7 +869,7 @@ function formatRuntimeTime(ts: number): string {
                 @update:model-value="(v) => updateSwitch('build', v)"
               />
 
-              <!-- 域 2：CPU 拓扑与频率（双击 / 长按切换 完整拓扑 / 仅 cpuinfo） -->
+              <!-- 域 2：CPU 拓扑与频率（双击 / 长按切换 仅 cpuinfo / 完整拓扑） -->
               <div
                 class="prop-engine-row"
                 :class="{ active: currentRoute.cpu }"
@@ -1539,12 +1552,6 @@ function formatRuntimeTime(ts: number): string {
   color: #f43f5e;
   background: rgba(244, 63, 94, 0.12);
   border: 1px solid rgba(244, 63, 94, 0.3);
-}
-
-.tpl-select {
-  font-weight: 700;
-  font-size: 13px;
-  padding: 10.5px 12px;
 }
 
 .preset-bar {

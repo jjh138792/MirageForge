@@ -63,6 +63,7 @@ import {
   type RefractionLevel,
   type VfsSpoofMode,
 } from '../store/mirageStore';
+import LiquidSelect, { type LiquidSelectOption } from '../components/LiquidSelect.vue';
 
 const emit = defineEmits<{
   (e: 'open-probe'): void;
@@ -81,6 +82,19 @@ const restoreBusy = ref(false);
 const backupFileInputRef = ref<HTMLInputElement | null>(null);
 
 const templateList = computed(() => Object.values(mirageStore.templates));
+const autoTplOptions = computed<LiquidSelectOption[]>(() =>
+  templateList.value.map((tpl) => {
+    const metaParts: string[] = [];
+    if (tpl.MODEL) metaParts.push(tpl.MODEL);
+    if (tpl.RAM_GB > 0) metaParts.push(`${tpl.RAM_GB}GB`);
+    if (tpl.CPU_CORES > 0) metaParts.push(`${tpl.CPU_CORES}C`);
+    return {
+      value: tpl.id,
+      label: tpl.name || tpl.id,
+      sublabel: metaParts.length > 0 ? metaParts.join(' · ') : tpl.id,
+    };
+  })
+);
 
 const accentSwatches: Array<{ key: AccentTheme; color: string }> = [
   { key: 'violet', color: '#8b5cf6' },
@@ -481,15 +495,11 @@ onMounted(() => {
       <template v-if="mirageStore.autoSpoof.enabled">
         <div class="setting-block">
           <div class="setting-label">{{ t('settings.autoSpoofTpl') }}</div>
-          <select
-            class="liquid-select"
-            :value="mirageStore.autoSpoof.tplId"
-            @change="(e) => patchAutoSpoof({ tplId: (e.target as HTMLSelectElement).value }, true)"
-          >
-            <option v-for="tpl in templateList" :key="tpl.id" :value="tpl.id">
-              {{ tpl.name || tpl.id }}
-            </option>
-          </select>
+          <LiquidSelect
+  :model-value="mirageStore.autoSpoof.tplId"
+  :options="autoTplOptions"
+  @update:model-value="(v) => patchAutoSpoof({ tplId: v }, true)"
+/>
         </div>
 
         <div class="setting-block">

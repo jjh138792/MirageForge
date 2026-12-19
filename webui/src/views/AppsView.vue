@@ -44,6 +44,7 @@ import {
   type RuntimeStatusEntry,
   type VfsSpoofMode,
 } from '../store/mirageStore';
+import LiquidSelect, { type LiquidSelectOption } from '../components/LiquidSelect.vue';
 
 const { t } = useI18n();
 const searchQuery = ref('');
@@ -74,6 +75,52 @@ const batchProcessScope = ref<'keep' | ProcessScope>('keep');
 
 const activeCount = computed(() => Object.keys(mirageStore.appRoutes).length);
 const templateList = computed(() => Object.values(mirageStore.templates));
+const batchTplOptions = computed<LiquidSelectOption[]>(() =>
+  templateList.value.map((tpl) => {
+    const metaParts: string[] = [];
+    if (tpl.MODEL) metaParts.push(tpl.MODEL);
+    if (tpl.RAM_GB > 0) metaParts.push(`${tpl.RAM_GB}GB`);
+    if (tpl.CPU_CORES > 0) metaParts.push(`${tpl.CPU_CORES}C`);
+    return {
+      value: tpl.id,
+      label: tpl.name || tpl.id,
+      sublabel: metaParts.length > 0 ? metaParts.join(' · ') : tpl.id,
+    };
+  })
+);
+
+const batchPropModeOptions = computed<LiquidSelectOption[]>(() => [
+  { value: 'keep', label: t('appsView.optKeep'), muted: true },
+  { value: 'cow', label: t('appsView.optPropCow') },
+  { value: 'mount_ns', label: t('appsView.optPropMountNs') },
+  { value: 'hook', label: t('appsView.optPropHook') },
+]);
+
+const batchVfsModeOptions = computed<LiquidSelectOption[]>(() => [
+  { value: 'keep', label: t('appsView.optKeep'), muted: true },
+  { value: 'mount_ns', label: t('appsView.optVfsMountNs') },
+  { value: 'plt', label: t('appsView.optVfsPlt') },
+  { value: 'off', label: t('appsView.optVfsOff') },
+]);
+
+const batchCpuModeOptions = computed<LiquidSelectOption[]>(() => [
+  { value: 'keep', label: t('appsView.optKeep'), muted: true },
+  { value: 'minimal', label: t('appsView.optCpuMinimal') },
+  { value: 'auto', label: t('appsView.optCpuAuto') },
+]);
+
+const batchGpuModeOptions = computed<LiquidSelectOption[]>(() => [
+  { value: 'keep', label: t('appsView.optKeep'), muted: true },
+  { value: 'safe', label: t('appsView.optGpuSafe') },
+  { value: 'full', label: t('appsView.optGpuFull') },
+]);
+
+const batchScopeOptions = computed<LiquidSelectOption[]>(() => [
+  { value: 'keep', label: t('appsView.optKeep'), muted: true },
+  { value: 'smart', label: t('appsView.optScopeSmart') },
+  { value: 'main_only', label: t('appsView.optScopeMain') },
+  { value: 'all', label: t('appsView.optScopeAll') },
+]);
 
 const filteredApps = computed(() => {
   const q = searchQuery.value.trim().toLowerCase();
@@ -574,11 +621,10 @@ async function toggleSystemApps() {
               </button>
             </div>
             <p class="dlg-sub">{{ t('appsView.batchBindModalDesc') }}</p>
-            <select v-model="batchTplId" class="liquid-select">
-              <option v-for="tpl in templateList" :key="tpl.id" :value="tpl.id">
-                {{ tpl.name || tpl.id }}
-              </option>
-            </select>
+            <LiquidSelect
+              v-model="batchTplId"
+              :options="batchTplOptions"
+            />
             <label class="dlg-check">
               <input v-model="batchRestartAfter" type="checkbox" />
               <span>{{ t('appsView.batchRestartCheck') }}</span>
@@ -609,55 +655,52 @@ async function toggleSystemApps() {
             </div>
             <p class="dlg-sub">{{ t('appsView.batchPolicyModalDesc') }}</p>
 
-            <div class="policy-grid">
-              <label class="policy-field">
-                <span>{{ t('appsView.fieldPropMode') }}</span>
-                <select v-model="batchPropMode" class="liquid-select">
-                  <option value="keep">{{ t('appsView.optKeep') }}</option>
-                  <option value="cow">{{ t('appsView.optPropCow') }}</option>
-                  <option value="mount_ns">{{ t('appsView.optPropMountNs') }}</option>
-                  <option value="hook">{{ t('appsView.optPropHook') }}</option>
-                </select>
-              </label>
+ <div class="policy-grid">
+  <div class="policy-field">
+    <span>{{ t('appsView.fieldPropMode') }}</span>
+    <LiquidSelect
+      :model-value="batchPropMode"
+      :options="batchPropModeOptions"
+      @update:model-value="(v) => (batchPropMode = v as 'keep' | PropSpoofMode)"
+    />
+  </div>
 
-              <label class="policy-field">
-                <span>{{ t('appsView.fieldVfsMode') }}</span>
-                <select v-model="batchVfsMode" class="liquid-select">
-                  <option value="keep">{{ t('appsView.optKeep') }}</option>
-                  <option value="mount_ns">{{ t('appsView.optVfsMountNs') }}</option>
-                  <option value="plt">{{ t('appsView.optVfsPlt') }}</option>
-                  <option value="off">{{ t('appsView.optVfsOff') }}</option>
-                </select>
-              </label>
+  <div class="policy-field">
+    <span>{{ t('appsView.fieldVfsMode') }}</span>
+    <LiquidSelect
+      :model-value="batchVfsMode"
+      :options="batchVfsModeOptions"
+      @update:model-value="(v) => (batchVfsMode = v as 'keep' | VfsSpoofMode)"
+    />
+  </div>
 
-              <label class="policy-field">
-                <span>{{ t('appsView.fieldCpuMode') }}</span>
-                <select v-model="batchCpuMode" class="liquid-select">
-                  <option value="keep">{{ t('appsView.optKeep') }}</option>
-                  <option value="minimal">{{ t('appsView.optCpuMinimal') }}</option>
-                  <option value="auto">{{ t('appsView.optCpuAuto') }}</option>
-                </select>
-              </label>
+  <div class="policy-field">
+    <span>{{ t('appsView.fieldCpuMode') }}</span>
+    <LiquidSelect
+      :model-value="batchCpuMode"
+      :options="batchCpuModeOptions"
+      @update:model-value="(v) => (batchCpuMode = v as 'keep' | CpuSpoofMode)"
+    />
+  </div>
 
-              <label class="policy-field">
-                <span>{{ t('appsView.fieldGpuMode') }}</span>
-                <select v-model="batchGpuMode" class="liquid-select">
-                  <option value="keep">{{ t('appsView.optKeep') }}</option>
-                  <option value="safe">{{ t('appsView.optGpuSafe') }}</option>
-                  <option value="full">{{ t('appsView.optGpuFull') }}</option>
-                </select>
-              </label>
+  <div class="policy-field">
+    <span>{{ t('appsView.fieldGpuMode') }}</span>
+    <LiquidSelect
+      :model-value="batchGpuMode"
+      :options="batchGpuModeOptions"
+      @update:model-value="(v) => (batchGpuMode = v as 'keep' | GpuSpoofMode)"
+    />
+  </div>
 
-              <label class="policy-field">
-                <span>{{ t('appsView.fieldProcessScope') }}</span>
-                <select v-model="batchProcessScope" class="liquid-select">
-                  <option value="keep">{{ t('appsView.optKeep') }}</option>
-                  <option value="smart">{{ t('appsView.optScopeSmart') }}</option>
-                  <option value="main_only">{{ t('appsView.optScopeMain') }}</option>
-                  <option value="all">{{ t('appsView.optScopeAll') }}</option>
-                </select>
-              </label>
-            </div>
+  <div class="policy-field">
+    <span>{{ t('appsView.fieldProcessScope') }}</span>
+    <LiquidSelect
+      :model-value="batchProcessScope"
+      :options="batchScopeOptions"
+      @update:model-value="(v) => (batchProcessScope = v as 'keep' | ProcessScope)"
+    />
+  </div>
+</div>
 
             <label class="dlg-check">
               <input v-model="batchRestartAfter" type="checkbox" />
