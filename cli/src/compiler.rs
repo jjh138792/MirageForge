@@ -205,7 +205,7 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
     }
 
     // 4. 预先收集用户显式自定义属性键：
-    //    凡用户显式编写的键均升级为可尾插，跳过下方自动展开的 PROP_PATCH: 重复输出
+    //    凡用户显式编写的键均升级为可尾插，跳过下方自动展开的重复输出
     let mut explicit_custom_keys: BTreeSet<String> = BTreeSet::new();
     let mut explicit_custom_lines: Vec<String> = Vec::new();
     if route.build {
@@ -238,7 +238,7 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         }
     };
 
-    // 4A. 系统属性与 Build 独占段（保留 BOARD / HARDWARE，绝不泄漏 CPU SoC 或内存 DDR 键）
+    // 4A. 系统属性与 Build 独占段（保留 BOARD / HARDWARE / CHARACTERISTICS，绝不泄漏 CPU SoC 或内存 DDR 键）
     if route.build {
         push_kv(&mut lines, "BUILD:MODEL", &tpl.model);
         push_kv(&mut lines, "BUILD:BRAND", &tpl.brand);
@@ -339,6 +339,7 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         push_prop(&mut lines, "ro.boot.hardware", &tpl.hardware, true);
         push_prop(&mut lines, "ro.bootloader", &tpl.bootloader, false);
         push_prop(&mut lines, "ro.boot.bootloader", &tpl.bootloader, true);
+        push_prop(&mut lines, "ro.build.characteristics", &tpl.characteristics, false);
         push_prop(&mut lines, "ro.build.host", &tpl.build_host, false);
         push_prop(&mut lines, "ro.build.user", &tpl.build_user, false);
         push_prop(&mut lines, "ro.build.version.security_patch", &tpl.security_patch, false);
@@ -413,6 +414,7 @@ mod tests {
             product: "haotian".into(),
             board: "sun".into(),
             hardware: "qcom".into(),
+            characteristics: "tablet".into(),
             soc_manufacturer: "Qualcomm".into(),
             soc_model: "SM8750-AB".into(),
             cpu_hardware: "Qualcomm Technologies, Inc SM8750".into(),
@@ -468,6 +470,7 @@ mod tests {
         assert!(conf.contains("ro.product.model=2410DPN6CC\n"));
         assert!(conf.contains("ro.product.board=sun\n"));
         assert!(conf.contains("ro.hardware=qcom\n"));
+        assert!(conf.contains("ro.build.characteristics=tablet\n"));
         // 分区变体自动标为 PROP_PATCH:
         assert!(conf.contains("PROP_PATCH:ro.product.vendor.model=2410DPN6CC\n"));
         // 用户显式在 CUSTOM_PROPS 写的键自动升级为可尾插且不重复输出 PROP_PATCH:
@@ -501,6 +504,7 @@ mod tests {
         assert!(conf_off.contains("META:VFS_MODE=off\n"));
         assert!(conf_off.contains("BUILD:SOC_MODEL=SM8750-AB\n"));
         assert!(conf_off.contains("ro.soc.model=SM8750-AB\n"));
+        assert!(!conf_off.contains("ro.build.characteristics="));
         assert!(!conf_off.contains("VFS:CPU_CORES="));
         assert!(!conf_off.contains("ro.product.model="));
 

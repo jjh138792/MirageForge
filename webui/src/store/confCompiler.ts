@@ -61,6 +61,7 @@ export function normalizeTemplateFields(raw: Partial<DeviceTemplate>): DeviceTem
     BOARD: cleanStr(raw.BOARD),
     HARDWARE: cleanStr(raw.HARDWARE),
     BOOTLOADER: cleanStr(raw.BOOTLOADER),
+    CHARACTERISTICS: cleanStr(raw.CHARACTERISTICS),
     SOC_MANUFACTURER: cleanStr(raw.SOC_MANUFACTURER),
     SOC_MODEL: cleanStr(raw.SOC_MODEL),
     SUPPORTED_ABIS: cleanStr(raw.SUPPORTED_ABIS),
@@ -410,6 +411,7 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
     pushProp('ro.boot.hardware', tpl.HARDWARE, true);
     pushProp('ro.bootloader', tpl.BOOTLOADER, false);
     pushProp('ro.boot.bootloader', tpl.BOOTLOADER, true);
+    pushProp('ro.build.characteristics', tpl.CHARACTERISTICS, false);
     pushProp('ro.build.host', tpl.BUILD_HOST, false);
     pushProp('ro.build.user', tpl.BUILD_USER, false);
     pushProp('ro.build.version.security_patch', tpl.SECURITY_PATCH, false);

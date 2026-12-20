@@ -48,6 +48,7 @@ export interface DeviceTemplate {
   BOARD: string;
   HARDWARE: string;
   BOOTLOADER: string;
+  CHARACTERISTICS: string;
   SOC_MANUFACTURER: string;
   SOC_MODEL: string;
   SUPPORTED_ABIS: string;

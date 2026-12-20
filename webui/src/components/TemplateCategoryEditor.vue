@@ -71,6 +71,19 @@ const boundAppCount = computed(() => {
   return Object.values(mirageStore.appRoutes).filter((r) => r.tplId === form.value!.id).length;
 });
 
+const characteristicPresets = computed(() => [
+  { val: '', label: t('tplEditor.charPresetNative') },
+  { val: 'default', label: t('tplEditor.charPresetPhone') },
+  { val: 'tablet', label: t('tplEditor.charPresetTablet') },
+  { val: 'tablet,nosdcard', label: t('tplEditor.charPresetTabletNoSd') },
+]);
+
+function applyCharacteristicsPreset(val: string) {
+  if (!form.value) return;
+  triggerHaptic('light');
+  form.value.CHARACTERISTICS = val;
+}
+
 function hasOpenClConfigured(f: DeviceTemplate): boolean {
   return Boolean(
     f.OCL_DEVICE_NAME ||
@@ -95,6 +108,7 @@ const categoryCards = computed(() => {
   const sysParts = [
     f.BRAND,
     f.MODEL,
+    f.CHARACTERISTICS,
     f.RELEASE ? `Android ${f.RELEASE}${f.SDK_INT ? ` (SDK ${f.SDK_INT})` : ''}` : '',
   ].filter(Boolean);
 
@@ -517,6 +531,31 @@ async function handleSaveTemplate() {
                     <span>BOOTLOADER</span>
                     <input v-model="form.BOOTLOADER" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
+
+                  <!-- 设备形态 CHARACTERISTICS (一级字段 + 快捷芯片) -->
+                  <div class="char-field span-2">
+                    <label>
+                      <span>{{ t('tplEditor.lblCharacteristics') }}</span>
+                      <input
+                        v-model="form.CHARACTERISTICS"
+                        class="liquid-input"
+                        :placeholder="t('tplEditor.phCharacteristics')"
+                      />
+                    </label>
+                    <div class="char-presets">
+                      <button
+                        v-for="item in characteristicPresets"
+                        :key="item.val || '_native'"
+                        type="button"
+                        class="char-chip tactile-press"
+                        :class="{ active: (form.CHARACTERISTICS || '').trim() === item.val }"
+                        @click="applyCharacteristicsPreset(item.val)"
+                      >
+                        {{ item.label }}
+                      </button>
+                    </div>
+                  </div>
+
                   <label>
                     <span>{{ t('tplEditor.lblBuildId') }}</span>
                     <input v-model="form.BUILD_ID" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
@@ -1065,6 +1104,35 @@ async function handleSaveTemplate() {
   font-size: 11px;
   color: var(--text-muted);
   line-height: 1.45;
+}
+
+.char-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.char-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.char-chip {
+  padding: 4.5px 9px;
+  border-radius: 9px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: var(--subcard-bg);
+  border: 1px solid var(--glass-border);
+}
+
+.char-chip.active {
+  color: #fff;
+  background: linear-gradient(135deg, var(--accent-primary), var(--accent-secondary));
+  border-color: rgba(255, 255, 255, 0.26);
 }
 
 .sub-section-row {
