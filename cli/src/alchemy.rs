@@ -86,6 +86,11 @@ pub fn parse_build_prop(raw_text: &str, custom_id: Option<&str>) -> Option<Devic
     let board = pick(&["ro.product.board", "ro.board.platform"]);
     let hardware = pick(&["ro.hardware", "ro.boot.hardware"]);
     let bootloader = pick(&["ro.bootloader", "ro.boot.bootloader"]);
+    let characteristics = pick(&[
+        "ro.build.characteristics",
+        "ro.product.build.characteristics",
+        "ro.system.build.characteristics",
+    ]);
     let soc_manufacturer = pick(&["ro.soc.manufacturer"]);
     let soc_model = pick(&["ro.soc.model", "ro.mediatek.platform", "ro.chipname"]);
     let supported_abis = pick(&["ro.product.cpu.abilist", "ro.system.product.cpu.abilist"]);
@@ -227,6 +232,7 @@ pub fn parse_build_prop(raw_text: &str, custom_id: Option<&str>) -> Option<Devic
         board,
         hardware,
         bootloader,
+        characteristics,
         soc_manufacturer,
         soc_model,
         supported_abis,

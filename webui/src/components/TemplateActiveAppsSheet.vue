@@ -6,7 +6,7 @@ MirageForge: https://github.com/jjh138792/MirageForge
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { X, Zap, Trash2, Layers, ShieldCheck, ExternalLink } from 'lucide-vue-next';
+import { X, Zap, Trash2, Layers, ShieldCheck, ExternalLink, AlertTriangle } from 'lucide-vue-next';
 import { useI18n } from '../i18n';
 import { triggerHaptic, showToast } from '../bridge/ksu-io';
 import {
@@ -35,11 +35,13 @@ const boundApps = computed(() => {
   const appInfoMap = new Map(
     mirageStore.installedApps.map((a) => [a.packageName, a])
   );
+  const hasAppList = mirageStore.installedApps.length > 0;
 
   return Object.entries(mirageStore.appRoutes)
     .filter(([, route]) => route.tplId === tplId)
     .map(([pkg, route]) => {
       const info = appInfoMap.get(pkg);
+      const installed = info ? info.installed !== false : !hasAppList;
       const flags: string[] = [];
       if (hasAnyPropDomain(route)) {
         const modeTxt = route.propMode === 'mount_ns' ? 'MountNS' : route.propMode === 'cow' ? 'COW' : 'Hook';
@@ -62,9 +64,14 @@ const boundApps = computed(() => {
       return {
         pkg,
         label: info?.appLabel || pkg,
-        iconUrl: info?.iconUrl || `ksu://icon/${pkg}`,
+        iconUrl: installed ? info?.iconUrl || `ksu://icon/${pkg}` : '',
+        installed,
         flags,
       };
+    })
+    .sort((a, b) => {
+      if (a.installed !== b.installed) return a.installed ? -1 : 1;
+      return a.label.localeCompare(b.label);
     });
 });
 
@@ -103,15 +110,30 @@ async function unbindApp(pkg: string, label: string) {
           </div>
 
           <div v-else class="bound-list">
-            <div v-for="item in boundApps" :key="item.pkg" class="bound-row">
+            <div
+              v-for="item in boundApps"
+              :key="item.pkg"
+              class="bound-row"
+              :class="{ uninstalled: !item.installed }"
+            >
               <img
+                v-if="item.iconUrl && item.installed"
                 :src="item.iconUrl"
                 class="app-ico"
                 onerror="this.style.display='none'"
                 alt=""
               />
+              <div v-else class="app-ico-fallback">
+                {{ (item.label || item.pkg).slice(0, 1).toUpperCase() }}
+              </div>
               <div class="app-meta">
-                <div class="app-name">{{ item.label }}</div>
+                <div class="app-name-row">
+                  <div class="app-name">{{ item.label }}</div>
+                  <span v-if="!item.installed" class="uninstalled-pill">
+                    <AlertTriangle :size="10" />
+                    <span>{{ t('tplActive.uninstalledBadge') }}</span>
+                  </span>
+                </div>
                 <div class="app-pkg">{{ item.pkg }}</div>
                 <div class="flag-chips">
                   <span v-for="f in item.flags" :key="f" class="flag-chip">{{ f }}</span>
@@ -119,6 +141,7 @@ async function unbindApp(pkg: string, label: string) {
               </div>
               <div class="row-actions">
                 <button
+                  v-if="item.installed"
                   class="mini-btn tactile-press"
                   :title="t('apps.restartBtn')"
                   @click="forceStopApp(item.pkg, item.label)"
@@ -244,6 +267,12 @@ async function unbindApp(pkg: string, label: string) {
   border: 1px solid var(--glass-border);
 }
 
+.bound-row.uninstalled {
+  opacity: 0.8;
+  border-style: dashed;
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
 .app-ico {
   width: 38px;
   height: 38px;
@@ -252,8 +281,30 @@ async function unbindApp(pkg: string, label: string) {
   flex-shrink: 0;
 }
 
+.app-ico-fallback {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.16);
+  border: 1px solid var(--glass-border);
+  color: var(--text-muted);
+  font-size: 14px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
 .app-meta {
   flex: 1;
+  min-width: 0;
+}
+
+.app-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -263,6 +314,21 @@ async function unbindApp(pkg: string, label: string) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.uninstalled-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1.5px 6px;
+  border-radius: 6px;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.36);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .app-pkg {

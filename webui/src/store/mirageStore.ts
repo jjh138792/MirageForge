@@ -192,6 +192,7 @@ export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
     BOARD: 'pineapple',
     HARDWARE: 'qcom',
     BOOTLOADER: 'unknown',
+    CHARACTERISTICS: 'tablet',
     SOC_MANUFACTURER: 'Qualcomm',
     SOC_MODEL: 'SM8650-AB',
     SUPPORTED_ABIS: 'arm64-v8a,armeabi-v7a,armeabi',
@@ -227,7 +228,7 @@ export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
     SOC_MACHINE: 'SM8650',
     KERNEL_RELEASE: '6.1.68-android14-11-y700',
     KERNEL_VERSION: '#1 SMP PREEMPT Wed Nov 20 16:00:00 CST 2024',
-    CUSTOM_PROPS: 'ro.build.characteristics=tablet\nro.product.marketname=\u62ef\u6551\u8005 Y700',
+    CUSTOM_PROPS: 'ro.product.marketname=\u62ef\u6551\u8005 Y700',
   }),
 ];
 
@@ -1199,6 +1200,7 @@ export async function reloadAppList() {
     const aConf = Boolean(mirageStore.appRoutes[a.packageName]);
     const bConf = Boolean(mirageStore.appRoutes[b.packageName]);
     if (aConf !== bConf) return aConf ? -1 : 1;
+    if (aConf && bConf && a.installed !== b.installed) return a.installed ? -1 : 1;
     return a.appLabel.localeCompare(b.appLabel, currentLocale.value);
   });
   mirageStore.loading = false;

@@ -22,6 +22,7 @@ import {
   X,
   Activity,
   RefreshCw,
+  AlertTriangle,
 } from 'lucide-vue-next';
 import LeftToggleRow from './LeftToggleRow.vue';
 import LiquidSelect, { type LiquidSelectOption } from './LiquidSelect.vue';
@@ -88,13 +89,15 @@ let gpuPressTriggered = false;
 let gpuStartX = 0;
 let gpuStartY = 0;
 
+const isUninstalled = computed(() => Boolean(props.app && props.app.installed === false));
+
 const currentRoute = computed<AppRoute | null>(() => {
   if (!props.app) return null;
   return mirageStore.appRoutes[props.app.packageName] || null;
 });
 
 const currentRuntime = computed(() => {
-  if (!props.app) return null;
+  if (!props.app || isUninstalled.value) return null;
   return mirageStore.runtimeStatus[props.app.packageName] || null;
 });
 
@@ -306,7 +309,7 @@ watch(
     showGpuModeModal.value = false;
     userDisabledVfs.value = Boolean(r && (r.cpu || r.mem) && r.vfsMode === 'off');
     syncDrafts();
-    if (props.app) {
+    if (props.app && props.app.installed !== false) {
       refreshRuntimeStatus();
     }
   },
@@ -729,11 +732,12 @@ function formatRuntimeTime(ts: number): string {
           </button>
 
           <div class="app-identity">
-            <div class="topbar-icon-shell">
+            <div class="topbar-icon-shell" :class="{ muted: isUninstalled }">
               <span class="topbar-icon-fallback">
                 {{ (app.appLabel || app.packageName).slice(0, 1).toUpperCase() }}
               </span>
               <img
+                v-if="app.iconUrl && !isUninstalled"
                 :src="app.iconUrl"
                 class="topbar-icon"
                 onerror="this.style.display='none'"
@@ -747,6 +751,7 @@ function formatRuntimeTime(ts: number): string {
           </div>
 
           <button
+            v-if="!isUninstalled"
             class="restart-pill tactile-press"
             :title="t('apps.restartBtn')"
             @click="forceStopApp(app.packageName, app.appLabel)"
@@ -754,10 +759,20 @@ function formatRuntimeTime(ts: number): string {
             <Zap :size="14" />
             <span>{{ t('appDetail.restartShort') }}</span>
           </button>
+          <span v-else-if="currentRoute" class="uninstalled-top-pill">
+            <AlertTriangle :size="12" />
+            <span>{{ t('appDetail.uninstalledBadge') }}</span>
+          </span>
         </header>
 
         <!-- 2. 主滚动区 -->
         <div class="editor-scroll">
+          <!-- 已配置未安装状态提示条 -->
+          <div v-if="isUninstalled && currentRoute" class="uninstalled-banner liquid-glass">
+            <AlertTriangle :size="16" class="uninstalled-banner-ico" />
+            <span>{{ t('appDetail.uninstalledNotice') }}</span>
+          </div>
+
           <!-- 选择伪装模板 + 场景预设 -->
           <div class="section-card liquid-glass" v-touch-glass>
             <div class="sec-head">
@@ -1437,10 +1452,19 @@ function formatRuntimeTime(ts: number): string {
   justify-content: center;
 }
 
+.topbar-icon-shell.muted {
+  background: rgba(148, 163, 184, 0.16);
+  filter: grayscale(1);
+}
+
 .topbar-icon-fallback {
   font-size: 13px;
   font-weight: 800;
   color: var(--accent-primary);
+}
+
+.topbar-icon-shell.muted .topbar-icon-fallback {
+  color: var(--text-muted);
 }
 
 .topbar-icon {
@@ -1486,6 +1510,21 @@ function formatRuntimeTime(ts: number): string {
   flex-shrink: 0;
 }
 
+.uninstalled-top-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5.5px 9px;
+  border-radius: 11px;
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .editor-scroll {
   flex: 1 1 0%;
   min-height: 0;
@@ -1497,6 +1536,26 @@ function formatRuntimeTime(ts: number): string {
   flex-direction: column;
   gap: 12px;
   padding-bottom: calc(var(--inset-bottom) + 28px);
+}
+
+.uninstalled-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 13px;
+  border-radius: 16px;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.48;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.uninstalled-banner-ico {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .section-card {
@@ -1687,7 +1746,6 @@ function formatRuntimeTime(ts: number): string {
   gap: 9px;
 }
 
-/* 定制模式行（CPU & GPU 共用：左开关 + 右模式徽章 + 双击/长按） */
 .prop-engine-row {
   display: flex;
   align-items: center;
@@ -1790,7 +1848,6 @@ function formatRuntimeTime(ts: number): string {
   line-height: 1.45;
 }
 
-/* 2 槽位公共底层引擎条 */
 .engine-deck-wrap {
   margin-top: 3px;
   padding-top: 11px;
@@ -2060,7 +2117,6 @@ function formatRuntimeTime(ts: number): string {
   border: 1px solid rgba(255, 255, 255, 0.24);
 }
 
-/* 引擎模式选择弹层 */
 .mode-sheet-backdrop {
   position: fixed;
   inset: 0;

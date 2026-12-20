@@ -210,6 +210,8 @@ pub struct DeviceTemplate {
     pub hardware: String,
     #[serde(rename = "BOOTLOADER", default)]
     pub bootloader: String,
+    #[serde(rename = "CHARACTERISTICS", default)]
+    pub characteristics: String,
     #[serde(rename = "SOC_MANUFACTURER", default)]
     pub soc_manufacturer: String,
     #[serde(rename = "SOC_MODEL", default)]

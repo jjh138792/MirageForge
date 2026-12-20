@@ -20,6 +20,7 @@ import {
   Zap,
   Trash2,
   X,
+  AlertTriangle,
 } from 'lucide-vue-next';
 import AppDetailEditor from '../components/AppDetailEditor.vue';
 import RedTeamAuditModal from '../components/RedTeamAuditModal.vue';
@@ -370,8 +371,16 @@ async function handleBatchRestart() {
     showToast(t('appsView.toastSelectAppFirst'));
     return;
   }
+  const installedMap = new Map(
+    mirageStore.installedApps.map((a) => [a.packageName, a.installed !== false])
+  );
+  const restartable = selectedPkgs.value.filter((pkg) => installedMap.get(pkg) !== false);
+  if (restartable.length === 0) {
+    showToast(t('appsView.toastBatchNoInstalledToRestart'));
+    return;
+  }
   batchBusy.value = true;
-  await batchRestartAppsViaCli(selectedPkgs.value);
+  await batchRestartAppsViaCli(restartable);
   batchBusy.value = false;
 }
 
@@ -483,6 +492,7 @@ async function toggleSystemApps() {
         class="app-strip liquid-glass tactile-press"
         :class="{
           spoofed: Boolean(mirageStore.appRoutes[app.packageName]),
+          uninstalled: Boolean(mirageStore.appRoutes[app.packageName]) && app.installed === false,
           selected: batchMode && Boolean(batchSelection[app.packageName]),
         }"
         v-touch-glass
@@ -496,9 +506,10 @@ async function toggleSystemApps() {
           <Check v-if="batchSelection[app.packageName]" :size="13" />
         </div>
 
-        <div class="icon-shell">
+        <div class="icon-shell" :class="{ muted: app.installed === false }">
           <span class="icon-fallback">{{ (app.appLabel || app.packageName).slice(0, 1).toUpperCase() }}</span>
           <img
+            v-if="app.iconUrl && app.installed !== false"
             :src="app.iconUrl"
             class="app-icon-img"
             loading="lazy"
@@ -510,7 +521,14 @@ async function toggleSystemApps() {
         <div class="strip-body">
           <div class="strip-top">
             <span class="app-name">{{ app.appLabel }}</span>
-            <span v-if="app.versionName" class="app-ver">v{{ app.versionName }}</span>
+            <span
+              v-if="mirageStore.appRoutes[app.packageName] && app.installed === false"
+              class="uninstalled-pill"
+            >
+              <AlertTriangle :size="10.5" />
+              <span>{{ t('appsView.uninstalledBadge') }}</span>
+            </span>
+            <span v-else-if="app.versionName" class="app-ver">v{{ app.versionName }}</span>
           </div>
 
           <div class="app-pkg">{{ app.packageName }}</div>
@@ -531,7 +549,10 @@ async function toggleSystemApps() {
                 </span>
               </div>
 
-              <div v-if="getRuntimeSummary(app.packageName)" class="runtime-strip">
+              <div
+                v-if="app.installed !== false && getRuntimeSummary(app.packageName)"
+                class="runtime-strip"
+              >
                 <span
                   class="rt-badge"
                   :class="{ warn: getRuntimeSummary(app.packageName)?.degraded }"
@@ -553,7 +574,7 @@ async function toggleSystemApps() {
 
         <div v-if="!batchMode" class="strip-right-actions">
           <button
-            v-if="mirageStore.appRoutes[app.packageName]"
+            v-if="mirageStore.appRoutes[app.packageName] && app.installed !== false"
             class="mini-audit-btn tactile-press"
             :title="t('appsView.auditBtnTitle')"
             @click.stop="openAuditForPkg(app.packageName)"
@@ -655,52 +676,52 @@ async function toggleSystemApps() {
             </div>
             <p class="dlg-sub">{{ t('appsView.batchPolicyModalDesc') }}</p>
 
- <div class="policy-grid">
-  <div class="policy-field">
-    <span>{{ t('appsView.fieldPropMode') }}</span>
-    <LiquidSelect
-      :model-value="batchPropMode"
-      :options="batchPropModeOptions"
-      @update:model-value="(v) => (batchPropMode = v as 'keep' | PropSpoofMode)"
-    />
-  </div>
+            <div class="policy-grid">
+              <div class="policy-field">
+                <span>{{ t('appsView.fieldPropMode') }}</span>
+                <LiquidSelect
+                  :model-value="batchPropMode"
+                  :options="batchPropModeOptions"
+                  @update:model-value="(v) => (batchPropMode = v as 'keep' | PropSpoofMode)"
+                />
+              </div>
 
-  <div class="policy-field">
-    <span>{{ t('appsView.fieldVfsMode') }}</span>
-    <LiquidSelect
-      :model-value="batchVfsMode"
-      :options="batchVfsModeOptions"
-      @update:model-value="(v) => (batchVfsMode = v as 'keep' | VfsSpoofMode)"
-    />
-  </div>
+              <div class="policy-field">
+                <span>{{ t('appsView.fieldVfsMode') }}</span>
+                <LiquidSelect
+                  :model-value="batchVfsMode"
+                  :options="batchVfsModeOptions"
+                  @update:model-value="(v) => (batchVfsMode = v as 'keep' | VfsSpoofMode)"
+                />
+              </div>
 
-  <div class="policy-field">
-    <span>{{ t('appsView.fieldCpuMode') }}</span>
-    <LiquidSelect
-      :model-value="batchCpuMode"
-      :options="batchCpuModeOptions"
-      @update:model-value="(v) => (batchCpuMode = v as 'keep' | CpuSpoofMode)"
-    />
-  </div>
+              <div class="policy-field">
+                <span>{{ t('appsView.fieldCpuMode') }}</span>
+                <LiquidSelect
+                  :model-value="batchCpuMode"
+                  :options="batchCpuModeOptions"
+                  @update:model-value="(v) => (batchCpuMode = v as 'keep' | CpuSpoofMode)"
+                />
+              </div>
 
-  <div class="policy-field">
-    <span>{{ t('appsView.fieldGpuMode') }}</span>
-    <LiquidSelect
-      :model-value="batchGpuMode"
-      :options="batchGpuModeOptions"
-      @update:model-value="(v) => (batchGpuMode = v as 'keep' | GpuSpoofMode)"
-    />
-  </div>
+              <div class="policy-field">
+                <span>{{ t('appsView.fieldGpuMode') }}</span>
+                <LiquidSelect
+                  :model-value="batchGpuMode"
+                  :options="batchGpuModeOptions"
+                  @update:model-value="(v) => (batchGpuMode = v as 'keep' | GpuSpoofMode)"
+                />
+              </div>
 
-  <div class="policy-field">
-    <span>{{ t('appsView.fieldProcessScope') }}</span>
-    <LiquidSelect
-      :model-value="batchProcessScope"
-      :options="batchScopeOptions"
-      @update:model-value="(v) => (batchProcessScope = v as 'keep' | ProcessScope)"
-    />
-  </div>
-</div>
+              <div class="policy-field">
+                <span>{{ t('appsView.fieldProcessScope') }}</span>
+                <LiquidSelect
+                  :model-value="batchProcessScope"
+                  :options="batchScopeOptions"
+                  @update:model-value="(v) => (batchProcessScope = v as 'keep' | ProcessScope)"
+                />
+              </div>
+            </div>
 
             <label class="dlg-check">
               <input v-model="batchRestartAfter" type="checkbox" />
@@ -874,6 +895,12 @@ async function toggleSystemApps() {
   border-color: rgba(var(--accent-primary-rgb), 0.4);
 }
 
+.app-strip.uninstalled {
+  opacity: 0.78;
+  border-style: dashed;
+  border-color: rgba(245, 158, 11, 0.44);
+}
+
 .app-strip.selected {
   border-color: var(--accent-secondary);
   background: rgba(var(--accent-secondary-rgb), 0.12);
@@ -915,10 +942,18 @@ async function toggleSystemApps() {
   justify-content: center;
 }
 
+.icon-shell.muted {
+  background: rgba(148, 163, 184, 0.16);
+}
+
 .icon-fallback {
   font-size: 16px;
   font-weight: 800;
   color: var(--accent-primary);
+}
+
+.icon-shell.muted .icon-fallback {
+  color: var(--text-muted);
 }
 
 .app-icon-img {
@@ -939,7 +974,7 @@ async function toggleSystemApps() {
 
 .strip-top {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
 }
 
@@ -954,6 +989,21 @@ async function toggleSystemApps() {
 .app-ver {
   font-size: 10.5px;
   color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.uninstalled-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1.5px 7px;
+  border-radius: 7px;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.15);
+  border: 1px solid rgba(245, 158, 11, 0.38);
+  white-space: nowrap;
   flex-shrink: 0;
 }
 

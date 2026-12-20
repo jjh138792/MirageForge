@@ -56,6 +56,20 @@ fn read_stdin_all() -> String {
     buf
 }
 
+// 零 fork 读取系统全部已安装包（含系统应用与用户应用），用于识别「已配置未安装」路由
+fn collect_all_installed_packages() -> HashSet<String> {
+    let mut pkgs = HashSet::new();
+    let raw = read_file_str("/data/system/packages.list");
+    for line in raw.lines() {
+        if let Some(pkg) = line.split_whitespace().next() {
+            if is_safe_token(pkg) {
+                pkgs.insert(pkg.to_string());
+            }
+        }
+    }
+    pkgs
+}
+
 fn load_flight_logs_fallback(pkg: &str, sid: &str, limit: usize) -> Vec<FlightLogEvent> {
     let raw = read_file_str(FLIGHT_LOG_FILE);
     let mut rows = Vec::new();
@@ -432,12 +446,23 @@ fn main() {
             let buffered_logs = ping.as_ref().map(|p| p.buffered_logs).unwrap_or(0);
             let runtime_map = StoreEngine::load_runtime_status();
             let (db_ver, db_size) = db::db_schema_and_size();
+            let installed_pkgs = collect_all_installed_packages();
+            let uninstalled_apps = if installed_pkgs.is_empty() {
+                0
+            } else {
+                store
+                    .routes
+                    .keys()
+                    .filter(|pkg| !installed_pkgs.contains(pkg.as_str()))
+                    .count()
+            };
             if json_mode {
                 println!(
-                    "{{\"ok\":true,\"version\":\"{}\",\"versionCode\":{},\"activeApps\":{},\"templateCount\":{},\"autoSpoofEnabled\":{},\"watcherRunning\":{},\"watcherPid\":{},\"daemonRunning\":{},\"daemonPid\":{},\"ipcReady\":{},\"bufferedLogs\":{},\"runtimeStatusCount\":{},\"dbSchemaVersion\":{},\"dbSizeBytes\":{}}}",
+                    "{{\"ok\":true,\"version\":\"{}\",\"versionCode\":{},\"activeApps\":{},\"uninstalledApps\":{},\"templateCount\":{},\"autoSpoofEnabled\":{},\"watcherRunning\":{},\"watcherPid\":{},\"daemonRunning\":{},\"daemonPid\":{},\"ipcReady\":{},\"bufferedLogs\":{},\"runtimeStatusCount\":{},\"dbSchemaVersion\":{},\"dbSizeBytes\":{}}}",
                     store.meta.version,
                     store.meta.version_code,
                     store.routes.len(),
+                    uninstalled_apps,
                     store.templates.len(),
                     store.auto_spoof.enabled,
                     daemon_pid.is_some(),
@@ -460,7 +485,15 @@ fn main() {
                     (db_size + 1023) / 1024
                 );
                 println!("- 已储备全息模板数: {} 套", store.templates.len());
-                println!("- 当前生效分流应用: {} 款", store.routes.len());
+                if uninstalled_apps > 0 {
+                    println!(
+                        "- 当前生效分流应用: {} 款（含 {} 款已配置未安装）",
+                        store.routes.len(),
+                        uninstalled_apps
+                    );
+                } else {
+                    println!("- 当前生效分流应用: {} 款", store.routes.len());
+                }
                 println!(
                     "- 统一守护中枢: {} (UDS IPC: {} | 内存日志: {} 条)",
                     daemon_pid
@@ -488,9 +521,17 @@ fn main() {
                     } else {
                         "off"
                     };
+                    let missing_tag = if !installed_pkgs.is_empty()
+                        && !installed_pkgs.contains(&r.pkg_name)
+                    {
+                        " [已配置未安装]"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "  * {} -> [{} | Prop:{} VFS:{} | Build:{} CPU:{}({}) GL:{}({}) Mem:{} | HDR:{} Proc:{} Probe:{} SDK:{} FPS:{}Hz]",
+                        "  * {}{} -> [{} | Prop:{} VFS:{} | Build:{} CPU:{}({}) GL:{}({}) Mem:{} | HDR:{} Proc:{} Probe:{} SDK:{} FPS:{}Hz]",
                         r.pkg_name,
+                        missing_tag,
                         m_name,
                         prop_eff,
                         r.vfs_mode,

@@ -52,6 +52,7 @@ export interface InstalledAppInfo {
   appLabel: string;
   versionName: string;
   iconUrl: string;
+  installed: boolean;
 }
 
 export interface MirageStateLoadResult {
@@ -287,30 +288,23 @@ export async function fetchMirageStateCliFirst(
   return { raw: '', source: 'none' };
 }
 
-/**
- * 5. 零 Shell Fork 包枚举器 (100% 优先使用 KernelSU pm API: listPackages & getPackagesInfo)
- */
-export async function fetchInstalledAppsZeroFork(
-  includeSystem: boolean,
-  configuredPkgs: string[]
-): Promise<InstalledAppInfo[]> {
+async function listPackagesByMode(mode: 'user' | 'all'): Promise<string[]> {
   let pkgList: string[] = [];
-  const mode = includeSystem ? 'all' : 'user';
 
-  // 1. 直接调用 KernelSU 原生 pm 接口 (0 shell fork)
   if (window.ksu?.listPackages) {
     try {
-      pkgList = JSON.parse(window.ksu.listPackages(mode));
+      const parsed = JSON.parse(window.ksu.listPackages(mode));
+      if (Array.isArray(parsed)) pkgList = parsed.filter((s) => typeof s === 'string' && s.length > 0);
     } catch (_) {}
   } else if (window.$packageManager?.getInstalledPackages) {
     try {
-      pkgList = JSON.parse(window.$packageManager.getInstalledPackages(includeSystem ? 0 : 1, 0));
+      const parsed = JSON.parse(window.$packageManager.getInstalledPackages(mode === 'all' ? 0 : 1, 0));
+      if (Array.isArray(parsed)) pkgList = parsed.filter((s) => typeof s === 'string' && s.length > 0);
     } catch (_) {}
   }
 
-  // 仅在非 KSU 环境或极旧版本才回退 pm 命令
-  if (!pkgList || pkgList.length === 0) {
-    const flag = includeSystem ? '' : '-3';
+  if (pkgList.length === 0) {
+    const flag = mode === 'all' ? '' : '-3';
     const res = await execRootShell(`pm list packages ${flag}`);
     if (res.stdout) {
       pkgList = res.stdout
@@ -320,12 +314,40 @@ export async function fetchInstalledAppsZeroFork(
     }
   }
 
+  return pkgList;
+}
+
+/**
+ * 5. 零 Shell Fork 包枚举器 (100% 优先使用 KernelSU pm API: listPackages & getPackagesInfo)
+ * 自动核对全量已安装包清单，防止在关闭「系统应用」过滤时将已配置系统应用误判为未安装。
+ */
+export async function fetchInstalledAppsZeroFork(
+  includeSystem: boolean,
+  configuredPkgs: string[]
+): Promise<InstalledAppInfo[]> {
+  const pkgList = await listPackagesByMode(includeSystem ? 'all' : 'user');
+  const visibleSet = new Set(pkgList);
+  const allInstalledSet = new Set(pkgList);
+
+  const missingFromVisible = configuredPkgs.filter((pkg) => !visibleSet.has(pkg));
+  if (!includeSystem && missingFromVisible.length > 0) {
+    const allPkgs = await listPackagesByMode('all');
+    for (const pkg of allPkgs) {
+      allInstalledSet.add(pkg);
+    }
+  }
+
+  const hasReliableInventory = allInstalledSet.size > 0;
   const mergedPkgs = Array.from(new Set([...configuredPkgs, ...pkgList]));
+  const queryablePkgs = hasReliableInventory
+    ? mergedPkgs.filter((pkg) => allInstalledSet.has(pkg))
+    : mergedPkgs;
+
   const infoMap: Record<string, { appLabel?: string; versionName?: string }> = {};
 
-  if (window.ksu?.getPackagesInfo && mergedPkgs.length > 0) {
+  if (window.ksu?.getPackagesInfo && queryablePkgs.length > 0) {
     try {
-      const rawInfos = JSON.parse(window.ksu.getPackagesInfo(JSON.stringify(mergedPkgs)));
+      const rawInfos = JSON.parse(window.ksu.getPackagesInfo(JSON.stringify(queryablePkgs)));
       if (Array.isArray(rawInfos)) {
         for (const item of rawInfos) {
           if (item?.packageName) infoMap[item.packageName] = item;
@@ -333,7 +355,7 @@ export async function fetchInstalledAppsZeroFork(
       }
     } catch (_) {}
   } else if (window.$packageManager?.getApplicationInfo) {
-    for (const pkg of mergedPkgs) {
+    for (const pkg of queryablePkgs) {
       try {
         const info = window.$packageManager.getApplicationInfo(pkg, 0, 0);
         if (info) {
@@ -346,12 +368,16 @@ export async function fetchInstalledAppsZeroFork(
     }
   }
 
-  return mergedPkgs.map((pkg) => ({
-    packageName: pkg,
-    appLabel: infoMap[pkg]?.appLabel || pkg,
-    versionName: infoMap[pkg]?.versionName || '',
-    iconUrl: `ksu://icon/${pkg}`,
-  }));
+  return mergedPkgs.map((pkg) => {
+    const installed = hasReliableInventory ? allInstalledSet.has(pkg) : true;
+    return {
+      packageName: pkg,
+      appLabel: infoMap[pkg]?.appLabel || pkg,
+      versionName: installed ? infoMap[pkg]?.versionName || '' : '',
+      iconUrl: installed ? `ksu://icon/${pkg}` : '',
+      installed,
+    };
+  });
 }
 
 let customToastHandler: ((msg: string) => void) | null = null;
@@ -387,6 +413,13 @@ export const vTouchGlass: Directive<HTMLElement, 'light' | 'medium' | undefined>
 };
 
 function mockShellFallback(cmd: string): ExecResult {
+  if (cmd.includes('pm list packages')) {
+    return {
+      errno: 0,
+      stderr: '',
+      stdout: 'package:flar2.devcheck\n',
+    };
+  }
   if (cmd.includes('module.prop')) {
     return {
       errno: 0,
@@ -413,6 +446,7 @@ function mockShellFallback(cmd: string): ExecResult {
             BOARD: 'sun',
             HARDWARE: 'qcom',
             BOOTLOADER: 'unknown',
+            CHARACTERISTICS: '',
             SOC_MANUFACTURER: 'Qualcomm',
             SOC_MODEL: 'SM8750-AB',
             SUPPORTED_ABIS: 'arm64-v8a,armeabi-v7a,armeabi',
@@ -453,7 +487,9 @@ function mockShellFallback(cmd: string): ExecResult {
             gl: true,
             gpuMode: 'safe',
             vfs: true,
+            vfsMode: 'mount_ns',
             cpu: true,
+            cpuMode: 'minimal',
             mem: true,
             vfsNodes: true,
             mountNs: true,
