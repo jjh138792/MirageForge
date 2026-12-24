@@ -27,6 +27,26 @@ uint32_t parse_hex_u32(const std::string &raw) noexcept {
     return static_cast<uint32_t>(val);
 }
 
+int read_host_policy_min_freq(int policy_id) noexcept {
+    auto try_read = [](const char *path) -> int {
+        FILE *fp = orig_fopen ? orig_fopen(path, "r") : std::fopen(path, "r");
+        if (!fp) return 0;
+        char buf[32] = {0};
+        int val = 0;
+        if (std::fgets(buf, sizeof(buf), fp)) {
+            val = std::atoi(buf);
+        }
+        if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
+        return val > 0 ? val : 0;
+    };
+
+    char p1[96];
+    std::snprintf(p1, sizeof(p1), "/sys/devices/system/cpu/cpufreq/policy%d/cpuinfo_min_freq", policy_id);
+    int v = try_read(p1);
+    if (v > 0) return v;
+    return try_read("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_min_freq");
+}
+
 std::string format_core_range_str(int first_core, int last_core) {
     if (first_core >= last_core) {
         return std::to_string(first_core) + "\n";
@@ -274,7 +294,12 @@ void init_vfs_clusters_lightweight() {
                 CpuClusterSpec cl{};
                 cl.first_core = c_start;
                 cl.last_core = c_end;
-                cl.min_freq_khz = (f_min > 0 && f_min <= f_max) ? f_min : (f_max / 4);
+                if (f_min > 0 && f_min <= f_max) {
+                    cl.min_freq_khz = f_min;
+                } else {
+                    int host_min = read_host_policy_min_freq(c_start);
+                    cl.min_freq_khz = (host_min > 0 && host_min <= f_max) ? host_min : (f_max / 4);
+                }
                 cl.max_freq_khz = f_max;
 
                 // 高 16 位存可选 implementer (8-bit)，低 12 位存可选 cpu_part (12-bit)；固定按 16 进制解析避免八进制陷阱

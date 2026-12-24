@@ -125,7 +125,7 @@ impl DaemonState {
         }
     }
 
-    fn upsert_runtime_status(&mut self, pkg: String, rec: RuntimeStatusEntry) {
+    fn upsert_runtime_status_mem(&mut self, pkg: String, rec: RuntimeStatusEntry) {
         if self.runtime_status.len() >= MAX_RUNTIME_STATUS_APPS
             && !self.runtime_status.contains_key(&pkg)
         {
@@ -138,18 +138,12 @@ impl DaemonState {
                 self.runtime_status.remove(&oldest_key);
             }
         }
-        let _ = db::upsert_runtime_status(&pkg, &rec);
         self.runtime_status.insert(pkg, rec);
     }
 
-    fn clear_runtime_status(&mut self) {
-        self.runtime_status.clear();
-        StoreEngine::clear_runtime_status();
-    }
-
-    fn push_log_batch(&mut self, events: Vec<FlightLogEvent>, io_lock: &Mutex<()>) -> usize {
+    fn push_log_batch_mem(&mut self, events: Vec<FlightLogEvent>) -> (usize, String) {
         if events.is_empty() {
-            return 0;
+            return (0, String::new());
         }
         let mut serialized_lines = String::with_capacity(events.len() * 192);
         let mut added = 0usize;
@@ -193,33 +187,19 @@ impl DaemonState {
             added += 1;
         }
 
-        if !serialized_lines.is_empty() {
-            let _guard = io_lock.lock().ok();
-            ensure_dir(DATA_ROOT_DIR, 0o700);
-            let need_rotate = fs::metadata(FLIGHT_LOG_FILE)
-                .map(|m| m.len() >= MAX_FLIGHT_LOG_BYTES)
-                .unwrap_or(false);
-            if need_rotate {
-                let mut rebuilt = String::with_capacity(self.log_ring.len() * 160);
-                let skip = self.log_ring.len().saturating_sub(MAX_LOG_RING_ENTRIES / 2);
-                for ev in self.log_ring.iter().skip(skip) {
-                    if let Ok(line) = serde_json::to_string(ev) {
-                        rebuilt.push_str(&line);
-                        rebuilt.push('\n');
-                    }
-                }
-                write_file_atomic(FLIGHT_LOG_FILE, &rebuilt, 0o600);
-            } else if let Ok(mut f) = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(FLIGHT_LOG_FILE)
-            {
-                let _ = f.write_all(serialized_lines.as_bytes());
+        (added, serialized_lines)
+    }
+
+    fn serialize_log_ring_tail(&self) -> String {
+        let mut rebuilt = String::with_capacity(self.log_ring.len() * 160);
+        let skip = self.log_ring.len().saturating_sub(MAX_LOG_RING_ENTRIES / 2);
+        for ev in self.log_ring.iter().skip(skip) {
+            if let Ok(line) = serde_json::to_string(ev) {
+                rebuilt.push_str(&line);
+                rebuilt.push('\n');
             }
         }
-
-        added
+        rebuilt
     }
 
     fn query_logs(
@@ -247,12 +227,34 @@ impl DaemonState {
         }
         out
     }
+}
 
-    fn clear_logs(&mut self, io_lock: &Mutex<()>) {
-        self.log_ring.clear();
-        let _guard = io_lock.lock().ok();
-        ensure_dir(DATA_ROOT_DIR, 0o700);
-        write_file_atomic(FLIGHT_LOG_FILE, "", 0o600);
+fn flush_flight_log_disk(
+    state: &Arc<RwLock<DaemonState>>,
+    io_lock: &Mutex<()>,
+    serialized_lines: &str,
+) {
+    if serialized_lines.is_empty() {
+        return;
+    }
+    let _guard = io_lock.lock().ok();
+    ensure_dir(DATA_ROOT_DIR, 0o700);
+    let need_rotate = fs::metadata(FLIGHT_LOG_FILE)
+        .map(|m| m.len() >= MAX_FLIGHT_LOG_BYTES)
+        .unwrap_or(false);
+    if need_rotate {
+        let rebuilt = state
+            .read()
+            .map(|rg| rg.serialize_log_ring_tail())
+            .unwrap_or_default();
+        write_file_atomic(FLIGHT_LOG_FILE, &rebuilt, 0o600);
+    } else if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(FLIGHT_LOG_FILE)
+    {
+        let _ = f.write_all(serialized_lines.as_bytes());
     }
 }
 
@@ -293,7 +295,14 @@ fn acquire_single_instance_lock() -> Option<File> {
     }
 }
 
-fn append_telemetry_line(io_lock: &Mutex<()>, pkg: &str, pid: i32, model: &str, gpu: &str, ram_gb: i32) {
+fn append_telemetry_line(
+    io_lock: &Mutex<()>,
+    pkg: &str,
+    pid: i32,
+    model: &str,
+    gpu: &str,
+    ram_gb: i32,
+) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -414,11 +423,17 @@ fn dispatch_rpc(
                 Ok(e) => e,
                 Err(_) => return RpcResponse::err(req.id, "invalid_status"),
             };
-            let mut wg = match state.write() {
-                Ok(g) => g,
-                Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
-            };
-            wg.upsert_runtime_status(pkg, entry);
+            {
+                let mut wg = match state.write() {
+                    Ok(g) => g,
+                    Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
+                };
+                wg.upsert_runtime_status_mem(pkg.clone(), entry.clone());
+            }
+            {
+                let _io = io_lock.lock().ok();
+                let _ = db::upsert_runtime_status(&pkg, &entry);
+            }
             RpcResponse::ok(req.id, serde_json::json!({ "saved": true }))
         }
         "status.get" => {
@@ -432,11 +447,17 @@ fn dispatch_rpc(
             )
         }
         "status.clear" => {
-            let mut wg = match state.write() {
-                Ok(g) => g,
-                Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
-            };
-            wg.clear_runtime_status();
+            {
+                let mut wg = match state.write() {
+                    Ok(g) => g,
+                    Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
+                };
+                wg.runtime_status.clear();
+            }
+            {
+                let _io = io_lock.lock().ok();
+                StoreEngine::clear_runtime_status();
+            }
             RpcResponse::ok(req.id, serde_json::json!({ "cleared": true }))
         }
         "telemetry.push" => {
@@ -460,11 +481,14 @@ fn dispatch_rpc(
                 Ok(e) => e,
                 Err(_) => return RpcResponse::err(req.id, "invalid_events"),
             };
-            let mut wg = match state.write() {
-                Ok(g) => g,
-                Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
+            let (added, serialized_lines) = {
+                let mut wg = match state.write() {
+                    Ok(g) => g,
+                    Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
+                };
+                wg.push_log_batch_mem(events)
             };
-            let added = wg.push_log_batch(events, io_lock);
+            flush_flight_log_disk(state, io_lock, &serialized_lines);
             RpcResponse::ok(req.id, serde_json::json!({ "accepted": added }))
         }
         "log.query" => {
@@ -484,11 +508,18 @@ fn dispatch_rpc(
             RpcResponse::ok(req.id, serde_json::to_value(rows).unwrap_or_default())
         }
         "log.clear" => {
-            let mut wg = match state.write() {
-                Ok(g) => g,
-                Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
-            };
-            wg.clear_logs(io_lock);
+            {
+                let mut wg = match state.write() {
+                    Ok(g) => g,
+                    Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
+                };
+                wg.log_ring.clear();
+            }
+            {
+                let _io = io_lock.lock().ok();
+                ensure_dir(DATA_ROOT_DIR, 0o700);
+                write_file_atomic(FLIGHT_LOG_FILE, "", 0o600);
+            }
             RpcResponse::ok(req.id, serde_json::json!({ "cleared": true }))
         }
         "audit.process" => {
@@ -543,12 +574,26 @@ fn handle_client(
 }
 
 pub fn run_daemon() {
-    let _lock_file = match acquire_single_instance_lock() {
+    let lock_file = match acquire_single_instance_lock() {
         Some(f) => f,
         None => return,
     };
 
     ensure_dir(DATA_ROOT_DIR, 0o700);
+
+    // 先完成 UDS 绑定再写 PID 与拉起后台监听线程，绑定失败立即释锁退出（杜绝假死占锁）
+    let _ = fs::remove_file(IPC_SOCK_PATH);
+    let listener = match UnixListener::bind(IPC_SOCK_PATH) {
+        Ok(l) => l,
+        Err(_) => {
+            let _ = fs::remove_file(DAEMON_PID_FILE);
+            let _ = fs::remove_file(WATCHER_PID_FILE);
+            drop(lock_file);
+            process::exit(1);
+        }
+    };
+    let _ = fs::set_permissions(IPC_SOCK_PATH, fs::Permissions::from_mode(0o600));
+
     let pid_text = format!("{}\n", process::id());
     write_file_atomic(DAEMON_PID_FILE, &pid_text, 0o600);
     write_file_atomic(WATCHER_PID_FILE, &pid_text, 0o600);
@@ -571,15 +616,6 @@ pub fn run_daemon() {
             });
         });
     }
-
-    let _ = fs::remove_file(IPC_SOCK_PATH);
-    let listener = match UnixListener::bind(IPC_SOCK_PATH) {
-        Ok(l) => l,
-        Err(_) => loop {
-            thread::sleep(Duration::from_secs(60));
-        },
-    };
-    let _ = fs::set_permissions(IPC_SOCK_PATH, fs::Permissions::from_mode(0o600));
 
     for incoming in listener.incoming() {
         let stream = match incoming {
@@ -606,4 +642,6 @@ pub fn run_daemon() {
             workers.fetch_sub(1, Ordering::AcqRel);
         });
     }
+
+    drop(lock_file);
 }

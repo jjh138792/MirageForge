@@ -39,9 +39,12 @@ bool stage_single_prop_job(
     if (out_local_inserted) *out_local_inserted = 0;
 
     const char *tgt = pj.tgt_path.c_str();
-    if (!src_path || !tgt || tgt[0] != '/') return false;
+    if (!src_path || !is_safe_prop_mount_target(tgt)) {
+        if (out_last_errno) *out_last_errno = EPERM;
+        return false;
+    }
 
-    int rfd = open(tgt, O_RDONLY | O_CLOEXEC);
+    int rfd = open(tgt, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (rfd < 0) {
         if (out_last_errno) *out_last_errno = errno;
         return false;
@@ -49,6 +52,7 @@ bool stage_single_prop_job(
 
     struct stat st{};
     if (fstat(rfd, &st) != 0 ||
+        !S_ISREG(st.st_mode) ||
         st.st_size <= static_cast<off_t>(sizeof(PropAreaHeaderRaw)) ||
         st.st_size > 512 * 1024) {
         close(rfd);
@@ -56,7 +60,7 @@ bool stage_single_prop_job(
     }
     size_t fsz = static_cast<size_t>(st.st_size);
 
-    int wfd = open(src_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0444);
+    int wfd = open(src_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0444);
     if (wfd < 0) {
         if (out_last_errno) *out_last_errno = errno;
         close(rfd);
@@ -250,7 +254,7 @@ std::vector<PropMountAppJob> plan_prop_mount_ns_jobs(uint32_t *out_patch_only_sk
             std::string dev_p = "/dev" + tgt;
             if (access(dev_p.c_str(), F_OK) == 0) tgt = dev_p;
         }
-        if (access(tgt.c_str(), F_OK) != 0) continue;
+        if (!is_safe_prop_mount_target(tgt.c_str()) || access(tgt.c_str(), F_OK) != 0) continue;
 
         PropMountAppJob job{};
         job.vma = vmas[i];
@@ -376,8 +380,16 @@ uint32_t attach_detached_prop_mounts_in_worker(
     int32_t *out_last_errno) noexcept {
     uint32_t mounted = 0;
     for (auto &dm : detached) {
-        if (dm.tree_fd < 0 || !dm.tgt_path) continue;
-        if (attach_detached_mount_ro(dm.tree_fd, dm.tgt_path, dm.ro_preapplied, out_last_errno)) {
+        if (dm.tree_fd < 0 || !is_safe_prop_mount_target(dm.tgt_path)) {
+            if (dm.tree_fd >= 0) {
+                close(dm.tree_fd);
+                dm.tree_fd = -1;
+            }
+            continue;
+        }
+        struct stat tst{};
+        if (lstat(dm.tgt_path, &tst) == 0 && S_ISREG(tst.st_mode) &&
+            attach_detached_mount_ro(dm.tree_fd, dm.tgt_path, dm.ro_preapplied, out_last_errno)) {
             if (out_results && dm.job_idx < kMaxPropMountJobs) out_results[dm.job_idx] = 1;
             if (out_patched) *out_patched += dm.patched;
             if (out_inserted) *out_inserted += dm.inserted;
@@ -417,7 +429,10 @@ void execute_prop_mounts_in_worker(
     for (size_t i = 0; i < limit; ++i) {
         const auto &pj = jobs[i];
         const char *tgt = pj.tgt_path.c_str();
-        if (!tgt || tgt[0] != '/') continue;
+        if (!is_safe_prop_mount_target(tgt)) continue;
+
+        struct stat tst{};
+        if (lstat(tgt, &tst) != 0 || !S_ISREG(tst.st_mode)) continue;
 
         char src_path[180];
         std::snprintf(src_path, sizeof(src_path), "%s/p%zu", pid_stage_dir, i);

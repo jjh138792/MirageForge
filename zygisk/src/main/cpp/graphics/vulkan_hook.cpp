@@ -13,18 +13,24 @@
 
 namespace mirage {
 
-PFN_vkGetInstanceProcAddr          orig_vkGetInstanceProcAddr          = nullptr;
-PFN_vkGetPhysicalDeviceProperties  orig_vkGetPhysicalDeviceProperties  = nullptr;
-PFN_vkGetPhysicalDeviceProperties2 orig_vkGetPhysicalDeviceProperties2 = nullptr;
+PFN_vkGetInstanceProcAddr          orig_vkGetInstanceProcAddr             = nullptr;
+PFN_vkGetPhysicalDeviceProperties  orig_vkGetPhysicalDeviceProperties     = nullptr;
+PFN_vkGetPhysicalDeviceProperties2 orig_vkGetPhysicalDeviceProperties2    = nullptr;
+PFN_vkGetPhysicalDeviceProperties2 orig_vkGetPhysicalDeviceProperties2KHR = nullptr;
 
 namespace {
 
 constexpr uint32_t VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES = 1000196000U;
 
+inline bool is_our_vk_gpdp2_hook(PFN_vkGetPhysicalDeviceProperties2 fn) noexcept {
+    return fn == hook_vkGetPhysicalDeviceProperties2 || fn == hook_vkGetPhysicalDeviceProperties2KHR;
+}
+
 void ensure_vulkan_symbols_loaded() {
-    auto cur_gipa  = __atomic_load_n(&orig_vkGetInstanceProcAddr, __ATOMIC_ACQUIRE);
-    auto cur_gpdp  = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties, __ATOMIC_ACQUIRE);
-    auto cur_gpdp2 = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties2, __ATOMIC_ACQUIRE);
+    auto cur_gipa     = __atomic_load_n(&orig_vkGetInstanceProcAddr, __ATOMIC_ACQUIRE);
+    auto cur_gpdp     = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties, __ATOMIC_ACQUIRE);
+    auto cur_gpdp2    = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties2, __ATOMIC_ACQUIRE);
+    auto cur_gpdp2khr = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties2KHR, __ATOMIC_ACQUIRE);
 
     if (cur_gipa == hook_vkGetInstanceProcAddr) {
         __atomic_store_n(&orig_vkGetInstanceProcAddr, nullptr, __ATOMIC_RELEASE);
@@ -34,12 +40,16 @@ void ensure_vulkan_symbols_loaded() {
         __atomic_store_n(&orig_vkGetPhysicalDeviceProperties, nullptr, __ATOMIC_RELEASE);
         cur_gpdp = nullptr;
     }
-    if (cur_gpdp2 == hook_vkGetPhysicalDeviceProperties2) {
+    if (is_our_vk_gpdp2_hook(cur_gpdp2)) {
         __atomic_store_n(&orig_vkGetPhysicalDeviceProperties2, nullptr, __ATOMIC_RELEASE);
         cur_gpdp2 = nullptr;
     }
+    if (is_our_vk_gpdp2_hook(cur_gpdp2khr)) {
+        __atomic_store_n(&orig_vkGetPhysicalDeviceProperties2KHR, nullptr, __ATOMIC_RELEASE);
+        cur_gpdp2khr = nullptr;
+    }
 
-    if (cur_gipa && cur_gpdp && cur_gpdp2) {
+    if (cur_gipa && cur_gpdp && cur_gpdp2 && cur_gpdp2khr) {
         return;
     }
 
@@ -69,12 +79,15 @@ void ensure_vulkan_symbols_loaded() {
     if (!cur_gpdp2) {
         auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
             raw_dlsym_lookup(vk_handle, "vkGetPhysicalDeviceProperties2", caller));
-        if (!fn) {
-            fn = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
-                raw_dlsym_lookup(vk_handle, "vkGetPhysicalDeviceProperties2KHR", caller));
-        }
-        if (fn && fn != hook_vkGetPhysicalDeviceProperties2) {
+        if (fn && !is_our_vk_gpdp2_hook(fn)) {
             __atomic_store_n(&orig_vkGetPhysicalDeviceProperties2, fn, __ATOMIC_RELEASE);
+        }
+    }
+    if (!cur_gpdp2khr) {
+        auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            raw_dlsym_lookup(vk_handle, "vkGetPhysicalDeviceProperties2KHR", caller));
+        if (fn && !is_our_vk_gpdp2_hook(fn)) {
+            __atomic_store_n(&orig_vkGetPhysicalDeviceProperties2KHR, fn, __ATOMIC_RELEASE);
         }
     }
 }
@@ -147,6 +160,48 @@ void spoof_vulkan_pnext_chain(void *pNext) {
     }
 }
 
+void dispatch_vk_props2_common(
+    void *physicalDevice,
+    VkPhysicalDeviceProperties2Compat *pProperties,
+    PFN_vkGetPhysicalDeviceProperties2 *primary_slot,
+    const char *primary_sym,
+    PFN_vkGetPhysicalDeviceProperties2 *secondary_slot) {
+    ensure_vulkan_symbols_loaded();
+
+    auto fn = __atomic_load_n(primary_slot, __ATOMIC_ACQUIRE);
+    if (!fn || is_our_vk_gpdp2_hook(fn)) {
+        auto gipa = __atomic_load_n(&orig_vkGetInstanceProcAddr, __ATOMIC_ACQUIRE);
+        if (gipa && gipa != hook_vkGetInstanceProcAddr) {
+            auto resolved = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+                gipa(nullptr, primary_sym));
+            if (resolved && !is_our_vk_gpdp2_hook(resolved)) {
+                __atomic_store_n(primary_slot, resolved, __ATOMIC_RELEASE);
+                fn = resolved;
+            }
+        }
+    }
+
+    if (!fn || is_our_vk_gpdp2_hook(fn)) {
+        fn = __atomic_load_n(secondary_slot, __ATOMIC_ACQUIRE);
+    }
+
+    if (fn && !is_our_vk_gpdp2_hook(fn)) {
+        fn(physicalDevice, pProperties);
+        if (pProperties) {
+            spoof_vulkan_props_struct(&pProperties->properties);
+            spoof_vulkan_pnext_chain(pProperties->pNext);
+        }
+        return;
+    }
+
+    auto fn1 = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties, __ATOMIC_ACQUIRE);
+    if (fn1 && fn1 != hook_vkGetPhysicalDeviceProperties && pProperties) {
+        fn1(physicalDevice, &pProperties->properties);
+        spoof_vulkan_props_struct(&pProperties->properties);
+        spoof_vulkan_pnext_chain(pProperties->pNext);
+    }
+}
+
 } // namespace
 
 void init_vulkan_symbols() {
@@ -165,35 +220,21 @@ void hook_vkGetPhysicalDeviceProperties(void *physicalDevice, VkPhysicalDevicePr
 }
 
 void hook_vkGetPhysicalDeviceProperties2(void *physicalDevice, VkPhysicalDeviceProperties2Compat *pProperties) {
-    ensure_vulkan_symbols_loaded();
-    auto fn2 = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties2, __ATOMIC_ACQUIRE);
-    if (!fn2) {
-        auto gipa = __atomic_load_n(&orig_vkGetInstanceProcAddr, __ATOMIC_ACQUIRE);
-        if (gipa && gipa != hook_vkGetInstanceProcAddr) {
-            auto resolved = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
-                gipa(nullptr, "vkGetPhysicalDeviceProperties2"));
-            if (resolved && resolved != hook_vkGetPhysicalDeviceProperties2) {
-                __atomic_store_n(&orig_vkGetPhysicalDeviceProperties2, resolved, __ATOMIC_RELEASE);
-                fn2 = resolved;
-            }
-        }
-    }
+    dispatch_vk_props2_common(
+        physicalDevice,
+        pProperties,
+        &orig_vkGetPhysicalDeviceProperties2,
+        "vkGetPhysicalDeviceProperties2",
+        &orig_vkGetPhysicalDeviceProperties2KHR);
+}
 
-    if (fn2 && fn2 != hook_vkGetPhysicalDeviceProperties2) {
-        fn2(physicalDevice, pProperties);
-        if (pProperties) {
-            spoof_vulkan_props_struct(&pProperties->properties);
-            spoof_vulkan_pnext_chain(pProperties->pNext);
-        }
-        return;
-    }
-
-    auto fn1 = __atomic_load_n(&orig_vkGetPhysicalDeviceProperties, __ATOMIC_ACQUIRE);
-    if (fn1 && fn1 != hook_vkGetPhysicalDeviceProperties && pProperties) {
-        fn1(physicalDevice, &pProperties->properties);
-        spoof_vulkan_props_struct(&pProperties->properties);
-        spoof_vulkan_pnext_chain(pProperties->pNext);
-    }
+void hook_vkGetPhysicalDeviceProperties2KHR(void *physicalDevice, VkPhysicalDeviceProperties2Compat *pProperties) {
+    dispatch_vk_props2_common(
+        physicalDevice,
+        pProperties,
+        &orig_vkGetPhysicalDeviceProperties2KHR,
+        "vkGetPhysicalDeviceProperties2KHR",
+        &orig_vkGetPhysicalDeviceProperties2);
 }
 
 PFN_vkVoidFunction hook_vkGetInstanceProcAddr(void *instance, const char *pName) {
@@ -213,14 +254,21 @@ PFN_vkVoidFunction hook_vkGetInstanceProcAddr(void *instance, const char *pName)
         }
         return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetPhysicalDeviceProperties);
     }
-    if (std::strcmp(pName, "vkGetPhysicalDeviceProperties2") == 0 ||
-        std::strcmp(pName, "vkGetPhysicalDeviceProperties2KHR") == 0) {
+    if (std::strcmp(pName, "vkGetPhysicalDeviceProperties2") == 0) {
         if (!real_fn) return nullptr;
         auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(real_fn);
-        if (fn != hook_vkGetPhysicalDeviceProperties2) {
+        if (!is_our_vk_gpdp2_hook(fn)) {
             __atomic_store_n(&orig_vkGetPhysicalDeviceProperties2, fn, __ATOMIC_RELEASE);
         }
         return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetPhysicalDeviceProperties2);
+    }
+    if (std::strcmp(pName, "vkGetPhysicalDeviceProperties2KHR") == 0) {
+        if (!real_fn) return nullptr;
+        auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(real_fn);
+        if (!is_our_vk_gpdp2_hook(fn)) {
+            __atomic_store_n(&orig_vkGetPhysicalDeviceProperties2KHR, fn, __ATOMIC_RELEASE);
+        }
+        return reinterpret_cast<PFN_vkVoidFunction>(hook_vkGetPhysicalDeviceProperties2KHR);
     }
     return real_fn;
 }

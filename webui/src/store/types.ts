@@ -375,8 +375,8 @@ export function hasAnyPropDomain(r?: Pick<AppRoute, 'build' | 'cpu' | 'mem'> | n
   return Boolean(r && (r.build || r.cpu || r.mem));
 }
 
-export function hasAnyFileDomain(r?: Pick<AppRoute, 'cpu' | 'mem' | 'gl'> | null): boolean {
-  return Boolean(r && (r.cpu || r.mem || r.gl));
+export function hasAnyFileDomain(r?: Pick<AppRoute, 'cpu' | 'mem'> | null): boolean {
+  return Boolean(r && (r.cpu || r.mem));
 }
 
 export function normalizeAppOverrides(raw?: Partial<AppOverrides> | null): AppOverrides {

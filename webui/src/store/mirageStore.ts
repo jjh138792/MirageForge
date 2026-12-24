@@ -11,9 +11,11 @@ import {
   writeFileZeroFork,
   removeFileZeroFork,
   fetchInstalledAppsZeroFork,
+  shellQuote,
   showToast,
   triggerHaptic,
   detectRuntimeEnv,
+  type ExecResult,
   type InstalledAppInfo,
 } from '../bridge/ksu-io';
 import { currentLocale, translate } from '../i18n';
@@ -127,8 +129,40 @@ function isSafeToken(s: string): boolean {
   return s.length > 0 && s.length <= 128 && /^[a-zA-Z0-9._-]+$/.test(s);
 }
 
+export function isSafePropKey(s: string): boolean {
+  return s.length > 0 && s.length <= 128 && !/[:\x00-\x20]/.test(s);
+}
+
+function sanitizeVersionLabel(raw: string): string {
+  const clean = String(raw || '').replace(/[^a-zA-Z0-9._+\-]/g, '');
+  return clean || 'latest';
+}
+
 function escapeShellDoubleQuote(s: string): string {
-  return s.replace(/[\\"$`]/g, '');
+  return s.replace(/[\\"$`\r\n]/g, '');
+}
+
+let tempStdinSeq = 0;
+
+/**
+ * 通过临时文件重定向向 CLI 投递大载荷 stdin（配合 writeFileZeroFork 分片写入）：
+ * 既彻底避免 shell 命令注入，也规避大体积备份 JSON / build.prop 撞上 Linux ARG_MAX。
+ */
+export async function execCliWithTempStdin(
+  cliArgs: string[],
+  payload: string
+): Promise<ExecResult> {
+  const tmpPath = `/data/local/tmp/.mf_stdin_${Date.now()}_${++tempStdinSeq}.tmp`;
+  const written = await writeFileZeroFork(tmpPath, payload);
+  if (!written) {
+    return { errno: -1, stdout: '', stderr: 'write_tmp_failed' };
+  }
+  try {
+    const cmd = [shellQuote(CLI_BIN), ...cliArgs.map(shellQuote)].join(' ');
+    return await execRootShell(`${cmd} < ${shellQuote(tmpPath)}`);
+  } finally {
+    await removeFileZeroFork(tmpPath);
+  }
 }
 
 export const BUILTIN_HUB_TEMPLATES: DeviceTemplate[] = [
@@ -343,7 +377,7 @@ async function fetchTextWithFallback(url: string): Promise<{ text: string; via: 
     if (text && text.trim().length > 0) return { text, via: 'fetch' };
   } catch (fetchErr: any) {
     const curlRes = await execRootShell(
-      `curl -fsSL --connect-timeout 6 --max-time 12 -A "MirageForge-WebUI" "${bustedUrl}"`
+      `curl -fsSL --connect-timeout 6 --max-time 12 -A 'MirageForge-WebUI' ${shellQuote(bustedUrl)}`
     );
     if (curlRes.errno === 0 && curlRes.stdout && curlRes.stdout.trim().length > 0) {
       return { text: curlRes.stdout, via: 'curl' };
@@ -577,7 +611,12 @@ function buildOtaInstallScript(
   preferredManager: RootManagerKind,
   targetVersion: string
 ): string {
-  const quotedUrls = urls.map((u) => `"${u}"`).join(' ');
+  const safeVersion = sanitizeVersionLabel(targetVersion);
+  const safePref =
+    preferredManager === 'ksu' || preferredManager === 'apatch' || preferredManager === 'magisk'
+      ? preferredManager
+      : 'auto';
+  const quotedUrls = urls.filter(isSafeHttpUrl).map((u) => shellQuote(u)).join(' ');
   const msgKsu = escapeShellDoubleQuote(translate('store.otaLogBackendSelected', { mgr: 'KernelSU' }));
   const msgApatch = escapeShellDoubleQuote(translate('store.otaLogBackendSelected', { mgr: 'APatch' }));
   const msgMagisk = escapeShellDoubleQuote(translate('store.otaLogBackendSelected', { mgr: 'Magisk' }));
@@ -599,9 +638,9 @@ function buildOtaInstallScript(
   const msgInstFail = escapeShellDoubleQuote(translate('store.otaLogInstallFailed'));
 
   return `#!/system/bin/sh
-LOG="${OTA_LOG_FILE}"
-EXITF="${OTA_EXIT_FILE}"
-ZIP="${OTA_ZIP_FILE}"
+LOG=${shellQuote(OTA_LOG_FILE)}
+EXITF=${shellQuote(OTA_EXIT_FILE)}
+ZIP=${shellQuote(OTA_ZIP_FILE)}
 rm -f "$LOG" "$EXITF" "$ZIP"
 : > "$LOG"
 chmod 600 "$LOG"
@@ -617,10 +656,10 @@ finish() {
 
 echo "[MF_STAGE:detecting]"
 echo "=========================================="
-echo "  MirageForge OTA Updater -> v${targetVersion}"
+printf '%s\n' ${shellQuote(`  MirageForge OTA Updater -> v${safeVersion}`)}
 echo "=========================================="
 
-PREF="${preferredManager}"
+PREF=${shellQuote(safePref)}
 KSU_BIN=""; [ -x /data/adb/ksud ] && KSU_BIN=/data/adb/ksud || KSU_BIN=$(command -v ksud 2>/dev/null)
 APD_BIN=""; [ -x /data/adb/apd ] && APD_BIN=/data/adb/apd || APD_BIN=$(command -v apd 2>/dev/null)
 MAG_BIN=""
@@ -786,8 +825,9 @@ export async function startOtaInstall() {
     return;
   }
 
+  const qScript = shellQuote(OTA_SCRIPT_FILE);
   const launchRes = await execRootShell(
-    `chmod 700 "${OTA_SCRIPT_FILE}" && ( /system/bin/sh "${OTA_SCRIPT_FILE}" </dev/null >/dev/null 2>&1 & )`
+    `chmod 700 ${qScript} && ( /system/bin/sh ${qScript} </dev/null >/dev/null 2>&1 & )`
   );
   if (launchRes.errno !== 0) {
     mirageStore.ota.running = false;
@@ -958,7 +998,7 @@ function normalizeAutoSpoofConfig(raw?: Partial<AutoSpoofConfig> | null): AutoSp
   const gl = Boolean(raw.gl);
   const cpu = Boolean(raw.cpu);
   const mem = Boolean(raw.mem);
-  const anyFile = cpu || mem || gl;
+  const anyFile = cpu || mem;
 
   let vfsMode: VfsSpoofMode;
   if (raw.vfsMode && String(raw.vfsMode).trim().length > 0) {
@@ -1020,31 +1060,57 @@ function buildRouteSetCliCmd(pkg: string, rawRoute: AppRoute, restart: boolean):
     ? encodeBase64Url(JSON.stringify(nr.overrides))
     : '';
   const rulesB64 = nr.processRules ? encodeBase64Url(nr.processRules) : '';
-  return [
-    `"${CLI_BIN}" route set "${pkg}" "${nr.tplId}"`,
-    `--build ${nr.build ? 1 : 0}`,
-    `--prop-mode ${nr.propMode}`,
-    `--cow-prop ${nr.cowProp ? 1 : 0}`,
-    `--gl ${nr.gl ? 1 : 0}`,
-    `--gpu-mode ${nr.gpuMode}`,
-    `--hdr ${nr.hdrSpoof ? 1 : 0}`,
-    `--cpu ${nr.cpu ? 1 : 0}`,
-    `--cpu-mode ${nr.cpuMode}`,
-    `--mem ${nr.mem ? 1 : 0}`,
-    `--vfs-mode ${nr.vfsMode}`,
-    `--vfs ${nr.vfs ? 1 : 0}`,
-    `--vfs-nodes ${nr.vfsNodes ? 1 : 0}`,
-    `--mount-ns ${nr.mountNs ? 1 : 0}`,
-    `--probe ${nr.probe ? 1 : 0}`,
-    `--sdk ${nr.sdkSpoof ? 1 : 0}`,
-    `--fps ${nr.refreshRate}`,
-    `--process-scope ${nr.processScope}`,
-    rulesB64 ? `--process-rules-b64 "${rulesB64}"` : '',
-    ovrB64 ? `--overrides-b64 "${ovrB64}"` : '',
-    restart ? '--restart' : '',
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const argv: string[] = [
+    CLI_BIN,
+    'route',
+    'set',
+    pkg,
+    nr.tplId,
+    '--build',
+    nr.build ? '1' : '0',
+    '--prop-mode',
+    nr.propMode,
+    '--cow-prop',
+    nr.cowProp ? '1' : '0',
+    '--gl',
+    nr.gl ? '1' : '0',
+    '--gpu-mode',
+    nr.gpuMode,
+    '--hdr',
+    nr.hdrSpoof ? '1' : '0',
+    '--cpu',
+    nr.cpu ? '1' : '0',
+    '--cpu-mode',
+    nr.cpuMode,
+    '--mem',
+    nr.mem ? '1' : '0',
+    '--vfs-mode',
+    nr.vfsMode,
+    '--vfs',
+    nr.vfs ? '1' : '0',
+    '--vfs-nodes',
+    nr.vfsNodes ? '1' : '0',
+    '--mount-ns',
+    nr.mountNs ? '1' : '0',
+    '--probe',
+    nr.probe ? '1' : '0',
+    '--sdk',
+    nr.sdkSpoof ? '1' : '0',
+    '--fps',
+    String(nr.refreshRate),
+    '--process-scope',
+    nr.processScope,
+  ];
+  if (rulesB64) {
+    argv.push('--process-rules-b64', rulesB64);
+  }
+  if (ovrB64) {
+    argv.push('--overrides-b64', ovrB64);
+  }
+  if (restart) {
+    argv.push('--restart');
+  }
+  return argv.map(shellQuote).join(' ');
 }
 
 export function parseClusterBars(clustersStr: string) {
@@ -1065,7 +1131,7 @@ export function parseClusterBars(clustersStr: string) {
 
 // 优先通过 CLI -> Daemon UDS / SQLite mirage.db 读取最新运行态，失败再回退遗留 JSON
 export async function refreshRuntimeStatus() {
-  const res = await execRootShell(`"${CLI_BIN}" runtime-status list --json`);
+  const res = await execRootShell(`${shellQuote(CLI_BIN)} runtime-status list --json`);
   if (res.errno === 0 && res.stdout.trim().startsWith('{')) {
     try {
       const parsed = JSON.parse(res.stdout);
@@ -1094,7 +1160,7 @@ export async function refreshWatcherStatus() {
     mirageStore.watcherStatus = { running: mirageStore.autoSpoof.enabled, pid: 1024 };
     return;
   }
-  const res = await execRootShell(`"${CLI_BIN}" auto-spoof status`);
+  const res = await execRootShell(`${shellQuote(CLI_BIN)} auto-spoof status`);
   if (res.errno === 0 && res.stdout.trim()) {
     try {
       const parsed = JSON.parse(res.stdout);
@@ -1111,7 +1177,7 @@ export async function ensureWatcherRunningViaCli() {
     mirageStore.watcherStatus = { running: true, pid: 1024 };
     return;
   }
-  await execRootShell(`( nohup "${CLI_BIN}" daemon </dev/null >/dev/null 2>&1 & )`);
+  await execRootShell(`( nohup ${shellQuote(CLI_BIN)} daemon </dev/null >/dev/null 2>&1 & )`);
   await new Promise((r) => setTimeout(r, 320));
   await refreshWatcherStatus();
 }
@@ -1138,8 +1204,7 @@ export async function saveAutoSpoofViaCli(rawCfg: AutoSpoofConfig, silent = fals
     return;
   }
 
-  const b64 = encodeBase64Std(payload);
-  await execRootShell(`printf '%s' "${b64}" | base64 -d | "${CLI_BIN}" auto-spoof set-stdin`);
+  await execCliWithTempStdin(['auto-spoof', 'set-stdin'], payload);
   if (cfg.enabled) {
     await ensureWatcherRunningViaCli();
   } else {
@@ -1221,8 +1286,7 @@ export async function saveTemplateViaCli(rawTpl: DeviceTemplate) {
     return;
   }
 
-  const b64 = encodeBase64Std(JSON.stringify(tpl));
-  const res = await execRootShell(`printf '%s' "${b64}" | base64 -d | "${CLI_BIN}" template set-stdin`);
+  const res = await execCliWithTempStdin(['template', 'set-stdin'], JSON.stringify(tpl));
   if (res.errno !== 0) {
     showToast(translate('store.templateSaveFailed'));
     return;
@@ -1245,15 +1309,14 @@ export async function deleteTemplateViaCli(id: string) {
     return;
   }
 
-  await execRootShell(`"${CLI_BIN}" template delete "${id}" --json`);
+  await execRootShell(`${shellQuote(CLI_BIN)} template delete ${shellQuote(id)} --json`);
   await syncStateFromRustCli();
   triggerHaptic('medium');
   showToast(translate('store.templateDeleted'));
 }
 
 export async function parsePropTextViaCli(rawText: string): Promise<DeviceTemplate | null> {
-  const b64 = encodeBase64Std(rawText);
-  const res = await execRootShell(`printf '%s' "${b64}" | base64 -d | "${CLI_BIN}" parse-prop -`);
+  const res = await execCliWithTempStdin(['parse-prop', '-'], rawText);
   if (res.errno === 0 && res.stdout.trim()) {
     try {
       const parsed = JSON.parse(res.stdout);
@@ -1287,7 +1350,8 @@ export async function updateAppRouteViaCli(
   }
 
   if (!route || !route.tplId || !isRouteAnyEnabled(normalizeAppRoute(route))) {
-    await execRootShell(`"${CLI_BIN}" route remove "${pkg}" ${shouldRestart ? '--restart' : ''}`);
+    const restartFlag = shouldRestart ? ' --restart' : '';
+    await execRootShell(`${shellQuote(CLI_BIN)} route remove ${shellQuote(pkg)}${restartFlag}`);
   } else {
     const cmd = buildRouteSetCliCmd(pkg, route, shouldRestart);
     await execRootShell(cmd);
@@ -1317,12 +1381,13 @@ export async function batchUpdateRoutesViaCli(
   }
 
   const cmds: string[] = [];
+  const restartFlag = restart ? ' --restart' : '';
   for (const pkg of safePkgs) {
     const next = buildNextRoute(pkg, mirageStore.appRoutes[pkg]);
     if (!next) continue;
     const nr = normalizeAppRoute(next);
     if (!isRouteAnyEnabled(nr)) {
-      cmds.push(`"${CLI_BIN}" route remove "${pkg}" ${restart ? '--restart' : ''}`);
+      cmds.push(`${shellQuote(CLI_BIN)} route remove ${shellQuote(pkg)}${restartFlag}`);
     } else {
       cmds.push(buildRouteSetCliCmd(pkg, nr, restart));
     }
@@ -1343,8 +1408,9 @@ export async function batchRemoveRoutesViaCli(pkgs: string[], restart = false): 
     return safePkgs.length;
   }
 
+  const restartFlag = restart ? ' --restart' : '';
   const cmds = safePkgs.map(
-    (pkg) => `"${CLI_BIN}" route remove "${pkg}" ${restart ? '--restart' : ''}`
+    (pkg) => `${shellQuote(CLI_BIN)} route remove ${shellQuote(pkg)}${restartFlag}`
   );
   await execRootShell(cmds.join('\n'));
   await syncStateFromRustCli();
@@ -1356,7 +1422,7 @@ export async function batchRestartAppsViaCli(pkgs: string[]): Promise<number> {
   if (safePkgs.length === 0) return 0;
 
   if (detectRuntimeEnv() !== 'BrowserMock') {
-    const cmds = safePkgs.map((pkg) => `am force-stop "${pkg}"`);
+    const cmds = safePkgs.map((pkg) => `am force-stop ${shellQuote(pkg)}`);
     await execRootShell(cmds.join('\n'));
   }
   triggerHaptic('medium');
@@ -1510,7 +1576,7 @@ export async function runRedTeamAuditViaCli(pkg: string): Promise<AuditReport | 
     };
   }
 
-  const res = await execRootShell(`"${CLI_BIN}" audit "${pkg}" --json`);
+  const res = await execRootShell(`${shellQuote(CLI_BIN)} audit ${shellQuote(pkg)} --json`);
   if (res.errno === 0 && res.stdout.trim()) {
     try {
       return JSON.parse(res.stdout) as AuditReport;
@@ -1522,7 +1588,7 @@ export async function runRedTeamAuditViaCli(pkg: string): Promise<AuditReport | 
 export async function launchAppViaCli(pkg: string) {
   if (!isSafeToken(pkg)) return;
   if (detectRuntimeEnv() === 'BrowserMock') return;
-  await execRootShell(`monkey -p "${pkg}" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`);
+  await execRootShell(`monkey -p ${shellQuote(pkg)} -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1`);
 }
 
 export async function exportBackupViaCli(): Promise<string | null> {
@@ -1534,7 +1600,7 @@ export async function exportBackupViaCli(): Promise<string | null> {
     return outPath;
   }
 
-  const res = await execRootShell(`"${CLI_BIN}" backup export "${outPath}"`);
+  const res = await execRootShell(`${shellQuote(CLI_BIN)} backup export ${shellQuote(outPath)}`);
   if (res.errno === 0 && res.stdout.includes('"ok":true')) {
     triggerHaptic('success');
     showToast(translate('store.backupExported', { path: outPath }));
@@ -1581,10 +1647,8 @@ export async function importBackupViaCli(
     }
   }
 
-  const b64 = encodeBase64Std(clean);
-  const res = await execRootShell(
-    `printf '%s' "${b64}" | base64 -d | "${CLI_BIN}" backup import - --mode ${mode}`
-  );
+  const safeMode = mode === 'replace' ? 'replace' : 'merge';
+  const res = await execCliWithTempStdin(['backup', 'import', '-', '--mode', safeMode], clean);
   try {
     const rep = JSON.parse(res.stdout || '{}') as BackupImportReport;
     if (rep.ok) {
@@ -1613,7 +1677,7 @@ export async function importBackupViaCli(
 export async function exportDiagnosticBundleViaCli() {
   triggerHaptic('medium');
   const outPath = `/sdcard/Download/MirageForge_Diag_${Date.now()}.txt`;
-  const res = await execRootShell(`"${CLI_BIN}" probe bundle "${outPath}"`);
+  const res = await execRootShell(`${shellQuote(CLI_BIN)} probe bundle ${shellQuote(outPath)}`);
   if (res.errno === 0 && res.stdout.includes('true')) {
     triggerHaptic('success');
     showToast(translate('store.diagExported', { path: outPath }));
@@ -1625,19 +1689,27 @@ export async function exportDiagnosticBundleViaCli() {
 export async function forceStopApp(pkg: string, label: string) {
   triggerHaptic('medium');
   if (isSafeToken(pkg)) {
-    await execRootShell(`am force-stop "${pkg}"`);
+    await execRootShell(`am force-stop ${shellQuote(pkg)}`);
   }
   showToast(translate('store.restartedApp', { label }));
 }
 
 export async function refreshAllProbeData(filterQuery = '', unmappedOnly = false) {
-  const pkgFlag = filterQuery ? `--pkg "${filterQuery.replace(/"/g, '')}"` : '';
-  const unmappedFlag = unmappedOnly ? '--unmapped' : '';
+  const trimmedFilter = filterQuery.trim();
+  const probeArgv: string[] = [CLI_BIN, 'probe', 'list'];
+  if (trimmedFilter) {
+    probeArgv.push('--pkg', trimmedFilter);
+  }
+  if (unmappedOnly) {
+    probeArgv.push('--unmapped');
+  }
+  probeArgv.push('--limit', '150', '--json');
 
+  const qBin = shellQuote(CLI_BIN);
   const [probeRes, crashRes, teleRes] = await Promise.all([
-    execRootShell(`"${CLI_BIN}" probe list ${pkgFlag} ${unmappedFlag} --limit 150 --json`),
-    execRootShell(`"${CLI_BIN}" probe crashes --limit 25 --json`),
-    execRootShell(`"${CLI_BIN}" probe telemetry --limit 25 --json`),
+    execRootShell(probeArgv.map(shellQuote).join(' ')),
+    execRootShell(`${qBin} probe crashes --limit 25 --json`),
+    execRootShell(`${qBin} probe telemetry --limit 25 --json`),
   ]);
 
   try { mirageStore.probeEvents = JSON.parse(probeRes.stdout || '[]'); } catch (_) { mirageStore.probeEvents = []; }
@@ -1646,10 +1718,13 @@ export async function refreshAllProbeData(filterQuery = '', unmappedOnly = false
 }
 
 export async function captureUnmappedPropViaCli(pkg: string, key: string, val: string) {
-  if (!isSafeToken(pkg)) return;
-  const safeVal = val.trim().replace(/"/g, '');
-  await execRootShell(`"${CLI_BIN}" probe capture "${pkg}" "${key}" "${safeVal}"`);
+  const cleanKey = key.trim();
+  const cleanVal = val.trim().replace(/[\r\n]/g, '');
+  if (!isSafeToken(pkg) || !isSafePropKey(cleanKey) || cleanVal.length === 0) return;
+
+  const cmd = [CLI_BIN, 'probe', 'capture', pkg, cleanKey, cleanVal].map(shellQuote).join(' ');
+  await execRootShell(cmd);
   await syncStateFromRustCli();
   triggerHaptic('success');
-  showToast(translate('store.propCaptured', { key, val: safeVal }));
+  showToast(translate('store.propCaptured', { key: cleanKey, val: cleanVal }));
 }

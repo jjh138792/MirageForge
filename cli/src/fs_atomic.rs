@@ -7,6 +7,9 @@ use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub fn is_safe_token(s: &str) -> bool {
     if s.is_empty() || s.len() > 128 || s.contains("..") {
@@ -50,12 +53,12 @@ pub fn ensure_empty_log_file(path: &str, mode: u32) {
 }
 
 pub fn write_file_atomic(path: &str, content: &str, mode: u32) -> bool {
-    let tmp_path = format!("{}.tmp.{}", path, process::id());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = format!("{}.tmp.{}.{}", path, process::id(), seq);
     let res = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(mode)
             .open(&tmp_path)?;
         file.write_all(content.as_bytes())?;
@@ -65,6 +68,16 @@ pub fn write_file_atomic(path: &str, content: &str, mode: u32) -> bool {
         fs::set_permissions(&tmp_path, perms)?;
         drop(file);
         fs::rename(&tmp_path, path)?;
+        if let Some(parent) = Path::new(path).parent() {
+            let dir_path = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(dir) = File::open(dir_path) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     })();
 
@@ -82,5 +95,34 @@ pub fn read_file_str(path: &str) -> String {
 pub fn truncate_file(path: &str) {
     if let Ok(f) = File::create(path) {
         let _ = f.set_len(0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn test_write_file_atomic_concurrent() {
+        let dir = std::env::temp_dir().join(format!("mf_fs_atomic_test_{}", process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let target = dir.join("concurrent.txt");
+        let target_str = target.to_string_lossy().to_string();
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let p = target_str.clone();
+            handles.push(thread::spawn(move || {
+                for j in 0..20 {
+                    assert!(write_file_atomic(&p, &format!("t{}-{}", i, j), 0o600));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(read_file_str(&target_str).starts_with('t'));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

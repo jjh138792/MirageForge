@@ -106,6 +106,10 @@ struct DetachedPropMount {
     uint32_t inserted    = 0;
 };
 
+// Companion IPC 挂载目标路径白名单（禁止 ..、// 与任意非白名单路径）
+bool is_safe_prop_mount_target(const char *path) noexcept;
+bool is_safe_vfs_mount_target(const char *path) noexcept;
+
 std::string format_meminfo_fixed_width(int ram_gb, int jitter_permille);
 const char *stage_mode_to_str(uint8_t mode) noexcept;
 

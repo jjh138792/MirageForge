@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -237,7 +238,7 @@ struct GraphicsModuleConfig {
 };
 
 // ============================================================================
-// 微模块 3：硬件文件引擎配置 (CPU 域 / 内存与内核域 / GPU 节点 + 三态文件引擎)
+// 微模块 3：硬件文件引擎配置 (仅服务 CPU 域与内存/内核域 + 三态文件引擎；GPU 域不触碰文件系统)
 // 严格零假值原则：所有硬件字段默认空 / 0，仅在用户显式配置且文件引擎非 OFF 时生效
 // ============================================================================
 struct CpuClusterSpec {
@@ -304,15 +305,13 @@ struct VfsModuleConfig {
                 !kernel_release.empty() || !kernel_version.empty());
     }
 
-    bool has_effective_vfs_nodes_work(bool has_gpu_model_name = false) const noexcept {
+    bool has_effective_vfs_nodes_work(bool /*legacy_unused*/ = false) const noexcept {
         return is_file_engine_active() &&
-               (has_effective_cpu_work() || has_effective_mem_work() || has_gpu_model_name);
+               (has_effective_cpu_work() || has_effective_mem_work());
     }
 
-    bool has_effective_work(bool has_gpu_model_name = false) const noexcept {
-        return has_effective_cpu_work() ||
-               has_effective_mem_work() ||
-               (is_file_engine_active() && has_gpu_model_name);
+    bool has_effective_work(bool /*legacy_unused*/ = false) const noexcept {
+        return has_effective_cpu_work() || has_effective_mem_work();
     }
 };
 
@@ -334,8 +333,7 @@ struct ModularConfig {
     ProbeModuleConfig    probe;
 
     bool has_effective_vfs_work() const noexcept {
-        bool has_gpu_model = gl.enabled && (!gl.gl_renderer.empty() || !gl.vk_device_name.empty());
-        return vfs.has_effective_work(has_gpu_model);
+        return vfs.has_effective_work();
     }
 
     bool is_any_enabled() const noexcept {
@@ -353,6 +351,9 @@ void volatile_scrub_map(std::unordered_map<std::string, std::string> &m) noexcep
 uint32_t parse_vk_u32(const std::string &raw) noexcept;
 uint32_t pack_vk_version_str(const std::string &raw) noexcept;
 void load_modular_config(const std::vector<std::pair<std::string, std::string>> &raw_kvs);
+inline void publish_modular_config_fence() noexcept {
+    std::atomic_thread_fence(std::memory_order_release);
+}
 
 bool write_full(int fd, const void *buf, size_t len) noexcept;
 bool read_full(int fd, void *buf, size_t len) noexcept;

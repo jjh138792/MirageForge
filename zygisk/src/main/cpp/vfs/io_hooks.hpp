@@ -14,11 +14,14 @@
 
 namespace mirage {
 
+extern int (*orig_open64_2)(const char *pathname, int flags);
+
 bool synthesize_vfs_node_on_demand(const std::string &norm, std::string *out_content, int *out_dyn_core = nullptr);
 
 int hook_open(const char *pathname, int flags, mode_t mode);
 int hook_open64(const char *pathname, int flags, mode_t mode);
 int hook_open_2(const char *pathname, int flags);
+int hook_open64_2(const char *pathname, int flags);
 int hook_openat(int dirfd, const char *pathname, int flags, mode_t mode);
 int hook_openat64(int dirfd, const char *pathname, int flags, mode_t mode);
 int hook_openat_2(int dirfd, const char *pathname, int flags);

@@ -31,6 +31,8 @@ namespace mirage {
 
 namespace {
 
+constexpr size_t kMaxLogSinkLineBytes = 8192;
+
 std::mutex g_file_write_mtx;
 std::mutex g_companion_cache_mtx;
 std::unordered_map<std::string, RuntimeStatusRecord> g_runtime_status_map;
@@ -267,6 +269,9 @@ void *companion_log_sink_thread(void *arg) {
 
     int sock_fd = ctx->sock_fd;
     std::string pending;
+    pending.reserve(1024);
+    bool discard_until_nl = false;
+
     std::string pending_crash_line;
     std::time_t pending_crash_ts = 0;
     std::vector<std::string> flight_batch;
@@ -346,18 +351,46 @@ void *companion_log_sink_thread(void *arg) {
         } while (n == -1 && errno == EINTR);
 
         if (n <= 0) break;
-        pending.append(buf, static_cast<size_t>(n));
 
-        size_t nl_pos = 0;
-        while ((nl_pos = pending.find('\n')) != std::string::npos) {
-            std::string line = pending.substr(0, nl_pos);
-            pending.erase(0, nl_pos + 1);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            process_line(line);
+        size_t off = 0;
+        const size_t total = static_cast<size_t>(n);
+        while (off < total) {
+            if (discard_until_nl) {
+                const void *nl = std::memchr(buf + off, '\n', total - off);
+                if (!nl) {
+                    off = total;
+                    break;
+                }
+                off = static_cast<size_t>(static_cast<const char *>(nl) - buf) + 1;
+                discard_until_nl = false;
+                continue;
+            }
+
+            const void *nl = std::memchr(buf + off, '\n', total - off);
+            if (nl) {
+                size_t seg_len = static_cast<size_t>(static_cast<const char *>(nl) - (buf + off));
+                if (pending.size() + seg_len <= kMaxLogSinkLineBytes) {
+                    pending.append(buf + off, seg_len);
+                    if (!pending.empty() && pending.back() == '\r') pending.pop_back();
+                    process_line(pending);
+                }
+                pending.clear();
+                off += seg_len + 1;
+            } else {
+                size_t rem = total - off;
+                if (pending.size() + rem > kMaxLogSinkLineBytes) {
+                    // 单行无换行符超过 8KB 硬上限：丢弃该行直至下个 '\n'，杜绝内存耗尽 OOM
+                    pending.clear();
+                    discard_until_nl = true;
+                } else {
+                    pending.append(buf + off, rem);
+                }
+                off = total;
+            }
         }
     }
 
-    if (!pending.empty()) {
+    if (!discard_until_nl && !pending.empty()) {
         if (pending.back() == '\r') pending.pop_back();
         process_line(pending);
     }
@@ -415,117 +448,121 @@ void *companion_post_ns_thread(void *arg) {
         uint8_t java_flags = 0;
         uint32_t total_ms = 0;
 
-        read_full(ns_fd, &final_prop_verified, sizeof(final_prop_verified));
-        read_full(ns_fd, &final_prop_inserted, sizeof(final_prop_inserted));
-        read_full(ns_fd, &final_mounted, sizeof(final_mounted));
-        read_full(ns_fd, &final_req, sizeof(final_req));
-        read_full(ns_fd, &final_zero_res, sizeof(final_zero_res));
-        read_full(ns_fd, &file_io_plt_active, sizeof(file_io_plt_active));
-        std::string full_diag = read_str(ns_fd);
-        read_full(ns_fd, &plt_segs, sizeof(plt_segs));
-        read_full(ns_fd, &got_libs, sizeof(got_libs));
-        read_full(ns_fd, &java_build_fields, sizeof(java_build_fields));
-        read_full(ns_fd, &java_flags, sizeof(java_flags));
-        read_full(ns_fd, &total_ms, sizeof(total_ms));
-        std::string blockers = read_str(ns_fd);
+        bool ack_ok =
+            read_full(ns_fd, &final_prop_verified, sizeof(final_prop_verified)) &&
+            read_full(ns_fd, &final_prop_inserted, sizeof(final_prop_inserted)) &&
+            read_full(ns_fd, &final_mounted, sizeof(final_mounted)) &&
+            read_full(ns_fd, &final_req, sizeof(final_req)) &&
+            read_full(ns_fd, &final_zero_res, sizeof(final_zero_res)) &&
+            read_full(ns_fd, &file_io_plt_active, sizeof(file_io_plt_active));
+        std::string full_diag = ack_ok ? read_str(ns_fd) : "";
+        ack_ok = ack_ok &&
+            read_full(ns_fd, &plt_segs, sizeof(plt_segs)) &&
+            read_full(ns_fd, &got_libs, sizeof(got_libs)) &&
+            read_full(ns_fd, &java_build_fields, sizeof(java_build_fields)) &&
+            read_full(ns_fd, &java_flags, sizeof(java_flags)) &&
+            read_full(ns_fd, &total_ms, sizeof(total_ms));
+        std::string blockers = ack_ok ? read_str(ns_fd) : "";
 
-        RuntimeStatusRecord updated = ctx->base_status;
-        updated.timestamp = static_cast<int64_t>(std::time(nullptr));
-        if (!final_prop_eff.empty()) {
-            updated.prop_eff = final_prop_eff;
-        }
-        updated.prop_verified = final_prop_verified;
-        updated.prop_inserted = final_prop_inserted;
-        updated.vfs_mounted = final_mounted;
-        updated.vfs_requested = final_req;
-        updated.live_nodes = ns_sum.live_nodes;
-        updated.zero_residence = (final_zero_res == 1);
-        updated.diag = full_diag;
+        if (ack_ok) {
+            RuntimeStatusRecord updated = ctx->base_status;
+            updated.timestamp = static_cast<int64_t>(std::time(nullptr));
+            if (!final_prop_eff.empty()) {
+                updated.prop_eff = final_prop_eff;
+            }
+            updated.prop_verified = final_prop_verified;
+            updated.prop_inserted = final_prop_inserted;
+            updated.vfs_mounted = final_mounted;
+            updated.vfs_requested = final_req;
+            updated.live_nodes = ns_sum.live_nodes;
+            updated.zero_residence = (final_zero_res == 1);
+            updated.diag = full_diag;
 
-        record_runtime_status_as_root(ctx->pkg_name, updated);
+            record_runtime_status_as_root(ctx->pkg_name, updated);
 
-        int64_t ts_ms = flight_now_epoch_ms();
-        std::vector<std::string> post_events;
-        post_events.reserve(5);
+            int64_t ts_ms = flight_now_epoch_ms();
+            std::vector<std::string> post_events;
+            post_events.reserve(5);
 
-        if (ctx->prop_deferred) {
-            bool prop_degraded = (updated.prop_req != updated.prop_eff);
+            if (ctx->prop_deferred) {
+                bool prop_degraded = (updated.prop_req != updated.prop_eff);
+                post_events.push_back(build_flight_event_json(
+                    ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
+                    "2_prop_engine",
+                    (updated.prop_req == "off") ? "INFO" : (prop_degraded ? "WARN" : "OK"),
+                    "PROP_ENGINE", "post_mount_prop",
+                    updated.prop_req + "->" + updated.prop_eff,
+                    (updated.prop_req == "off") ? "DISABLED" : (prop_degraded ? "DEGRADED" : "ACTIVE"),
+                    0,
+                    "verified=" + std::to_string(updated.prop_verified) +
+                        " inserted=" + std::to_string(updated.prop_inserted) +
+                        " vmas=" + std::to_string(ns_sum.prop_vmas_ok) + "/" + std::to_string(ns_sum.prop_requested) +
+                        (full_diag.empty() ? "" : (" " + full_diag))));
+            }
+
+            if (final_req > 0) {
+                bool vfs_ok = (final_mounted > 0);
+                post_events.push_back(build_flight_event_json(
+                    ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
+                    "3_vfs_mountns",
+                    vfs_ok ? "OK" : "WARN",
+                    "VFS_MOUNT_NS", "post_mount",
+                    "/proc+/sys",
+                    vfs_ok ? "MOUNTED" : "MOUNT_FAILED",
+                    0,
+                    "mounted=" + std::to_string(final_mounted) + "/" + std::to_string(final_req) +
+                        " cpu_mode=" + ctx->cpu_mode_str +
+                        " live=" + std::to_string(ns_sum.live_nodes) + " " + ns_sum.diag));
+            } else {
+                post_events.push_back(build_flight_event_json(
+                    ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
+                    "3_vfs_mountns", "INFO", "VFS_MOUNT_NS", "mode_check",
+                    "/proc+/sys",
+                    (ctx->vfs_mode_str == "plt") ? "PLT_MODE" : "DISABLED",
+                    0,
+                    "vfs_mode=" + ctx->vfs_mode_str + " cpu_mode=" + ctx->cpu_mode_str));
+            }
+
             post_events.push_back(build_flight_event_json(
                 ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
-                "2_prop_engine",
-                (updated.prop_req == "off") ? "INFO" : (prop_degraded ? "WARN" : "OK"),
-                "PROP_ENGINE", "post_mount_prop",
-                updated.prop_req + "->" + updated.prop_eff,
-                (updated.prop_req == "off") ? "DISABLED" : (prop_degraded ? "DEGRADED" : "ACTIVE"),
+                "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
+                "elf_whitelist",
+                (plt_segs > 0 || got_libs > 0) ? "ACTIVE" : "ZERO_HOOK",
                 0,
-                "verified=" + std::to_string(updated.prop_verified) +
-                    " inserted=" + std::to_string(updated.prop_inserted) +
-                    " vmas=" + std::to_string(ns_sum.prop_vmas_ok) + "/" + std::to_string(ns_sum.prop_requested) +
-                    (full_diag.empty() ? "" : (" " + full_diag))));
-        }
+                "plt_segs=" + std::to_string(plt_segs) + " got_libs=" + std::to_string(got_libs) +
+                    " file_io_plt=" + std::string(file_io_plt_active ? "1" : "0") +
+                    " gpu_mode=" + ctx->gpu_mode_str +
+                    " ocl=" + std::string(ctx->ocl_on ? "1" : "0")));
 
-        if (final_req > 0) {
-            bool vfs_ok = (final_mounted > 0);
             post_events.push_back(build_flight_event_json(
                 ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
-                "3_vfs_mountns",
-                vfs_ok ? "OK" : "WARN",
-                "VFS_MOUNT_NS", "post_mount",
-                "/proc+/sys",
-                vfs_ok ? "MOUNTED" : "MOUNT_FAILED",
-                0,
-                "mounted=" + std::to_string(final_mounted) + "/" + std::to_string(final_req) +
-                    " cpu_mode=" + ctx->cpu_mode_str +
-                    " live=" + std::to_string(ns_sum.live_nodes) + " " + ns_sum.diag));
-        } else {
+                "5_java_binder", "OK", "JVM_ART", "java_hooks",
+                "Build/GLES/Binder", "APPLIED", 0,
+                "build_fields=" + std::to_string(java_build_fields) +
+                    " gles_jni=" + std::string((java_flags & kJavaBitGles) ? "1" : "0") +
+                    " binder_mem=" + std::string((java_flags & kJavaBitMem) ? "1" : "0") +
+                    " pm_feat=" + std::string((java_flags & kJavaBitPmFeat) ? "1" : "0") +
+                    " display=" + std::string((java_flags & kJavaBitDisplay) ? "1" : "0")));
+
             post_events.push_back(build_flight_event_json(
                 ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
-                "3_vfs_mountns", "INFO", "VFS_MOUNT_NS", "mode_check",
-                "/proc+/sys",
-                (ctx->vfs_mode_str == "plt") ? "PLT_MODE" : "DISABLED",
+                "6_verdict",
+                updated.zero_residence ? "OK" : "INFO",
+                "VERDICT", "residence_check",
+                ctx->proc_name,
+                updated.zero_residence ? "ZERO_RESIDENCE" : "RESIDENT",
                 0,
-                "vfs_mode=" + ctx->vfs_mode_str + " cpu_mode=" + ctx->cpu_mode_str));
-        }
+                "total_ms=" + std::to_string(total_ms) + " blockers=" + blockers));
 
-        post_events.push_back(build_flight_event_json(
-            ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
-            "4_got_plt", "OK", "LINKER_GOT", "hook_summary",
-            "elf_whitelist",
-            (plt_segs > 0 || got_libs > 0) ? "ACTIVE" : "ZERO_HOOK",
-            0,
-            "plt_segs=" + std::to_string(plt_segs) + " got_libs=" + std::to_string(got_libs) +
-                " file_io_plt=" + std::string(file_io_plt_active ? "1" : "0") +
-                " gpu_mode=" + ctx->gpu_mode_str +
-                " ocl=" + std::string(ctx->ocl_on ? "1" : "0")));
+            push_flight_events_as_root(post_events);
 
-        post_events.push_back(build_flight_event_json(
-            ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
-            "5_java_binder", "OK", "JVM_ART", "java_hooks",
-            "Build/GLES/Binder", "APPLIED", 0,
-            "build_fields=" + std::to_string(java_build_fields) +
-                " gles_jni=" + std::string((java_flags & kJavaBitGles) ? "1" : "0") +
-                " binder_mem=" + std::string((java_flags & kJavaBitMem) ? "1" : "0") +
-                " pm_feat=" + std::string((java_flags & kJavaBitPmFeat) ? "1" : "0") +
-                " display=" + std::string((java_flags & kJavaBitDisplay) ? "1" : "0")));
-
-        post_events.push_back(build_flight_event_json(
-            ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
-            "6_verdict",
-            updated.zero_residence ? "OK" : "INFO",
-            "VERDICT", "residence_check",
-            ctx->proc_name,
-            updated.zero_residence ? "ZERO_RESIDENCE" : "RESIDENT",
-            0,
-            "total_ms=" + std::to_string(total_ms) + " blockers=" + blockers));
-
-        push_flight_events_as_root(post_events);
-
-        if (ctx->probe_on) {
-            append_line_as_root(
-                PROBE_LOG_PATH,
-                "[PROBE][" + ctx->pkg_name + "][ENGINE_DIAG] " + updated.prop_req + "->" + updated.prop_eff +
-                    " => " + updated.diag + " @@ post_ns(pid=" + std::to_string(updated.pid) + ")"
-            );
+            if (ctx->probe_on) {
+                append_line_as_root(
+                    PROBE_LOG_PATH,
+                    "[PROBE][" + ctx->pkg_name + "][ENGINE_DIAG] " + updated.prop_req + "->" + updated.prop_eff +
+                        " => " + updated.diag + " @@ post_ns(pid=" + std::to_string(updated.pid) + ")"
+                );
+            }
         }
     }
 
@@ -607,8 +644,10 @@ void companion_handler(int fd) {
     std::string proc_name = read_str(fd);
     int32_t app_pid = 0;
     int32_t app_uid = 0;
-    read_full(fd, &app_pid, sizeof(app_pid));
-    read_full(fd, &app_uid, sizeof(app_uid));
+    if (!read_full(fd, &app_pid, sizeof(app_pid)) ||
+        !read_full(fd, &app_uid, sizeof(app_uid))) {
+        return;
+    }
     if (proc_name.empty()) proc_name = pkg_name;
 
     if (pkg_name.empty()) {
@@ -692,13 +731,17 @@ void companion_handler(int fd) {
     }
 
     uint8_t one = 1;
-    write_full(fd, &one, sizeof(one));
-    write_str(fd, version_snapshot);
+    if (!write_full(fd, &one, sizeof(one)) || !write_str(fd, version_snapshot)) {
+        return;
+    }
     uint32_t count = static_cast<uint32_t>(entries.size());
-    write_full(fd, &count, sizeof(count));
+    if (!write_full(fd, &count, sizeof(count))) {
+        return;
+    }
     for (const auto &kv : entries) {
-        write_str(fd, kv.first);
-        write_str(fd, kv.second);
+        if (!write_str(fd, kv.first) || !write_str(fd, kv.second)) {
+            return;
+        }
     }
 
     // 1. 同步接收 preAppSpecialize 阶段状态（属性与 VFS MountNS 已统一延迟至 postAppSpecialize）
@@ -708,20 +751,24 @@ void companion_handler(int fd) {
     }
 
     uint8_t req_chan_mask = 0;
-    read_full(fd, &req_chan_mask, sizeof(req_chan_mask));
+    if (!read_full(fd, &req_chan_mask, sizeof(req_chan_mask))) {
+        return;
+    }
 
     RuntimeStatusRecord st{};
     st.timestamp = static_cast<int64_t>(std::time(nullptr));
     st.pid = app_pid;
     st.prop_req = read_str(fd);
     st.prop_eff = read_str(fd);
-    read_full(fd, &st.prop_verified, sizeof(st.prop_verified));
-    read_full(fd, &st.prop_inserted, sizeof(st.prop_inserted));
     uint8_t zero_res_u8 = 0;
-    read_full(fd, &zero_res_u8, sizeof(zero_res_u8));
-    st.zero_residence = (zero_res_u8 == 1);
     uint32_t pre_dt_ms = 0;
-    read_full(fd, &pre_dt_ms, sizeof(pre_dt_ms));
+    if (!read_full(fd, &st.prop_verified, sizeof(st.prop_verified)) ||
+        !read_full(fd, &st.prop_inserted, sizeof(st.prop_inserted)) ||
+        !read_full(fd, &zero_res_u8, sizeof(zero_res_u8)) ||
+        !read_full(fd, &pre_dt_ms, sizeof(pre_dt_ms))) {
+        return;
+    }
+    st.zero_residence = (zero_res_u8 == 1);
     std::string pre_blockers = read_str(fd);
     st.diag = read_str(fd);
 

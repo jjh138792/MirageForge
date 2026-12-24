@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include "core/config.hpp"
+#include "vfs/io_hooks.hpp"
 
 namespace mirage {
 
@@ -23,6 +24,7 @@ std::unordered_set<std::string> g_ns_mounted_prop_paths;
 int (*orig_open)(const char *pathname, int flags, mode_t mode) = nullptr;
 int (*orig_open64)(const char *pathname, int flags, mode_t mode) = nullptr;
 int (*orig_open_2)(const char *pathname, int flags) = nullptr;
+int (*orig_open64_2)(const char *pathname, int flags) = nullptr;
 int (*orig_openat)(int dirfd, const char *pathname, int flags, mode_t mode) = nullptr;
 int (*orig_openat64)(int dirfd, const char *pathname, int flags, mode_t mode) = nullptr;
 int (*orig_openat_2)(int dirfd, const char *pathname, int flags) = nullptr;
@@ -83,6 +85,7 @@ void init_vfs_symbols() {
     orig_open = reinterpret_cast<decltype(orig_open)>(dlsym(RTLD_DEFAULT, "open"));
     orig_open64 = reinterpret_cast<decltype(orig_open64)>(dlsym(RTLD_DEFAULT, "open64"));
     orig_open_2 = reinterpret_cast<decltype(orig_open_2)>(dlsym(RTLD_DEFAULT, "__open_2"));
+    orig_open64_2 = reinterpret_cast<decltype(orig_open64_2)>(dlsym(RTLD_DEFAULT, "__open64_2"));
     orig_openat = reinterpret_cast<decltype(orig_openat)>(dlsym(RTLD_DEFAULT, "openat"));
     orig_openat64 = reinterpret_cast<decltype(orig_openat64)>(dlsym(RTLD_DEFAULT, "openat64"));
     orig_openat_2 = reinterpret_cast<decltype(orig_openat_2)>(dlsym(RTLD_DEFAULT, "__openat_2"));

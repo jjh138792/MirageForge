@@ -5,7 +5,7 @@ MirageForge: https://github.com/jjh138792/MirageForge
 -->
 
 <script setup lang="ts">
-import { ref, computed, onMounted } from 'vue';
+import { ref, computed, onMounted, onUnmounted } from 'vue';
 import {
   RefreshCw,
   Trash2,
@@ -21,10 +21,18 @@ import {
   Clock,
 } from 'lucide-vue-next';
 import { useI18n } from '../i18n';
-import { detectRuntimeEnv, execRootShell, showToast, triggerHaptic } from '../bridge/ksu-io';
+import {
+  detectRuntimeEnv,
+  execRootShell,
+  shellQuote,
+  showToast,
+  triggerHaptic,
+} from '../bridge/ksu-io';
 import {
   CLI_BIN,
   mirageStore,
+  isSafePropKey,
+  execCliWithTempStdin,
   refreshAllProbeData,
   captureUnmappedPropViaCli,
   exportDiagnosticBundleViaCli,
@@ -96,6 +104,8 @@ const batchSelected = ref<Record<string, boolean>>({});
 
 const captureTarget = ref<{ pkg: string; key: string; val: string } | null>(null);
 const batchDialog = ref<{ pkg: string; items: Array<{ key: string; val: string }> } | null>(null);
+
+let rawFilterDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 function getStageLabel(st: FlightStageSummary): string {
   const key = `probeRadar.stage_${st.phase}`;
@@ -187,7 +197,7 @@ async function fetchFlightSessions() {
   }
 
   try {
-    const res = await execRootShell(`"${CLI_BIN}" probe sessions --limit 30 --json`);
+    const res = await execRootShell(`${shellQuote(CLI_BIN)} probe sessions --limit 30 --json`);
     if (res.errno === 0 && res.stdout.trim()) {
       const parsed = JSON.parse(res.stdout);
       if (Array.isArray(parsed)) {
@@ -294,16 +304,15 @@ async function confirmBatchCapture() {
     return;
   }
   const validItems = batchDialog.value.items
-    .map((it) => ({ key: it.key.trim(), val: it.val.trim() }))
-    .filter((it) => it.key && it.val);
+    .map((it) => ({ key: it.key.trim(), val: it.val.trim().replace(/[\r\n]/g, '') }))
+    .filter((it) => isSafePropKey(it.key) && it.val.length > 0);
 
   if (validItems.length === 0) {
     showToast(t('probeRadar.toastInvalidVal'));
     return;
   }
 
-  const payload = JSON.stringify(validItems).replace(/'/g, `'\\''`);
-  const res = await execRootShell(`printf '%s' '${payload}' | "${CLI_BIN}" probe capture-batch "${pkg}"`);
+  const res = await execCliWithTempStdin(['probe', 'capture-batch', pkg], JSON.stringify(validItems));
   if (res.errno === 0) {
     triggerHaptic('success');
     showToast(t('probeRadar.toastBatchCaptured', { count: validItems.length }));
@@ -321,6 +330,14 @@ function formatTimeShort(tsMs: number): string {
   return d.toLocaleTimeString();
 }
 
+function onRawFilterInput() {
+  if (rawFilterDebounceTimer) clearTimeout(rawFilterDebounceTimer);
+  rawFilterDebounceTimer = setTimeout(() => {
+    rawFilterDebounceTimer = null;
+    refreshAllProbeData(filterQuery.value, unmappedOnly.value);
+  }, 300);
+}
+
 async function handleRefresh() {
   triggerHaptic('light');
   await Promise.all([
@@ -331,7 +348,7 @@ async function handleRefresh() {
 
 async function handleClearFlightOnly() {
   triggerHaptic('medium');
-  await execRootShell(`"${CLI_BIN}" daemon clear-logs`);
+  await execRootShell(`${shellQuote(CLI_BIN)} daemon clear-logs`);
   batchSelected.value = {};
   await fetchFlightSessions();
   showToast(t('probeRadar.toastClearedFlight'));
@@ -339,14 +356,14 @@ async function handleClearFlightOnly() {
 
 async function handleClearCrashesOnly() {
   triggerHaptic('medium');
-  await execRootShell(`"${CLI_BIN}" probe clear-crashes`);
+  await execRootShell(`${shellQuote(CLI_BIN)} probe clear-crashes`);
   await handleRefresh();
   showToast(t('probeRadar.toastClearedCrashes'));
 }
 
 async function handleClearProbe() {
   triggerHaptic('medium');
-  await execRootShell(`"${CLI_BIN}" probe clear`);
+  await execRootShell(`${shellQuote(CLI_BIN)} probe clear`);
   batchSelected.value = {};
   await handleRefresh();
   showToast(t('probeRadar.toastClearedAll'));
@@ -354,7 +371,7 @@ async function handleClearProbe() {
 
 async function handleClearTelemetry() {
   triggerHaptic('medium');
-  await execRootShell(`"${CLI_BIN}" probe clear-telemetry`);
+  await execRootShell(`${shellQuote(CLI_BIN)} probe clear-telemetry`);
   await handleRefresh();
   showToast(t('probeRadar.toastClearedTelemetry'));
 }
@@ -378,6 +395,13 @@ async function confirmCapture() {
 
 onMounted(() => {
   handleRefresh();
+});
+
+onUnmounted(() => {
+  if (rawFilterDebounceTimer) {
+    clearTimeout(rawFilterDebounceTimer);
+    rawFilterDebounceTimer = null;
+  }
 });
 </script>
 
@@ -795,7 +819,7 @@ onMounted(() => {
           type="text"
           class="liquid-input"
           :placeholder="t('probe.filterPlaceholder')"
-          @input="handleRefresh"
+          @input="onRawFilterInput"
         />
         <div class="toolbar-btns">
           <button

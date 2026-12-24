@@ -121,7 +121,7 @@ export function normalizeAppRoute(raw: Partial<AppRoute> & { tplId: string }): A
   const legacyVfsNodes = typeof raw.vfsNodes === 'boolean' ? raw.vfsNodes : legacyVfs;
 
   const anyProp = build || cpu || mem;
-  const anyFile = cpu || mem || gl;
+  const anyFile = cpu || mem;
 
   const propMode = raw.propMode
     ? sanitizePropMode(raw.propMode)
@@ -194,7 +194,10 @@ function parseFingerprintTypeTags(fp: string): [string, string] | null {
 }
 
 function isBlockedCustomProp(k: string, sdkSpoof: boolean): boolean {
-  if (!k || k.includes('lcd_density') || k.endsWith('.dpi')) return true;
+  // 严格拦截任何含 ':' 或控制/空白字符的键，防止 CUSTOM_PROPS 注入 META:/GLES:/VFS:/PROP_PATCH: 内部指令
+  if (!k || /[:\x00-\x20]/.test(k) || k.includes('lcd_density') || k.endsWith('.dpi')) {
+    return true;
+  }
   if (
     !sdkSpoof &&
     (k.includes('build.version.sdk') ||
@@ -380,12 +383,7 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
     push('VERSION:INCREMENTAL', tpl.INCREMENTAL);
     push('VERSION:SECURITY_PATCH', tpl.SECURITY_PATCH);
     if (effectiveSdkSpoof) {
-      if (tpl.SDK_INT.trim()) {
-        push('VERSION:CODENAME', 'REL');
-        push('VERSION:PREVIEW_SDK_INT', '0');
-        push('VERSION:SDK_INT', tpl.SDK_INT);
-        push('VERSION:DEVICE_INITIAL_SDK_INT', tpl.SDK_INT);
-      }
+      push('VERSION:SDK_INT', tpl.SDK_INT);
       push('VERSION:RELEASE', tpl.RELEASE);
     }
 

@@ -270,13 +270,21 @@ void *hook_dlsym_all(void *handle, const char *symbol) {
                 }
                 return reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties);
             }
-            if (std::strcmp(symbol, "vkGetPhysicalDeviceProperties2") == 0 ||
-                std::strcmp(symbol, "vkGetPhysicalDeviceProperties2KHR") == 0) {
+            if (std::strcmp(symbol, "vkGetPhysicalDeviceProperties2") == 0) {
                 auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(real_sym);
-                if (fn != hook_vkGetPhysicalDeviceProperties2) {
+                if (fn != hook_vkGetPhysicalDeviceProperties2 &&
+                    fn != hook_vkGetPhysicalDeviceProperties2KHR) {
                     __atomic_store_n(&orig_vkGetPhysicalDeviceProperties2, fn, __ATOMIC_RELEASE);
                 }
                 return reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2);
+            }
+            if (std::strcmp(symbol, "vkGetPhysicalDeviceProperties2KHR") == 0) {
+                auto fn = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(real_sym);
+                if (fn != hook_vkGetPhysicalDeviceProperties2 &&
+                    fn != hook_vkGetPhysicalDeviceProperties2KHR) {
+                    __atomic_store_n(&orig_vkGetPhysicalDeviceProperties2KHR, fn, __ATOMIC_RELEASE);
+                }
+                return reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2KHR);
             }
         }
         if (g_cfg.gl.has_any_gles()) {
@@ -316,6 +324,8 @@ void *hook_dlsym_all(void *handle, const char *symbol) {
     if (should_use_file_io_plt()) {
         if (std::strcmp(symbol, "open") == 0) return reinterpret_cast<void *>(hook_open);
         if (std::strcmp(symbol, "open64") == 0) return reinterpret_cast<void *>(hook_open64);
+        if (std::strcmp(symbol, "__open_2") == 0) return reinterpret_cast<void *>(hook_open_2);
+        if (std::strcmp(symbol, "__open64_2") == 0) return reinterpret_cast<void *>(hook_open64_2);
         if (std::strcmp(symbol, "openat") == 0) return reinterpret_cast<void *>(hook_openat);
         if (std::strcmp(symbol, "openat64") == 0) return reinterpret_cast<void *>(hook_openat64);
         if (std::strcmp(symbol, "fopen") == 0) return reinterpret_cast<void *>(hook_fopen);
@@ -384,7 +394,7 @@ void run_direct_got_patches(const std::vector<ElfAddrRange> &app_exec_ranges) {
     }
 
     std::vector<GotPatchSpec> specs;
-    specs.reserve(20);
+    specs.reserve(22);
 
     if (use_gfx) {
         specs.push_back({"dlsym", reinterpret_cast<void *>(hook_dlsym_all), reinterpret_cast<void **>(&orig_dlsym)});
@@ -396,7 +406,7 @@ void run_direct_got_patches(const std::vector<ElfAddrRange> &app_exec_ranges) {
             specs.push_back({"vkGetInstanceProcAddr", reinterpret_cast<void *>(hook_vkGetInstanceProcAddr), reinterpret_cast<void **>(&orig_vkGetInstanceProcAddr)});
             specs.push_back({"vkGetPhysicalDeviceProperties", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties)});
             specs.push_back({"vkGetPhysicalDeviceProperties2", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2)});
-            specs.push_back({"vkGetPhysicalDeviceProperties2KHR", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2)});
+            specs.push_back({"vkGetPhysicalDeviceProperties2KHR", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2KHR), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2KHR)});
         }
         if (g_cfg.gl.has_any_opencl()) {
             specs.push_back({"clGetPlatformInfo", reinterpret_cast<void *>(hook_clGetPlatformInfo), reinterpret_cast<void **>(&orig_clGetPlatformInfo)});
@@ -407,6 +417,8 @@ void run_direct_got_patches(const std::vector<ElfAddrRange> &app_exec_ranges) {
     if (use_file_plt) {
         specs.push_back({"open", reinterpret_cast<void *>(hook_open), reinterpret_cast<void **>(&orig_open)});
         specs.push_back({"open64", reinterpret_cast<void *>(hook_open64), reinterpret_cast<void **>(&orig_open64)});
+        specs.push_back({"__open_2", reinterpret_cast<void *>(hook_open_2), reinterpret_cast<void **>(&orig_open_2)});
+        specs.push_back({"__open64_2", reinterpret_cast<void *>(hook_open64_2), reinterpret_cast<void **>(&orig_open64_2)});
         specs.push_back({"openat", reinterpret_cast<void *>(hook_openat), reinterpret_cast<void **>(&orig_openat)});
         specs.push_back({"openat64", reinterpret_cast<void *>(hook_openat64), reinterpret_cast<void **>(&orig_openat64)});
         specs.push_back({"fopen", reinterpret_cast<void *>(hook_fopen), reinterpret_cast<void **>(&orig_fopen)});
@@ -539,7 +551,7 @@ void scan_and_commit_plt_hooks_locked() {
                 reg("open", reinterpret_cast<void *>(hook_open), reinterpret_cast<void **>(&orig_open));
                 reg("open64", reinterpret_cast<void *>(hook_open64), reinterpret_cast<void **>(&orig_open64));
                 reg("__open_2", reinterpret_cast<void *>(hook_open_2), reinterpret_cast<void **>(&orig_open_2));
-                reg("__open64_2", reinterpret_cast<void *>(hook_open_2), reinterpret_cast<void **>(&orig_open_2));
+                reg("__open64_2", reinterpret_cast<void *>(hook_open64_2), reinterpret_cast<void **>(&orig_open64_2));
                 reg("openat", reinterpret_cast<void *>(hook_openat), reinterpret_cast<void **>(&orig_openat));
                 reg("openat64", reinterpret_cast<void *>(hook_openat64), reinterpret_cast<void **>(&orig_openat64));
                 reg("__openat_2", reinterpret_cast<void *>(hook_openat_2), reinterpret_cast<void **>(&orig_openat_2));
@@ -594,7 +606,7 @@ void scan_and_commit_plt_hooks_locked() {
                 reg("vkGetInstanceProcAddr", reinterpret_cast<void *>(hook_vkGetInstanceProcAddr), reinterpret_cast<void **>(&orig_vkGetInstanceProcAddr));
                 reg("vkGetPhysicalDeviceProperties", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties));
                 reg("vkGetPhysicalDeviceProperties2", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2));
-                reg("vkGetPhysicalDeviceProperties2KHR", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2));
+                reg("vkGetPhysicalDeviceProperties2KHR", reinterpret_cast<void *>(hook_vkGetPhysicalDeviceProperties2KHR), reinterpret_cast<void **>(&orig_vkGetPhysicalDeviceProperties2KHR));
             }
             if (use_opencl_plt) {
                 reg("clGetPlatformInfo", reinterpret_cast<void *>(hook_clGetPlatformInfo), reinterpret_cast<void **>(&orig_clGetPlatformInfo));
@@ -612,7 +624,7 @@ void scan_and_commit_plt_hooks_locked() {
 
 } // namespace
 
-// 精确判断是否存在可挂载/可合成的 VFS 文件节点任务（严格按 4 硬件域与文件引擎状态门控）
+// 精确判断是否存在可挂载/可合成的 VFS 文件节点任务（仅服务 CPU 与内存/内核域，GPU 域不触碰文件）
 bool has_effective_vfs_file_work() noexcept {
     if (!g_cfg.vfs.is_file_engine_active()) return false;
 
@@ -627,9 +639,6 @@ bool has_effective_vfs_file_work() noexcept {
     }
     if (g_cfg.vfs.enable_mem &&
         (g_cfg.vfs.ram_gb > 0 || !g_cfg.vfs.ddr_type.empty() || !g_cfg.vfs.kernel_release.empty())) {
-        return true;
-    }
-    if (g_cfg.gl.enabled && (!g_cfg.gl.gl_renderer.empty() || !g_cfg.gl.vk_device_name.empty())) {
         return true;
     }
     return false;

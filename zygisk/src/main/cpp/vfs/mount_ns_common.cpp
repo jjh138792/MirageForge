@@ -63,6 +63,7 @@ namespace mirage {
 
 namespace {
 
+constexpr int          kMaxUnixCmsgFds       = 4;
 constexpr unsigned int kFsopenCloexec        = 0x00000001u;
 constexpr unsigned int kFsconfigSetString    = 1u;
 constexpr unsigned int kFsconfigCmdCreate    = 6u;
@@ -136,6 +137,64 @@ inline void close_live_items(std::vector<LiveVfsItem> &items) noexcept {
         }
     }
     items.clear();
+}
+
+// 防符号链接劫持与非 root 预占目录：创建或校验目录为 root 所有的真实目录
+bool ensure_root_owned_dir(const char *path, mode_t mode) noexcept {
+    if (!path || path[0] != '/') return false;
+    if (mkdir(path, mode) != 0 && errno != EEXIST) {
+        return false;
+    }
+    struct stat st{};
+    if (lstat(path, &st) != 0) return false;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != 0) {
+        errno = EPERM;
+        return false;
+    }
+    chmod(path, mode);
+    return true;
+}
+
+void read_host_meminfo_extras_raw(
+    uint64_t *out_buffers_kb,
+    uint64_t *out_swap_cached_kb,
+    uint64_t *out_swap_total_kb,
+    uint64_t *out_swap_free_kb) noexcept {
+    *out_buffers_kb     = 0;
+    *out_swap_cached_kb = 0;
+    *out_swap_total_kb  = 0;
+    *out_swap_free_kb   = 0;
+
+    int fd = open("/proc/meminfo", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = '\0';
+
+    const char *p = buf;
+    while (*p) {
+        const char *eol = std::strchr(p, '\n');
+        size_t len = eol ? static_cast<size_t>(eol - p) : std::strlen(p);
+
+        auto parse_if = [&](const char *prefix, size_t plen, uint64_t *dst) {
+            if (len > plen && std::memcmp(p, prefix, plen) == 0) {
+                const char *q = p + plen;
+                while (q < p + len && (*q == ' ' || *q == '\t')) ++q;
+                *dst = static_cast<uint64_t>(std::strtoull(q, nullptr, 10));
+            }
+        };
+
+        parse_if("Buffers:", 8, out_buffers_kb);
+        parse_if("SwapCached:", 11, out_swap_cached_kb);
+        parse_if("SwapTotal:", 10, out_swap_total_kb);
+        parse_if("SwapFree:", 9, out_swap_free_kb);
+
+        if (!eol) break;
+        p = eol + 1;
+    }
 }
 
 void cleanup_tier3_dir_safe(const std::string &dir_path) {
@@ -567,6 +626,53 @@ void sweep_stage_root(const char *root_dir, bool remove_root_if_empty) {
 
 } // namespace
 
+bool is_safe_prop_mount_target(const char *path) noexcept {
+    if (!path) return false;
+    size_t len = std::strlen(path);
+    if (len == 0 || len >= 256) return false;
+
+    const char *rest = nullptr;
+    if (std::strncmp(path, "/dev/__properties__/", 20) == 0) {
+        rest = path + 20;
+    } else if (std::strncmp(path, "/__properties__/", 16) == 0) {
+        rest = path + 16;
+    } else {
+        return false;
+    }
+    if (rest[0] == '\0') return false;
+    // 属性分区文件均为 /dev/__properties__/<ctx> 一级扁平节点，拒绝任何子目录斜杠或 ..
+    for (const char *p = rest; *p != '\0'; ++p) {
+        if (*p == '/' || (*p == '.' && p[1] == '.')) return false;
+        if (static_cast<unsigned char>(*p) <= 0x20) return false;
+    }
+    return true;
+}
+
+bool is_safe_vfs_mount_target(const char *path) noexcept {
+    if (!path || path[0] != '/') return false;
+    if (std::strstr(path, "..") != nullptr || std::strstr(path, "//") != nullptr) {
+        return false;
+    }
+    static const char *const kAllowedVfsTargets[] = {
+        "/proc/cpuinfo",
+        "/proc/meminfo",
+        "/proc/ddr_info",
+        "/proc/version",
+        "/proc/sys/kernel/osrelease",
+        "/sys/devices/soc0/soc_id",
+        "/sys/devices/soc0/family",
+        "/sys/devices/soc0/machine",
+        "/sys/devices/system/chip-info/ddr_info",
+        "/sys/devices/system/chip-info/ddr_type",
+        "/sys/devices/system/chip-info/ddr_size",
+        "/sys/firmware/devicetree/base/memory/ddr_device_type",
+    };
+    for (const char *allowed : kAllowedVfsTargets) {
+        if (std::strcmp(path, allowed) == 0) return true;
+    }
+    return false;
+}
+
 void remove_dir_recursive_shallow(const std::string &path, int depth) {
     if (depth > 4) return;
     DIR *dir = opendir(path.c_str());
@@ -590,7 +696,8 @@ void remove_dir_recursive_shallow(const std::string &path, int depth) {
 }
 
 bool send_fds_over_unix(int sock, uint8_t tag, const int *fds, int fd_count) noexcept {
-    if (sock < 0 || fd_count < 0 || fd_count > 4) return false;
+    if (sock < 0 || fd_count < 0 || fd_count > kMaxUnixCmsgFds) return false;
+    if (fd_count > 0 && !fds) return false;
 
     struct msghdr msg{};
     struct iovec iov{};
@@ -600,11 +707,11 @@ bool send_fds_over_unix(int sock, uint8_t tag, const int *fds, int fd_count) noe
     msg.msg_iovlen = 1;
 
     union {
-        char buf[CMSG_SPACE(sizeof(int) * 4)];
+        char buf[CMSG_SPACE(sizeof(int) * kMaxUnixCmsgFds)];
         struct cmsghdr align;
     } cmsg_u{};
 
-    if (fd_count > 0 && fds != nullptr) {
+    if (fd_count > 0) {
         msg.msg_control = cmsg_u.buf;
         msg.msg_controllen = CMSG_SPACE(sizeof(int) * static_cast<size_t>(fd_count));
         struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
@@ -622,7 +729,7 @@ bool send_fds_over_unix(int sock, uint8_t tag, const int *fds, int fd_count) noe
 }
 
 int recv_fds_over_unix(int sock, uint8_t *out_tag, int *out_fds, int max_fds) noexcept {
-    if (sock < 0 || !out_tag) return -1;
+    if (sock < 0 || !out_tag || max_fds < 0 || (max_fds > 0 && !out_fds)) return -1;
     for (int i = 0; i < max_fds; ++i) out_fds[i] = -1;
 
     uint8_t tag = 0;
@@ -634,7 +741,7 @@ int recv_fds_over_unix(int sock, uint8_t *out_tag, int *out_fds, int max_fds) no
     msg.msg_iovlen = 1;
 
     union {
-        char buf[CMSG_SPACE(sizeof(int) * 4)];
+        char buf[CMSG_SPACE(sizeof(int) * kMaxUnixCmsgFds)];
         struct cmsghdr align;
     } cmsg_u{};
     msg.msg_control = cmsg_u.buf;
@@ -650,10 +757,11 @@ int recv_fds_over_unix(int sock, uint8_t *out_tag, int *out_fds, int max_fds) no
     int got = 0;
     for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
         if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-            size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
+            if (cmsg->cmsg_len < CMSG_LEN(0)) continue;
+            size_t data_len = static_cast<size_t>(cmsg->cmsg_len) - CMSG_LEN(0);
             int total = static_cast<int>(data_len / sizeof(int));
-            int tmp[8];
-            if (total > 8) total = 8;
+            if (total > kMaxUnixCmsgFds) total = kMaxUnixCmsgFds;
+            int tmp[kMaxUnixCmsgFds];
             std::memcpy(tmp, CMSG_DATA(cmsg), static_cast<size_t>(total) * sizeof(int));
             for (int i = 0; i < total; ++i) {
                 if (got < max_fds) {
@@ -680,15 +788,18 @@ std::string format_meminfo_fixed_width(int ram_gb, int jitter_permille) {
     uint64_t mapped_kb  = (total_kb * 8ULL) / 100ULL;
     uint64_t shmem_kb   = (total_kb * 2ULL) / 100ULL;
 
+    uint64_t buffers_kb = 0, swap_cached_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
+    read_host_meminfo_extras_raw(&buffers_kb, &swap_cached_kb, &swap_total_kb, &swap_free_kb);
+
     char buf[1024];
     int n = std::snprintf(
         buf, sizeof(buf),
         "MemTotal:     %10llu kB\n"
         "MemFree:      %10llu kB\n"
         "MemAvailable: %10llu kB\n"
-        "Buffers:          184320 kB\n"
+        "Buffers:      %10llu kB\n"
         "Cached:       %10llu kB\n"
-        "SwapCached:            0 kB\n"
+        "SwapCached:   %10llu kB\n"
         "Active:       %10llu kB\n"
         "Inactive:     %10llu kB\n"
         "Shmem:        %10llu kB\n"
@@ -697,12 +808,14 @@ std::string format_meminfo_fixed_width(int ram_gb, int jitter_permille) {
         "SReclaimable: %10llu kB\n"
         "SUnreclaim:   %10llu kB\n"
         "Mapped:       %10llu kB\n"
-        "SwapTotal:       8388608 kB\n"
-        "SwapFree:        8126464 kB\n",
+        "SwapTotal:    %10llu kB\n"
+        "SwapFree:     %10llu kB\n",
         static_cast<unsigned long long>(total_kb),
         static_cast<unsigned long long>(free_kb),
         static_cast<unsigned long long>(avail_kb),
+        static_cast<unsigned long long>(buffers_kb),
         static_cast<unsigned long long>(cached_kb),
+        static_cast<unsigned long long>(swap_cached_kb),
         static_cast<unsigned long long>(active_kb),
         static_cast<unsigned long long>(inactive_kb),
         static_cast<unsigned long long>(shmem_kb),
@@ -710,7 +823,9 @@ std::string format_meminfo_fixed_width(int ram_gb, int jitter_permille) {
         static_cast<unsigned long long>(sreclaim_kb + sunreclaim_kb),
         static_cast<unsigned long long>(sreclaim_kb),
         static_cast<unsigned long long>(sunreclaim_kb),
-        static_cast<unsigned long long>(mapped_kb)
+        static_cast<unsigned long long>(mapped_kb),
+        static_cast<unsigned long long>(swap_total_kb),
+        static_cast<unsigned long long>(swap_free_kb)
     );
     return (n > 0) ? std::string(buf, static_cast<size_t>(n)) : "";
 }
@@ -768,7 +883,7 @@ bool mkdir_vfs_labeled(const char *path, bool force_ctx_mounted) noexcept {
 }
 
 bool write_vfs_small_file(const char *path, const char *data, size_t len, bool force_ctx_mounted) noexcept {
-    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
+    int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0444);
     if (fd < 0) return false;
     size_t off = 0;
     while (off < len) {
@@ -875,7 +990,7 @@ uint8_t try_prepare_tier1_anon_stage(
     if (mount_anon_tmpfs_onto_anchor(anchor, /*force_ctx=*/false, out_fail_stage, out_errno)) {
         char probe_f[64];
         std::snprintf(probe_f, sizeof(probe_f), "%s/.p", anchor);
-        int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
+        int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0444);
         if (pfd >= 0) {
             close(pfd);
             int probe_tfd = -1;
@@ -970,16 +1085,15 @@ uint8_t prepare_fallback_stage_dir_in_worker(
     if (!out_stage_dir || out_cap < 64) return STAGE_MODE_NONE;
     out_stage_dir[0] = '\0';
 
-    if (root_slave) {
-        mkdir(PRIVATE_STAGE_ROOT, 0700);
+    if (root_slave && ensure_root_owned_dir(PRIVATE_STAGE_ROOT, 0700)) {
         char t2_dir[160];
         std::snprintf(t2_dir, sizeof(t2_dir), "%s/%d_u", PRIVATE_STAGE_ROOT, app_pid);
-        if (mkdir(t2_dir, 0755) == 0 || errno == EEXIST) {
+        if (ensure_root_owned_dir(t2_dir, 0755)) {
             if (mount("tmpfs", t2_dir, "tmpfs", MS_NOSUID | MS_NODEV, "size=16M,mode=0755") == 0) {
                 mount(nullptr, t2_dir, nullptr, MS_PRIVATE, nullptr);
                 char probe_f[192];
                 std::snprintf(probe_f, sizeof(probe_f), "%s/.p", t2_dir);
-                int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
+                int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0444);
                 if (pfd >= 0) {
                     close(pfd);
                     if (lsetxattr(probe_f, "security.selinux", kSysFileCtx, kCtxLen, 0) == 0) {
@@ -1004,28 +1118,32 @@ uint8_t prepare_fallback_stage_dir_in_worker(
         }
     }
 
-    mkdir(TIER3_STAGE_ROOT, 0755);
-    char t3_dir[160];
-    std::snprintf(t3_dir, sizeof(t3_dir), "%s/%d_u", TIER3_STAGE_ROOT, app_pid);
-    if (mkdir(t3_dir, 0755) == 0 || errno == EEXIST) {
-        char probe_f[192];
-        std::snprintf(probe_f, sizeof(probe_f), "%s/.p", t3_dir);
-        int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0444);
-        if (pfd >= 0) {
-            close(pfd);
-            if (lsetxattr(probe_f, "security.selinux", kSysFileCtx, kCtxLen, 0) == 0) {
+    if (ensure_root_owned_dir(TIER3_STAGE_ROOT, 0755)) {
+        char t3_dir[160];
+        std::snprintf(t3_dir, sizeof(t3_dir), "%s/%d_u", TIER3_STAGE_ROOT, app_pid);
+        if (ensure_root_owned_dir(t3_dir, 0755)) {
+            char probe_f[192];
+            std::snprintf(probe_f, sizeof(probe_f), "%s/.p", t3_dir);
+            int pfd = open(probe_f, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0444);
+            if (pfd >= 0) {
+                close(pfd);
+                if (lsetxattr(probe_f, "security.selinux", kSysFileCtx, kCtxLen, 0) == 0) {
+                    unlink(probe_f);
+                    std::snprintf(out_stage_dir, out_cap, "%s", t3_dir);
+                    return STAGE_MODE_DATA_XATTR;
+                }
+                *out_fail_stage = 4;
+                *out_errno = errno;
                 unlink(probe_f);
-                std::snprintf(out_stage_dir, out_cap, "%s", t3_dir);
-                return STAGE_MODE_DATA_XATTR;
+            } else {
+                *out_fail_stage = 4;
+                *out_errno = errno;
             }
-            *out_fail_stage = 4;
-            *out_errno = errno;
-            unlink(probe_f);
+            rmdir(t3_dir);
         } else {
             *out_fail_stage = 4;
             *out_errno = errno;
         }
-        rmdir(t3_dir);
     } else {
         *out_fail_stage = 4;
         *out_errno = errno;

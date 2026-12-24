@@ -22,7 +22,13 @@ fn parse_fingerprint_type_tags(fp: &str) -> Option<(&str, &str)> {
 }
 
 fn is_blocked_custom_prop(key: &str, sdk_spoof: bool) -> bool {
-    if key.is_empty() || key.contains("lcd_density") || key.ends_with(".dpi") {
+    // 严格拦截任何含 ':' 或控制/空白字符的键，杜绝 CUSTOM_PROPS 注入 META:/GLES:/VFS:/PROP_PATCH: 等内部控制指令
+    if key.is_empty()
+        || key.contains(':')
+        || key.bytes().any(|b| b <= 0x20)
+        || key.contains("lcd_density")
+        || key.ends_with(".dpi")
+    {
         return true;
     }
     if !sdk_spoof
@@ -306,12 +312,8 @@ pub fn compile_modular_conf(tpl: &DeviceTemplate, route: &AppRoute) -> String {
         push_kv(&mut lines, "VERSION:INCREMENTAL", &tpl.incremental);
         push_kv(&mut lines, "VERSION:SECURITY_PATCH", &tpl.security_patch);
         if effective_sdk_spoof {
-            if !tpl.sdk_int.trim().is_empty() {
-                push_kv(&mut lines, "VERSION:CODENAME", "REL");
-                push_kv(&mut lines, "VERSION:PREVIEW_SDK_INT", "0");
-                push_kv(&mut lines, "VERSION:SDK_INT", &tpl.sdk_int);
-                push_kv(&mut lines, "VERSION:DEVICE_INITIAL_SDK_INT", &tpl.sdk_int);
-            }
+            // 严格只输出用户实填的 SDK_INT 与 RELEASE，不再自动补写 CODENAME / PREVIEW_SDK_INT / DEVICE_INITIAL_SDK_INT
+            push_kv(&mut lines, "VERSION:SDK_INT", &tpl.sdk_int);
             push_kv(&mut lines, "VERSION:RELEASE", &tpl.release);
         }
 
@@ -415,6 +417,8 @@ mod tests {
             board: "sun".into(),
             hardware: "qcom".into(),
             characteristics: "tablet".into(),
+            release: "15".into(),
+            sdk_int: "35".into(),
             soc_manufacturer: "Qualcomm".into(),
             soc_model: "SM8750-AB".into(),
             cpu_hardware: "Qualcomm Technologies, Inc SM8750".into(),
@@ -426,7 +430,9 @@ mod tests {
             ddr_vendor: "SKhynix".into(),
             kernel_release: "6.6.30-android15".into(),
             kernel_version: "#1 SMP PREEMPT".into(),
-            custom_props: "ro.product.odm.model=CUSTOM_ODM\nro.debuggable=0".into(),
+            gl_vendor: "Qualcomm".into(),
+            gl_renderer: "Adreno (TM) 830".into(),
+            custom_props: "ro.product.odm.model=CUSTOM_ODM\nro.debuggable=0\nMETA:ENABLE_GL=1\nGLES:REFRESH_RATE=144\nVFS:RAM_GB=32\nPROP_PATCH:ro.fake.k=1".into(),
             ..DeviceTemplate::default()
         }
     }
@@ -458,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn test_build_only_isolation_and_patch_only_tags() {
+    fn test_build_only_isolation_and_custom_prefix_blocking() {
         let tpl = sample_tpl();
         let mut r = base_route();
         r.normalize();
@@ -466,23 +472,60 @@ mod tests {
 
         assert!(conf.contains("META:ENABLE_BUILD=1\n"));
         assert!(conf.contains("META:ENABLE_PROP=1\n"));
+        assert!(conf.contains("META:ENABLE_GL=0\n"));
         assert!(conf.contains("META:VFS_MODE=off\n"));
         assert!(conf.contains("ro.product.model=2410DPN6CC\n"));
         assert!(conf.contains("ro.product.board=sun\n"));
         assert!(conf.contains("ro.hardware=qcom\n"));
         assert!(conf.contains("ro.build.characteristics=tablet\n"));
-        // 分区变体自动标为 PROP_PATCH:
         assert!(conf.contains("PROP_PATCH:ro.product.vendor.model=2410DPN6CC\n"));
-        // 用户显式在 CUSTOM_PROPS 写的键自动升级为可尾插且不重复输出 PROP_PATCH:
         assert!(!conf.contains("PROP_PATCH:ro.product.odm.model="));
         assert!(conf.contains("ro.product.odm.model=CUSTOM_ODM\n"));
         assert!(conf.contains("ro.debuggable=0\n"));
+        // CUSTOM_PROPS 中的内部控制前缀必须全部拦截
+        assert!(!conf.contains("META:ENABLE_GL=1\n"));
+        assert!(!conf.contains("GLES:REFRESH_RATE=144\n"));
+        assert!(!conf.contains("VFS:RAM_GB=32\n"));
+        assert!(!conf.contains("PROP_PATCH:ro.fake.k=1\n"));
         // CPU / Mem 关掉时绝不从侧门泄漏
         assert!(!conf.contains("ro.soc.model="));
         assert!(!conf.contains("BUILD:SOC_MODEL="));
         assert!(!conf.contains("ro.boot.hardware.ddr="));
         assert!(!conf.contains("VFS:RAM_GB="));
         assert!(!conf.contains("VFS:KERNEL_RELEASE="));
+    }
+
+    #[test]
+    fn test_gpu_only_never_activates_vfs() {
+        let tpl = sample_tpl();
+        let mut r = base_route();
+        r.build = false;
+        r.gl = true;
+        r.vfs_mode = "mount_ns".into();
+        r.normalize();
+
+        assert!(!r.has_any_file_domain());
+        let conf = compile_modular_conf(&tpl, &r);
+        assert!(conf.contains("META:ENABLE_GL=1\n"));
+        assert!(conf.contains("META:VFS_MODE=off\n"));
+        assert!(conf.contains("META:ENABLE_VFS=0\n"));
+        assert!(conf.contains("META:ENABLE_MOUNT_NS=0\n"));
+        assert!(conf.contains("GLES:RENDERER=Adreno (TM) 830\n"));
+    }
+
+    #[test]
+    fn test_sdk_spoof_no_fabricated_fields() {
+        let tpl = sample_tpl();
+        let mut r = base_route();
+        r.sdk_spoof = true;
+        r.normalize();
+
+        let conf = compile_modular_conf(&tpl, &r);
+        assert!(conf.contains("VERSION:SDK_INT=35\n"));
+        assert!(conf.contains("VERSION:RELEASE=15\n"));
+        assert!(!conf.contains("VERSION:CODENAME="));
+        assert!(!conf.contains("VERSION:PREVIEW_SDK_INT="));
+        assert!(!conf.contains("VERSION:DEVICE_INITIAL_SDK_INT="));
     }
 
     #[test]

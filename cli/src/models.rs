@@ -516,7 +516,7 @@ impl AppRoute {
     }
 
     pub fn has_any_file_domain(&self) -> bool {
-        self.cpu || self.mem || self.gl
+        self.cpu || self.mem
     }
 
     pub fn normalize(&mut self) {
@@ -730,7 +730,7 @@ impl AutoSpoofConfig {
             self.cpu_mode = "minimal".into();
         }
         self.vfs_mode = sanitize_vfs_mode(&self.vfs_mode);
-        let any_file = self.cpu || self.mem || self.gl;
+        let any_file = self.cpu || self.mem;
         self.vfs_nodes = any_file && self.vfs_mode != "off";
         self.mount_ns = self.vfs_nodes && self.vfs_mode == "mount_ns";
         self.refresh_rate = sanitize_refresh_rate(self.refresh_rate);
@@ -746,7 +746,7 @@ impl AutoSpoofConfig {
     }
 
     pub fn build_route_for(&self, pkg: &str) -> AppRoute {
-        let effective_vfs_mode = if self.cpu || self.mem || self.gl {
+        let effective_vfs_mode = if self.cpu || self.mem {
             self.vfs_mode.clone()
         } else {
             "off".into()

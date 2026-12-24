@@ -67,6 +67,36 @@ jmethodID g_mid_creator_from_parcel = nullptr;
 jmethodID g_mid_di_write            = nullptr;
 std::atomic<uint32_t> g_dm_probe_hits{0};
 
+void cleanup_common_refs(JNIEnv *env) noexcept {
+    if (!env) return;
+    if (g_cls_parcel) { env->DeleteGlobalRef(g_cls_parcel); g_cls_parcel = nullptr; }
+    if (g_cls_binder_proxy) { env->DeleteGlobalRef(g_cls_binder_proxy); g_cls_binder_proxy = nullptr; }
+}
+
+void cleanup_am_refs(JNIEnv *env) noexcept {
+    if (env && g_cls_memory_info) {
+        env->DeleteGlobalRef(g_cls_memory_info);
+        g_cls_memory_info = nullptr;
+    }
+    g_tx_get_memory_info = -1;
+}
+
+void cleanup_pm_refs(JNIEnv *env) noexcept {
+    if (env && g_jstr_ipm_desc) {
+        env->DeleteGlobalRef(g_jstr_ipm_desc);
+        g_jstr_ipm_desc = nullptr;
+    }
+    g_tx_has_system_feature = -1;
+}
+
+void cleanup_dm_refs(JNIEnv *env) noexcept {
+    if (env) {
+        if (g_obj_di_creator) { env->DeleteGlobalRef(g_obj_di_creator); g_obj_di_creator = nullptr; }
+        if (g_cls_display_info) { env->DeleteGlobalRef(g_cls_display_info); g_cls_display_info = nullptr; }
+    }
+    g_tx_get_display_info = -1;
+}
+
 std::string get_binder_proxy_desc(JNIEnv *env, jobject binder_proxy) {
     auto desc_obj = static_cast<jstring>(env->CallObjectMethod(binder_proxy, g_mid_bp_get_desc));
     if (env->ExceptionCheck()) {
@@ -85,10 +115,13 @@ std::string get_binder_proxy_desc(JNIEnv *env, jobject binder_proxy) {
 }
 
 // ============================================================================
-// Route 1: IActivityManager.getMemoryInfo（真实已用内存扣减法）
+// Route 1: IActivityManager.getMemoryInfo（真实已用内存扣减法 + 独立暂存 Parcel 原子回写）
 // ============================================================================
 void handle_am_get_memory_info_reply(JNIEnv *env, jobject replyObj) {
-    if (!g_cls_memory_info || !replyObj) return;
+    if (!g_cls_memory_info || !replyObj || !g_mid_parcel_obtain || !g_mid_parcel_recycle ||
+        !g_mid_parcel_data_size || !g_mid_parcel_append_from) {
+        return;
+    }
 
     jint orig_pos = env->CallIntMethod(replyObj, g_mid_parcel_data_pos);
     if (env->ExceptionCheck()) {
@@ -173,48 +206,60 @@ void handle_am_get_memory_info_reply(JNIEnv *env, jobject replyObj) {
         env->SetLongField(mem_info, g_fid_meminfo_advertised, static_cast<jlong>(phys_bytes));
     }
 
-    env->CallVoidMethod(replyObj, g_mid_parcel_set_size, static_cast<jint>(0));
-    env->CallVoidMethod(replyObj, g_mid_parcel_set_pos, static_cast<jint>(0));
-    env->CallVoidMethod(replyObj, g_mid_parcel_write_no_ex);
-    env->CallVoidMethod(replyObj, g_mid_parcel_write_int, static_cast<jint>(1));
-    env->CallVoidMethod(mem_info, g_mid_meminfo_write, replyObj, static_cast<jint>(1));
-    env->CallVoidMethod(replyObj, g_mid_parcel_set_pos, static_cast<jint>(0));
+    // 先在独立暂存 Parcel 中重序列化，确认无异常后再原子替换 replyObj（失败零破坏）
+    jobject tmp_parcel = env->CallStaticObjectMethod(g_cls_parcel, g_mid_parcel_obtain);
+    if (env->ExceptionCheck() || !tmp_parcel) {
+        env->DeleteLocalRef(mem_info);
+        restore_pos();
+        return;
+    }
 
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-    } else if (__builtin_expect(g_cfg.probe.enabled, 0)) {
+    bool committed = false;
+    env->CallVoidMethod(tmp_parcel, g_mid_parcel_write_no_ex);
+    env->CallVoidMethod(tmp_parcel, g_mid_parcel_write_int, static_cast<jint>(1));
+    env->CallVoidMethod(mem_info, g_mid_meminfo_write, tmp_parcel, static_cast<jint>(1));
+    jint tmp_sz = env->CallIntMethod(tmp_parcel, g_mid_parcel_data_size);
+
+    if (!env->ExceptionCheck() && tmp_sz > 0) {
+        env->CallVoidMethod(replyObj, g_mid_parcel_set_size, static_cast<jint>(0));
+        env->CallVoidMethod(replyObj, g_mid_parcel_set_pos, static_cast<jint>(0));
+        env->CallVoidMethod(replyObj, g_mid_parcel_append_from, tmp_parcel, static_cast<jint>(0), tmp_sz);
+        env->CallVoidMethod(replyObj, g_mid_parcel_set_pos, static_cast<jint>(0));
+        if (!env->ExceptionCheck()) {
+            committed = true;
+        } else {
+            env->ExceptionClear();
+        }
+    } else {
+        restore_pos();
+    }
+
+    env->CallVoidMethod(tmp_parcel, g_mid_parcel_recycle);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(tmp_parcel);
+    env->DeleteLocalRef(mem_info);
+
+    if (committed && __builtin_expect(g_cfg.probe.enabled, 0)) {
         emit_probe("AM_MEMINFO", "ActivityManager.getMemoryInfo",
                    std::to_string(g_cfg.vfs.ram_gb) + "GB (avail=" +
                        std::to_string(target_avail / (1024ULL * 1024ULL)) + "MB)");
     }
-
-    env->DeleteLocalRef(mem_info);
 }
 
 // ============================================================================
 // Route 2: IPackageManager.hasSystemFeature(String name, int version)
-// 严格按显式开启的 HDR 或已填写参数的 GLES/Vulkan FULL 放行，空配置绝不介入
+// 严格仅服务用户显式开启的 HDR 伪装，绝不因 GPU 模式擅自伪造任何 OpenGL/Vulkan 系统特性
 // ============================================================================
-bool should_override_pm_feature(const std::string &feat, jint ver) noexcept {
-    if ((g_cfg.build.enabled || g_cfg.gl.enabled) &&
-        g_cfg.gl.enable_hdr_spoof &&
-        feat == "android.hardware.display.hdr") {
-        return true;
-    }
-    if (g_cfg.gl.enabled && g_cfg.gl.gpu_mode == GpuSpoofMode::FULL) {
-        if (g_cfg.gl.has_any_gles() && feat == "android.hardware.opengles.aep") {
-            return true;
-        }
-        if (g_cfg.gl.has_any_vulkan()) {
-            if (feat == "android.hardware.vulkan.level" && ver <= 1) return true;
-            if (feat == "android.hardware.vulkan.compute" && ver <= 0) return true;
-        }
-    }
-    return false;
+bool should_override_pm_feature(const std::string &feat, jint /*ver*/) noexcept {
+    return (g_cfg.build.enabled || g_cfg.gl.enabled) &&
+           g_cfg.gl.enable_hdr_spoof &&
+           feat == "android.hardware.display.hdr";
 }
 
 void handle_pm_has_system_feature_reply(JNIEnv *env, jobject dataObj, jobject replyObj) {
-    if (!dataObj || !replyObj || !g_jstr_ipm_desc || !g_mid_parcel_enforce_iface || !g_mid_parcel_read_str) {
+    if (!dataObj || !replyObj || !g_jstr_ipm_desc || !g_mid_parcel_enforce_iface ||
+        !g_mid_parcel_read_str || !g_mid_parcel_obtain || !g_mid_parcel_recycle ||
+        !g_mid_parcel_data_size || !g_mid_parcel_append_from) {
         return;
     }
 
@@ -277,15 +322,36 @@ void handle_pm_has_system_feature_reply(JNIEnv *env, jobject dataObj, jobject re
         return;
     }
 
-    env->CallVoidMethod(replyObj, g_mid_parcel_set_size, static_cast<jint>(0));
-    env->CallVoidMethod(replyObj, g_mid_parcel_set_pos, static_cast<jint>(0));
-    env->CallVoidMethod(replyObj, g_mid_parcel_write_no_ex);
-    env->CallVoidMethod(replyObj, g_mid_parcel_write_int, static_cast<jint>(1));
-    env->CallVoidMethod(replyObj, g_mid_parcel_set_pos, static_cast<jint>(0));
+    jobject tmp_parcel = env->CallStaticObjectMethod(g_cls_parcel, g_mid_parcel_obtain);
+    if (env->ExceptionCheck() || !tmp_parcel) {
+        restore_reply();
+        return;
+    }
 
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-    } else if (__builtin_expect(g_cfg.probe.enabled, 0)) {
+    bool committed = false;
+    env->CallVoidMethod(tmp_parcel, g_mid_parcel_write_no_ex);
+    env->CallVoidMethod(tmp_parcel, g_mid_parcel_write_int, static_cast<jint>(1));
+    jint tmp_sz = env->CallIntMethod(tmp_parcel, g_mid_parcel_data_size);
+
+    if (!env->ExceptionCheck() && tmp_sz > 0) {
+        env->CallVoidMethod(replyObj, g_mid_parcel_set_size, static_cast<jint>(0));
+        env->CallVoidMethod(replyObj, g_mid_parcel_set_pos, static_cast<jint>(0));
+        env->CallVoidMethod(replyObj, g_mid_parcel_append_from, tmp_parcel, static_cast<jint>(0), tmp_sz);
+        env->CallVoidMethod(replyObj, g_mid_parcel_set_pos, static_cast<jint>(0));
+        if (!env->ExceptionCheck()) {
+            committed = true;
+        } else {
+            env->ExceptionClear();
+        }
+    } else {
+        restore_reply();
+    }
+
+    env->CallVoidMethod(tmp_parcel, g_mid_parcel_recycle);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(tmp_parcel);
+
+    if (committed && __builtin_expect(g_cfg.probe.enabled, 0)) {
         emit_probe("PM_FEATURE", feat_name, "true (ver=" + std::to_string(feat_ver) + ")");
     }
 }
@@ -339,7 +405,6 @@ void handle_dm_get_display_info_reply(JNIEnv *env, jobject replyObj) {
         return;
     }
 
-    // 先在独立暂存 Parcel 完成重序列化，确认无异常后再原子回写 replyObj（失败零破坏）
     jobject tmp_parcel = env->CallStaticObjectMethod(g_cls_parcel, g_mid_parcel_obtain);
     if (env->ExceptionCheck() || !tmp_parcel) {
         env->DeleteLocalRef(di);
@@ -462,7 +527,10 @@ bool init_binder_common_refs(JNIEnv *env) {
     g_cls_binder_proxy = static_cast<jclass>(env->NewGlobalRef(bp_local));
     env->DeleteLocalRef(p_local);
     env->DeleteLocalRef(bp_local);
-    if (!g_cls_parcel || !g_cls_binder_proxy) return false;
+    if (!g_cls_parcel || !g_cls_binder_proxy) {
+        cleanup_common_refs(env);
+        return false;
+    }
 
     g_mid_parcel_obtain        = env->GetStaticMethodID(g_cls_parcel, "obtain", "()Landroid/os/Parcel;");
     g_mid_parcel_recycle       = env->GetMethodID(g_cls_parcel, "recycle", "()V");
@@ -479,10 +547,13 @@ bool init_binder_common_refs(JNIEnv *env) {
     g_mid_bp_get_desc          = env->GetMethodID(g_cls_binder_proxy, "getInterfaceDescriptor", "()Ljava/lang/String;");
 
     if (env->ExceptionCheck() ||
-        !g_mid_parcel_data_pos || !g_mid_parcel_set_pos || !g_mid_parcel_set_size ||
+        !g_mid_parcel_obtain || !g_mid_parcel_recycle ||
+        !g_mid_parcel_data_pos || !g_mid_parcel_data_size ||
+        !g_mid_parcel_set_pos || !g_mid_parcel_set_size || !g_mid_parcel_append_from ||
         !g_mid_parcel_read_int || !g_mid_parcel_write_no_ex || !g_mid_parcel_write_int ||
         !g_mid_bp_get_desc) {
         env->ExceptionClear();
+        cleanup_common_refs(env);
         return false;
     }
     return true;
@@ -512,6 +583,7 @@ bool init_am_meminfo_route(JNIEnv *env) {
         !g_mid_meminfo_ctor || !g_mid_meminfo_read || !g_mid_meminfo_write ||
         !g_fid_meminfo_avail || !g_fid_meminfo_total || !g_fid_meminfo_thresh) {
         env->ExceptionClear();
+        cleanup_am_refs(env);
         return false;
     }
 
@@ -546,10 +618,6 @@ bool init_pm_feature_route(JNIEnv *env) {
 }
 
 bool init_dm_display_info_route(JNIEnv *env) {
-    if (!g_mid_parcel_obtain || !g_mid_parcel_recycle ||
-        !g_mid_parcel_data_size || !g_mid_parcel_append_from) {
-        return false;
-    }
     jint tx_code = resolve_stub_tx_code(
         env, "android/hardware/display/IDisplayManager$Stub", "TRANSACTION_getDisplayInfo");
     if (tx_code <= 0) return false;
@@ -567,20 +635,26 @@ bool init_dm_display_info_route(JNIEnv *env) {
         g_cls_display_info, "CREATOR", "Landroid/os/Parcelable$Creator;");
     if (env->ExceptionCheck() || !creator_fid) {
         env->ExceptionClear();
+        cleanup_dm_refs(env);
         return false;
     }
     jobject creator_local = env->GetStaticObjectField(g_cls_display_info, creator_fid);
     if (env->ExceptionCheck() || !creator_local) {
         env->ExceptionClear();
+        cleanup_dm_refs(env);
         return false;
     }
     g_obj_di_creator = env->NewGlobalRef(creator_local);
     env->DeleteLocalRef(creator_local);
-    if (!g_obj_di_creator) return false;
+    if (!g_obj_di_creator) {
+        cleanup_dm_refs(env);
+        return false;
+    }
 
     jclass creator_cls = env->FindClass("android/os/Parcelable$Creator");
     if (env->ExceptionCheck() || !creator_cls) {
         env->ExceptionClear();
+        cleanup_dm_refs(env);
         return false;
     }
     g_mid_creator_from_parcel = env->GetMethodID(
@@ -590,6 +664,7 @@ bool init_dm_display_info_route(JNIEnv *env) {
 
     if (env->ExceptionCheck() || !g_mid_creator_from_parcel || !g_mid_di_write) {
         env->ExceptionClear();
+        cleanup_dm_refs(env);
         return false;
     }
 
@@ -604,11 +679,7 @@ bool needs_am_mem_binder_route() noexcept {
 }
 
 bool needs_pm_feature_binder_route() noexcept {
-    bool want_hdr = (g_cfg.build.enabled || g_cfg.gl.enabled) && g_cfg.gl.enable_hdr_spoof;
-    bool want_gpu_full = g_cfg.gl.enabled &&
-                         g_cfg.gl.gpu_mode == GpuSpoofMode::FULL &&
-                         (g_cfg.gl.has_any_gles() || g_cfg.gl.has_any_vulkan());
-    return want_hdr || want_gpu_full;
+    return (g_cfg.build.enabled || g_cfg.gl.enabled) && g_cfg.gl.enable_hdr_spoof;
 }
 
 bool needs_display_binder_route() noexcept {
@@ -631,7 +702,10 @@ bool install_binder_tx_router(zygisk::Api *api, JNIEnv *env) {
     bool am_ready = needs_am_mem_binder_route() && init_am_meminfo_route(env);
     bool pm_ready = needs_pm_feature_binder_route() && init_pm_feature_route(env);
     bool dm_ready = needs_display_binder_route() && init_dm_display_info_route(env);
-    if (!am_ready && !pm_ready && !dm_ready) return false;
+    if (!am_ready && !pm_ready && !dm_ready) {
+        cleanup_common_refs(env);
+        return false;
+    }
 
     JNINativeMethod method = {
         "transactNative",
@@ -641,6 +715,10 @@ bool install_binder_tx_router(zygisk::Api *api, JNIEnv *env) {
     api->hookJniNativeMethods(env, "android/os/BinderProxy", &method, 1);
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
+        cleanup_am_refs(env);
+        cleanup_pm_refs(env);
+        cleanup_dm_refs(env);
+        cleanup_common_refs(env);
         return false;
     }
 
@@ -661,6 +739,11 @@ bool install_binder_tx_router(zygisk::Api *api, JNIEnv *env) {
                        "(tx=" + std::to_string(g_tx_get_display_info) + ")");
         return true;
     }
+
+    cleanup_am_refs(env);
+    cleanup_pm_refs(env);
+    cleanup_dm_refs(env);
+    cleanup_common_refs(env);
     return false;
 }
 

@@ -4,14 +4,19 @@
 
 #include "linker/elf_got_patcher.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cinttypes>
+#include <cstdio>
 #include <cstring>
 #include <elf.h>
 #include <link.h>
+#include <map>
 #include <mutex>
 #include <sys/mman.h>
 #include <unistd.h>
 #include <unordered_set>
+#include <vector>
 #include "core/config.hpp"
 
 namespace mirage {
@@ -19,28 +24,94 @@ namespace mirage {
 namespace {
 
 std::mutex g_direct_got_mtx;
+std::mutex g_got_mprotect_mtx;
 std::atomic<bool> g_direct_got_pending{false};
 std::unordered_set<uintptr_t> g_direct_got_bases;
+
+struct VmaProtEntry {
+    uintptr_t start = 0;
+    uintptr_t end   = 0;
+    int prot        = PROT_READ;
+};
+
+struct PendingSlotPatch {
+    void **slot       = nullptr;
+    void *replacement = nullptr;
+    void **orig_out   = nullptr;
+};
 
 struct DirectGotIterateCtx {
     const GotPatchSpec *specs;
     size_t spec_count;
     const ElfAddrRange *app_ranges;
     size_t app_range_count;
+    const std::vector<VmaProtEntry> *vma_prots;
     uintptr_t page_sz;
     uint64_t char_mask[2]; // 128-bit ASCII 首字符快筛位图
     uint32_t patched_slots;
 };
 
-// 直接基于内存中已有的 PT_GNU_RELRO / PT_LOAD 推算槽位原始页权限，0 文件 I/O
-int infer_slot_prot_from_phdr(const struct dl_phdr_info *info, uintptr_t slot_addr) noexcept {
+std::vector<VmaProtEntry> capture_vma_prot_snapshot() {
+    std::vector<VmaProtEntry> out;
+    FILE *fp = std::fopen("/proc/self/maps", "r");
+    if (!fp) return out;
+
+    out.reserve(256);
+    char line[512];
+    while (std::fgets(line, sizeof(line), fp)) {
+        uintptr_t s = 0, e = 0;
+        char perms[8] = {0};
+        if (std::sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %7s", &s, &e, perms) < 3) {
+            continue;
+        }
+        if (e <= s) continue;
+        int prot = 0;
+        if (perms[0] == 'r') prot |= PROT_READ;
+        if (perms[1] == 'w') prot |= PROT_WRITE;
+        if (perms[2] == 'x') prot |= PROT_EXEC;
+        out.push_back({s, e, prot});
+    }
+    std::fclose(fp);
+    std::sort(out.begin(), out.end(),
+              [](const VmaProtEntry &a, const VmaProtEntry &b) { return a.start < b.start; });
+    return out;
+}
+
+bool lookup_vma_prot(const std::vector<VmaProtEntry> *vmas, uintptr_t addr, int *out_prot) noexcept {
+    if (!vmas || vmas->empty() || !out_prot) return false;
+    auto it = std::upper_bound(
+        vmas->begin(), vmas->end(), addr,
+        [](uintptr_t a, const VmaProtEntry &v) { return a < v.start; });
+    if (it == vmas->begin()) return false;
+    --it;
+    if (addr >= it->start && addr < it->end) {
+        *out_prot = it->prot;
+        return true;
+    }
+    return false;
+}
+
+// 优先查内核 /proc/self/maps 实际页权限；仅在读图失败时回退 PHDR 推算，
+// 且仅当整页完整落在 PT_GNU_RELRO 范围内时才判只读（防止 16KB 页 / 非页对齐尾页误将 .data 改只读）
+int resolve_page_orig_prot(
+    const struct dl_phdr_info *info,
+    const std::vector<VmaProtEntry> *vmas,
+    uintptr_t page_start,
+    uintptr_t slot_addr,
+    uintptr_t page_sz) noexcept {
+    int real_prot = 0;
+    if (lookup_vma_prot(vmas, slot_addr, &real_prot)) {
+        return real_prot;
+    }
+
     uintptr_t base = static_cast<uintptr_t>(info->dlpi_addr);
+    uintptr_t page_end = page_start + page_sz;
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
         const auto &ph = info->dlpi_phdr[i];
         if (ph.p_type == PT_GNU_RELRO) {
             uintptr_t rs = base + ph.p_vaddr;
             uintptr_t re = rs + ph.p_memsz;
-            if (slot_addr >= rs && slot_addr < re) {
+            if (slot_addr >= rs && slot_addr < re && page_start >= (rs & ~(page_sz - 1)) && page_end <= re) {
                 return PROT_READ;
             }
         }
@@ -62,40 +133,44 @@ int infer_slot_prot_from_phdr(const struct dl_phdr_info *info, uintptr_t slot_ad
     return PROT_READ | PROT_WRITE;
 }
 
-bool write_got_slot_fast(
+uint32_t commit_page_got_patches(
     const struct dl_phdr_info *info,
-    void **slot,
-    void *replacement,
-    void **orig_out,
+    const std::vector<VmaProtEntry> *vmas,
+    uintptr_t page_start,
+    const std::vector<PendingSlotPatch> &patches,
     uintptr_t page_sz) noexcept {
-    if (!slot || !replacement) return false;
+    if (patches.empty()) return 0;
 
-    void *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
-    if (cur == replacement) return false;
-
-    if (orig_out && cur != nullptr &&
-        __atomic_load_n(orig_out, __ATOMIC_ACQUIRE) == nullptr) {
-        __atomic_store_n(orig_out, cur, __ATOMIC_RELEASE);
-    }
-
-    uintptr_t slot_addr = reinterpret_cast<uintptr_t>(slot);
-    uintptr_t page_start = slot_addr & ~(page_sz - 1);
-    int orig_prot = infer_slot_prot_from_phdr(info, slot_addr);
+    uintptr_t sample_slot = reinterpret_cast<uintptr_t>(patches[0].slot);
+    int orig_prot = resolve_page_orig_prot(info, vmas, page_start, sample_slot, page_sz);
     bool need_mprotect = (orig_prot & PROT_WRITE) == 0;
 
+    std::lock_guard<std::mutex> mp_lock(g_got_mprotect_mtx);
     if (need_mprotect) {
         if (mprotect(reinterpret_cast<void *>(page_start), static_cast<size_t>(page_sz),
                      PROT_READ | PROT_WRITE) != 0) {
-            return false;
+            return 0;
         }
     }
 
-    __atomic_store_n(slot, replacement, __ATOMIC_RELEASE);
+    uint32_t applied = 0;
+    for (const auto &p : patches) {
+        if (!p.slot || !p.replacement) continue;
+        void *cur = __atomic_load_n(p.slot, __ATOMIC_ACQUIRE);
+        if (cur == p.replacement) continue;
+
+        if (p.orig_out && cur != nullptr &&
+            __atomic_load_n(p.orig_out, __ATOMIC_ACQUIRE) == nullptr) {
+            __atomic_store_n(p.orig_out, cur, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(p.slot, p.replacement, __ATOMIC_RELEASE);
+        ++applied;
+    }
 
     if (need_mprotect) {
         mprotect(reinterpret_cast<void *>(page_start), static_cast<size_t>(page_sz), orig_prot);
     }
-    return true;
+    return applied;
 }
 
 bool is_got_reloc_type(uint32_t r_type) noexcept {
@@ -205,7 +280,9 @@ int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
     }
     if (!symtab || !strtab) return 0;
 
-    auto try_patch_entry = [&](uint32_t sym_idx, uint32_t r_type, uintptr_t r_offset) {
+    std::map<uintptr_t, std::vector<PendingSlotPatch>> page_batches;
+
+    auto collect_patch_entry = [&](uint32_t sym_idx, uint32_t r_type, uintptr_t r_offset) {
         if (sym_idx == 0 || !is_got_reloc_type(r_type)) return;
         const char *sym_name = strtab + symtab[sym_idx].st_name;
         unsigned char c0 = static_cast<unsigned char>(sym_name[0]);
@@ -213,10 +290,13 @@ int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
 
         for (size_t k = 0; k < ctx->spec_count; ++k) {
             if (std::strcmp(sym_name, ctx->specs[k].symbol) == 0) {
-                auto **slot = reinterpret_cast<void **>(base + r_offset);
-                if (write_got_slot_fast(info, slot, ctx->specs[k].replacement, ctx->specs[k].orig_out, ctx->page_sz)) {
-                    ++ctx->patched_slots;
-                }
+                uintptr_t slot_addr = base + r_offset;
+                uintptr_t page_start = slot_addr & ~(ctx->page_sz - 1);
+                page_batches[page_start].push_back({
+                    reinterpret_cast<void **>(slot_addr),
+                    ctx->specs[k].replacement,
+                    ctx->specs[k].orig_out,
+                });
                 break;
             }
         }
@@ -241,7 +321,7 @@ int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
                 ELF32_R_TYPE(arr[i].r_info)
 #endif
             );
-            try_patch_entry(sym_idx, r_type, static_cast<uintptr_t>(arr[i].r_offset));
+            collect_patch_entry(sym_idx, r_type, static_cast<uintptr_t>(arr[i].r_offset));
         }
     };
 
@@ -264,7 +344,7 @@ int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
                 ELF32_R_TYPE(arr[i].r_info)
 #endif
             );
-            try_patch_entry(sym_idx, r_type, static_cast<uintptr_t>(arr[i].r_offset));
+            collect_patch_entry(sym_idx, r_type, static_cast<uintptr_t>(arr[i].r_offset));
         }
     };
 
@@ -274,6 +354,12 @@ int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
     }
     if (rela_tbl && rela_sz > 0) scan_rela(rela_tbl, rela_sz);
     if (rel_tbl && rel_sz > 0) scan_rel(rel_tbl, rel_sz);
+
+    // 按页合批提交：每个 RELRO 页仅执行一次 mprotect(RW -> RO)
+    for (const auto &kv : page_batches) {
+        ctx->patched_slots += commit_page_got_patches(
+            info, ctx->vma_prots, kv.first, kv.second, ctx->page_sz);
+    }
 
     return 0;
 }
@@ -318,11 +404,13 @@ uint32_t apply_direct_got_patches_all(
     for (int pass = 0; pass < kMaxRescanPasses; ++pass) {
         g_direct_got_pending.store(false, std::memory_order_seq_cst);
 
+        std::vector<VmaProtEntry> vma_prots = capture_vma_prot_snapshot();
         DirectGotIterateCtx ctx{
             specs,
             spec_count,
             app_ranges,
             app_range_count,
+            &vma_prots,
             static_cast<uintptr_t>(psz),
             {char_mask[0], char_mask[1]},
             0,

@@ -97,7 +97,7 @@ bool synthesize_vfs_node_on_demand(const std::string &norm, std::string *out_con
         return true;
     }
 
-    // 2. 内存与内核信息域 / CPU soc0 / GPU gpu_model（内部按各域严格门控）
+    // 2. 内存与内核信息域 / CPU soc0（严格按 enable_mem / enable_cpu 门控，不触碰 GPU sysfs）
     if (synthesize_mem_soc_vfs_node(norm, out_content)) {
         return true;
     }
@@ -145,6 +145,20 @@ int hook_open_2(const char *pathname, int flags) {
         }
     }
     return orig_open_2 ? orig_open_2(pathname, flags) : (orig_open ? orig_open(pathname, flags, 0) : -1);
+}
+
+int hook_open64_2(const char *pathname, int flags) {
+    if (__builtin_expect(g_cfg.vfs.is_plt_active() && is_vfs_candidate_prefix(pathname), 0)) {
+        ScopedHookGuard guard;
+        if (guard) {
+            int fake_fd = open_cloaked_vfs_fd(pathname);
+            if (fake_fd >= 0) return fake_fd;
+        }
+    }
+    if (orig_open64_2) return orig_open64_2(pathname, flags);
+    if (orig_open64)   return orig_open64(pathname, flags, 0);
+    if (orig_open_2)   return orig_open_2(pathname, flags);
+    return orig_open ? orig_open(pathname, flags, 0) : -1;
 }
 
 int hook_openat(int dirfd, const char *pathname, int flags, mode_t mode) {

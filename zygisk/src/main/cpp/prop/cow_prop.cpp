@@ -5,11 +5,13 @@
 #include "prop/cow_prop.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/sysmacros.h>
@@ -32,6 +34,9 @@ namespace mirage {
 namespace {
 
 // 记录已通过原生 Bionic 读回核验的属性键（供 COW 与 MountNS 两种模式共用）
+// 读路径先经原子标志快筛，再走 pthread_rwlock 共享读锁，消除多线程 Hook 并发数据竞争
+pthread_rwlock_t g_native_prop_patched_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+std::atomic<bool> g_native_prop_patched_any{false};
 std::unordered_set<std::string> g_native_prop_patched_keys;
 
 constexpr uint8_t kPermR = 1u << 0;
@@ -1382,8 +1387,13 @@ NativePropSpoofStats apply_inplace_cow_fallback(
 } // namespace
 
 bool is_native_prop_patched(const char *name) noexcept {
-    if (!name || g_native_prop_patched_keys.empty()) return false;
-    return g_native_prop_patched_keys.find(name) != g_native_prop_patched_keys.end();
+    if (!name || !g_native_prop_patched_any.load(std::memory_order_acquire)) {
+        return false;
+    }
+    pthread_rwlock_rdlock(&g_native_prop_patched_rwlock);
+    bool hit = g_native_prop_patched_keys.find(name) != g_native_prop_patched_keys.end();
+    pthread_rwlock_unlock(&g_native_prop_patched_rwlock);
+    return hit;
 }
 
 std::vector<PropAreaVmaInfo> scan_self_prop_area_vmas(
@@ -1397,30 +1407,37 @@ uint32_t verify_native_prop_spoof(
     const prop_info *(*orig_find_fn)(const char *),
     void (*orig_read_cb_fn)(const prop_info *, T_NativeReadCb, void *),
     int (*orig_get_fn)(const char *, char *)) {
-    g_native_prop_patched_keys.clear();
-    if (!orig_find_fn) return 0;
-
+    std::unordered_set<std::string> verified_keys;
     uint32_t ok_cnt = 0;
-    for (const auto &kv : g_cfg.build.prop_map) {
-        const prop_info *pi = orig_find_fn(kv.first.c_str());
-        if (!pi) continue;
 
-        std::string actual;
-        if (orig_read_cb_fn) {
-            auto reader = [](void *c, const char *, const char *val, uint32_t) {
-                if (val) *static_cast<std::string *>(c) = val;
-            };
-            orig_read_cb_fn(pi, reader, &actual);
-        } else if (orig_get_fn) {
-            char buf[PROP_VALUE_MAX] = {0};
-            if (orig_get_fn(kv.first.c_str(), buf) >= 0) actual = buf;
-        }
+    if (orig_find_fn) {
+        verified_keys.reserve(g_cfg.build.prop_map.size());
+        for (const auto &kv : g_cfg.build.prop_map) {
+            const prop_info *pi = orig_find_fn(kv.first.c_str());
+            if (!pi) continue;
 
-        if (actual == kv.second) {
-            g_native_prop_patched_keys.insert(kv.first);
-            ++ok_cnt;
+            std::string actual;
+            if (orig_read_cb_fn) {
+                auto reader = [](void *c, const char *, const char *val, uint32_t) {
+                    if (val) *static_cast<std::string *>(c) = val;
+                };
+                orig_read_cb_fn(pi, reader, &actual);
+            } else if (orig_get_fn) {
+                char buf[PROP_VALUE_MAX] = {0};
+                if (orig_get_fn(kv.first.c_str(), buf) >= 0) actual = buf;
+            }
+
+            if (actual == kv.second) {
+                verified_keys.insert(kv.first);
+                ++ok_cnt;
+            }
         }
     }
+
+    pthread_rwlock_wrlock(&g_native_prop_patched_rwlock);
+    g_native_prop_patched_keys.swap(verified_keys);
+    g_native_prop_patched_any.store(!g_native_prop_patched_keys.empty(), std::memory_order_release);
+    pthread_rwlock_unlock(&g_native_prop_patched_rwlock);
     return ok_cnt;
 }
 

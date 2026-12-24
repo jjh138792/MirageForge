@@ -167,6 +167,14 @@ bool is_sdk_sensitive_prop_key(const std::string &k) noexcept {
            k.find("version.codename") != std::string::npos;
 }
 
+bool is_valid_prop_key(const std::string &k) noexcept {
+    if (k.empty() || k.size() > 128) return false;
+    for (unsigned char c : k) {
+        if (c <= 0x20 || c == ':') return false;
+    }
+    return true;
+}
+
 } // namespace
 
 void load_modular_config(const std::vector<std::pair<std::string, std::string>> &raw_kvs) {
@@ -209,10 +217,10 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
         legacy_vfs_nodes_on = true;
     }
 
-    const bool any_file_domain = g_cfg.vfs.enable_cpu || g_cfg.vfs.enable_mem ||
-                                 g_cfg.gl.enabled || legacy_vfs_nodes_on;
+    // 文件引擎严格只服务 CPU / 内存与内核域，GPU 域绝不越界拉起文件引擎
+    const bool any_file_domain = g_cfg.vfs.enable_cpu || g_cfg.vfs.enable_mem || legacy_vfs_nodes_on;
     if (!has_vfs_mode) {
-        if (g_cfg.vfs.enable_cpu || g_cfg.vfs.enable_mem || legacy_vfs_nodes_on) {
+        if (any_file_domain) {
             g_cfg.vfs.vfs_mode = legacy_mount_ns_on ? VfsSpoofMode::MOUNT_NS : VfsSpoofMode::PLT;
         } else {
             g_cfg.vfs.vfs_mode = VfsSpoofMode::OFF;
@@ -238,6 +246,10 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
     if (!g_cfg.build.enabled) {
         g_cfg.build.force_spoof_sdk = false;
     }
+    if (!g_cfg.build.enabled && !g_cfg.gl.enabled) {
+        g_cfg.gl.enable_hdr_spoof = false;
+        g_cfg.gl.max_refresh_rate = 0;
+    }
     g_cfg.build.effective_prop_mode = g_cfg.build.prop_mode;
 
     std::unordered_set<std::string> explicit_prop_keys;
@@ -248,14 +260,13 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
         if (k.rfind("META:", 0) == 0) continue;
 
         if (k.rfind("GLES:", 0) == 0) {
-            if (k == "GLES:REFRESH_RATE" && (g_cfg.build.enabled || g_cfg.gl.enabled) && g_cfg.gl.max_refresh_rate == 0) {
-                g_cfg.gl.max_refresh_rate = std::atoi(v.c_str());
-            }
             if (!g_cfg.gl.enabled) continue;
-            if (k == "GLES:VENDOR")            g_cfg.gl.gl_vendor = v;
-            else if (k == "GLES:RENDERER")     g_cfg.gl.gl_renderer = v;
-            else if (k == "GLES:VERSION")      g_cfg.gl.gl_version = v;
-            else if (k == "GLES:GLSL_VERSION") g_cfg.gl.gl_glsl_version = v;
+            if (k == "GLES:REFRESH_RATE" && g_cfg.gl.max_refresh_rate == 0) {
+                g_cfg.gl.max_refresh_rate = std::atoi(v.c_str());
+            } else if (k == "GLES:VENDOR")       g_cfg.gl.gl_vendor = v;
+            else if (k == "GLES:RENDERER")       g_cfg.gl.gl_renderer = v;
+            else if (k == "GLES:VERSION")        g_cfg.gl.gl_version = v;
+            else if (k == "GLES:GLSL_VERSION")   g_cfg.gl.gl_glsl_version = v;
             continue;
         }
 
@@ -297,28 +308,35 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
 
         if (k.rfind("VFS:", 0) == 0) {
             if (!g_cfg.vfs.is_file_engine_active()) continue;
-            if (k == "VFS:CPU_HARDWARE")        g_cfg.vfs.cpu_hardware = v;
-            else if (k == "VFS:CPU_ARCH")       g_cfg.vfs.cpu_arch = v;
-            else if (k == "VFS:CPU_CORES")      g_cfg.vfs.cpu_cores = std::atoi(v.c_str());
-            else if (k == "VFS:CPU_MAX_FREQ")   g_cfg.vfs.cpu_max_freq_khz = std::atoi(v.c_str());
-            else if (k == "VFS:CPU_CLUSTERS")   g_cfg.vfs.cpu_clusters_spec = v;
-            else if (k == "VFS:CPU_MIDR_EL1")   g_cfg.vfs.cpu_midr_el1 = v;
-            else if (k == "VFS:RAM_GB")         g_cfg.vfs.ram_gb = std::atoi(v.c_str());
-            else if (k == "VFS:DDR_TYPE")       g_cfg.vfs.ddr_type = v;
-            else if (k == "VFS:DDR_VENDOR")     g_cfg.vfs.ddr_vendor = v;
-            else if (k == "VFS:SOC_ID")         g_cfg.vfs.soc_id = v;
-            else if (k == "VFS:SOC_FAMILY")     g_cfg.vfs.soc_family = v;
-            else if (k == "VFS:SOC_MACHINE")    g_cfg.vfs.soc_machine = v;
-            else if (k == "VFS:KERNEL_RELEASE") g_cfg.vfs.kernel_release = v;
-            else if (k == "VFS:KERNEL_VERSION") g_cfg.vfs.kernel_version = v;
+            if (g_cfg.vfs.enable_cpu) {
+                if (k == "VFS:CPU_HARDWARE")      g_cfg.vfs.cpu_hardware = v;
+                else if (k == "VFS:CPU_ARCH")     g_cfg.vfs.cpu_arch = v;
+                else if (k == "VFS:CPU_CORES")    g_cfg.vfs.cpu_cores = std::atoi(v.c_str());
+                else if (k == "VFS:CPU_MAX_FREQ") g_cfg.vfs.cpu_max_freq_khz = std::atoi(v.c_str());
+                else if (k == "VFS:CPU_CLUSTERS") g_cfg.vfs.cpu_clusters_spec = v;
+                else if (k == "VFS:CPU_MIDR_EL1") g_cfg.vfs.cpu_midr_el1 = v;
+                else if (k == "VFS:SOC_ID")       g_cfg.vfs.soc_id = v;
+                else if (k == "VFS:SOC_FAMILY")   g_cfg.vfs.soc_family = v;
+                else if (k == "VFS:SOC_MACHINE")  g_cfg.vfs.soc_machine = v;
+            }
+            if (g_cfg.vfs.enable_mem) {
+                if (k == "VFS:RAM_GB")              g_cfg.vfs.ram_gb = std::atoi(v.c_str());
+                else if (k == "VFS:DDR_TYPE")       g_cfg.vfs.ddr_type = v;
+                else if (k == "VFS:DDR_VENDOR")     g_cfg.vfs.ddr_vendor = v;
+                else if (k == "VFS:KERNEL_RELEASE") g_cfg.vfs.kernel_release = v;
+                else if (k == "VFS:KERNEL_VERSION") g_cfg.vfs.kernel_version = v;
+            }
             continue;
         }
 
         if (!g_cfg.build.any_prop_enabled()) continue;
 
         if (k.rfind("BUILD:", 0) == 0) {
-            // 严格按显式配置反射（含单开 CPU 时仅反射 SOC_MANUFACTURER / SOC_MODEL）
-            g_cfg.build.build_map[k.substr(6)] = v;
+            std::string b_field = k.substr(6);
+            bool is_soc_field = (b_field == "SOC_MANUFACTURER" || b_field == "SOC_MODEL");
+            if ((is_soc_field && g_cfg.vfs.enable_cpu) || (!is_soc_field && g_cfg.build.enabled)) {
+                g_cfg.build.build_map[b_field] = v;
+            }
         } else if (k.rfind("VERSION:", 0) == 0) {
             if (!g_cfg.build.enabled) continue;
             std::string v_field = k.substr(8);
@@ -329,9 +347,8 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
             }
             g_cfg.build.version_map[v_field] = v;
         } else if (k.rfind("PROP_PATCH:", 0) == 0) {
-            // 自动展开的分区变体与厂商别名：标记为只修不插（patch-only）
             std::string real_key = k.substr(11);
-            if (real_key.empty()) continue;
+            if (!is_valid_prop_key(real_key)) continue;
             if (!g_cfg.build.force_spoof_sdk && is_sdk_sensitive_prop_key(real_key)) {
                 continue;
             }
@@ -340,15 +357,17 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
                 g_cfg.build.prop_patch_only_keys.insert(real_key);
             }
         } else {
+            if (!is_valid_prop_key(k)) continue;
             if (!g_cfg.build.force_spoof_sdk && is_sdk_sensitive_prop_key(k)) {
                 continue;
             }
-            // 用户显式属性 / 标准基础键：允许尾插，若命中先前的 patch-only 键则自动升级
             g_cfg.build.prop_map[k] = v;
             explicit_prop_keys.insert(k);
             g_cfg.build.prop_patch_only_keys.erase(k);
         }
     }
+
+    publish_modular_config_fence();
 }
 
 bool write_full(int fd, const void *buf, size_t len) noexcept {

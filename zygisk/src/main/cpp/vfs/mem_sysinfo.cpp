@@ -4,6 +4,8 @@
 
 #include "vfs/mem_sysinfo.hpp"
 
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <unistd.h>
@@ -12,6 +14,38 @@
 #include "vfs/vfs_common.hpp"
 
 namespace mirage {
+
+namespace {
+
+void read_host_meminfo_extras(
+    uint64_t *out_buffers_kb,
+    uint64_t *out_swap_cached_kb,
+    uint64_t *out_swap_total_kb,
+    uint64_t *out_swap_free_kb) noexcept {
+    *out_buffers_kb     = 0;
+    *out_swap_cached_kb = 0;
+    *out_swap_total_kb  = 0;
+    *out_swap_free_kb   = 0;
+
+    FILE *fp = orig_fopen ? orig_fopen("/proc/meminfo", "r") : std::fopen("/proc/meminfo", "r");
+    if (!fp) return;
+
+    char line[256];
+    while (std::fgets(line, sizeof(line), fp)) {
+        if (std::strncmp(line, "Buffers:", 8) == 0) {
+            *out_buffers_kb = static_cast<uint64_t>(std::strtoull(line + 8, nullptr, 10));
+        } else if (std::strncmp(line, "SwapCached:", 11) == 0) {
+            *out_swap_cached_kb = static_cast<uint64_t>(std::strtoull(line + 11, nullptr, 10));
+        } else if (std::strncmp(line, "SwapTotal:", 10) == 0) {
+            *out_swap_total_kb = static_cast<uint64_t>(std::strtoull(line + 10, nullptr, 10));
+        } else if (std::strncmp(line, "SwapFree:", 9) == 0) {
+            *out_swap_free_kb = static_cast<uint64_t>(std::strtoull(line + 9, nullptr, 10));
+        }
+    }
+    if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
+}
+
+} // namespace
 
 uint64_t calc_realistic_memtotal_kb(int ram_gb) noexcept {
     uint64_t phys_kb = static_cast<uint64_t>(ram_gb) * 1024ULL * 1024ULL;
@@ -36,13 +70,16 @@ bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *out_conte
             uint64_t mapped_kb = (total_kb * 8ULL) / 100ULL;
             uint64_t shmem_kb = (total_kb * 2ULL) / 100ULL;
 
+            uint64_t buffers_kb = 0, swap_cached_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
+            read_host_meminfo_extras(&buffers_kb, &swap_cached_kb, &swap_total_kb, &swap_free_kb);
+
             std::ostringstream ss;
             ss << "MemTotal:       " << total_kb << " kB\n"
                << "MemFree:        " << free_kb << " kB\n"
                << "MemAvailable:   " << avail_kb << " kB\n"
-               << "Buffers:          184320 kB\n"
+               << "Buffers:        " << buffers_kb << " kB\n"
                << "Cached:         " << cached_kb << " kB\n"
-               << "SwapCached:            0 kB\n"
+               << "SwapCached:     " << swap_cached_kb << " kB\n"
                << "Active:         " << active_kb << " kB\n"
                << "Inactive:       " << inactive_kb << " kB\n"
                << "Shmem:          " << shmem_kb << " kB\n"
@@ -51,8 +88,8 @@ bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *out_conte
                << "SReclaimable:   " << sreclaim_kb << " kB\n"
                << "SUnreclaim:     " << sunreclaim_kb << " kB\n"
                << "Mapped:         " << mapped_kb << " kB\n"
-               << "SwapTotal:       8388608 kB\n"
-               << "SwapFree:        8126464 kB\n";
+               << "SwapTotal:      " << swap_total_kb << " kB\n"
+               << "SwapFree:       " << swap_free_kb << " kB\n";
             *out_content = ss.str();
             return true;
         }
@@ -114,16 +151,6 @@ bool synthesize_mem_soc_vfs_node(const std::string &norm, std::string *out_conte
             *out_content = g_cfg.vfs.soc_machine + "\n";
             return true;
         }
-    }
-
-    // 3. GPU 域（gl.enabled）：独占 kgsl gpu_model 节点
-    if (g_cfg.gl.enabled && norm == "/sys/class/kgsl/kgsl-3d0/gpu_model") {
-        const std::string &gpu_name = !g_cfg.gl.gl_renderer.empty()
-                                          ? g_cfg.gl.gl_renderer
-                                          : g_cfg.gl.vk_device_name;
-        if (gpu_name.empty()) return false;
-        *out_content = gpu_name + "\n";
-        return true;
     }
 
     return false;

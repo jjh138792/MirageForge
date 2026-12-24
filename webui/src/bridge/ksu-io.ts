@@ -61,6 +61,23 @@ export interface MirageStateLoadResult {
 }
 
 /**
+ * POSIX sh 安全单引号转义：
+ * 用单引号包裹并将内部所有单引号替换为 '\''，彻底阻断 $(...)、反引号、$VAR 与分号注入。
+ */
+export function shellQuote(raw: string): string {
+  return `'${String(raw).replace(/'/g, `'\\''`)}'`;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(bin);
+}
+
+/**
  * 1. 生成球面凸透镜法线位移贴图 (Spherical Lens Displacement Map)
  * R 通道编码水平折射偏移 (128 为中心无偏移)，G 通道编码垂直折射偏移
  * 让液态玻璃球对底下的画面产生真实的水滴边缘折射扭曲
@@ -226,8 +243,8 @@ export async function readFileZeroFork(path: string): Promise<string> {
     }
   } catch (_) {}
 
-  // 回退路径
-  const res = await execRootShell(`cat "${path}" 2>/dev/null`);
+  // 回退路径（单引号安全转义）
+  const res = await execRootShell(`cat ${shellQuote(path)} 2>/dev/null`);
   return res.errno === 0 ? res.stdout : '';
 }
 
@@ -242,9 +259,27 @@ export async function writeFileZeroFork(path: string, content: string): Promise<
     }
   } catch (_) {}
 
-  const b64 = btoa(unescape(encodeURIComponent(content)));
-  const res = await execRootShell(`echo "${b64}" | base64 -d > "${path}" && chmod 600 "${path}"`);
-  return res.errno === 0;
+  // 回退路径：24KB 原始字节分片写入 + 单引号转义，避免大载荷撞上 Linux ARG_MAX
+  const qPath = shellQuote(path);
+  const bytes = new TextEncoder().encode(content);
+  if (bytes.length === 0) {
+    const res = await execRootShell(`: > ${qPath} && chmod 600 ${qPath}`);
+    return res.errno === 0;
+  }
+
+  const chunkSize = 24 * 1024;
+  for (let off = 0; off < bytes.length; off += chunkSize) {
+    const slice = bytes.subarray(off, Math.min(off + chunkSize, bytes.length));
+    const b64 = bytesToBase64(slice);
+    const redir = off === 0 ? '>' : '>>';
+    const res = await execRootShell(`printf '%s' ${shellQuote(b64)} | base64 -d ${redir} ${qPath}`);
+    if (res.errno !== 0) {
+      await execRootShell(`rm -f ${qPath}`);
+      return false;
+    }
+  }
+  const chmodRes = await execRootShell(`chmod 600 ${qPath}`);
+  return chmodRes.errno === 0;
 }
 
 export async function removeFileZeroFork(path: string): Promise<void> {
@@ -258,7 +293,7 @@ export async function removeFileZeroFork(path: string): Promise<void> {
       return;
     }
   } catch (_) {}
-  await execRootShell(`rm -f "${path}"`);
+  await execRootShell(`rm -f ${shellQuote(path)}`);
 }
 
 /**
@@ -271,7 +306,7 @@ export async function fetchMirageStateCliFirst(
   fallbackConfigPath = DEFAULT_CONFIG_JSON_PATH
 ): Promise<MirageStateLoadResult> {
   try {
-    const res = await execRootShell(`"${cliBinPath}" state`);
+    const res = await execRootShell(`${shellQuote(cliBinPath)} state`);
     const text = (res.stdout || '').trim();
     if (res.errno === 0 && text.startsWith('{')) {
       return { raw: text, source: 'cli' };

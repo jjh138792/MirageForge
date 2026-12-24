@@ -51,11 +51,13 @@ using PFN_vkGetPhysicalDeviceProperties2 = void (*)(void *physicalDevice, VkPhys
 extern PFN_vkGetInstanceProcAddr          orig_vkGetInstanceProcAddr;
 extern PFN_vkGetPhysicalDeviceProperties  orig_vkGetPhysicalDeviceProperties;
 extern PFN_vkGetPhysicalDeviceProperties2 orig_vkGetPhysicalDeviceProperties2;
+extern PFN_vkGetPhysicalDeviceProperties2 orig_vkGetPhysicalDeviceProperties2KHR;
 
 void init_vulkan_symbols();
 
 void hook_vkGetPhysicalDeviceProperties(void *physicalDevice, VkPhysicalDevicePropertiesCompat *pProperties);
 void hook_vkGetPhysicalDeviceProperties2(void *physicalDevice, VkPhysicalDeviceProperties2Compat *pProperties);
+void hook_vkGetPhysicalDeviceProperties2KHR(void *physicalDevice, VkPhysicalDeviceProperties2Compat *pProperties);
 PFN_vkVoidFunction hook_vkGetInstanceProcAddr(void *instance, const char *pName);
 
 } // namespace mirage

@@ -231,43 +231,44 @@ void reflect_java_build_fields(JNIEnv *env) {
     auto set_str = [&](jclass cls, const char *name, const std::string &val) {
         if (val.empty()) return;
         jfieldID fid = env->GetStaticFieldID(cls, name, "Ljava/lang/String;");
-        if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
-        if (fid) {
-            jstring jstr = env->NewStringUTF(val.c_str());
-            if (jstr) {
-                env->SetStaticObjectField(cls, fid, jstr);
-                env->DeleteLocalRef(jstr);
-            }
-            if (env->ExceptionCheck()) env->ExceptionClear();
+        if (env->ExceptionCheck() || !fid) { env->ExceptionClear(); return; }
+        jstring jstr = env->NewStringUTF(val.c_str());
+        if (jstr) {
+            env->SetStaticObjectField(cls, fid, jstr);
+            env->DeleteLocalRef(jstr);
         }
+        if (env->ExceptionCheck()) env->ExceptionClear();
     };
 
     auto set_int = [&](jclass cls, const char *name, int val) {
         jfieldID fid = env->GetStaticFieldID(cls, name, "I");
-        if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
-        if (fid) env->SetStaticIntField(cls, fid, static_cast<jint>(val));
+        if (env->ExceptionCheck() || !fid) { env->ExceptionClear(); return; }
+        env->SetStaticIntField(cls, fid, static_cast<jint>(val));
+        if (env->ExceptionCheck()) env->ExceptionClear();
     };
 
     auto set_long = [&](jclass cls, const char *name, long long val) {
         jfieldID fid = env->GetStaticFieldID(cls, name, "J");
-        if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
-        if (fid) env->SetStaticLongField(cls, fid, static_cast<jlong>(val));
+        if (env->ExceptionCheck() || !fid) { env->ExceptionClear(); return; }
+        env->SetStaticLongField(cls, fid, static_cast<jlong>(val));
+        if (env->ExceptionCheck()) env->ExceptionClear();
     };
 
     auto set_str_arr = [&](jclass cls, const char *name, const std::vector<std::string> &items) {
         if (items.empty()) return;
         jfieldID fid = env->GetStaticFieldID(cls, name, "[Ljava/lang/String;");
-        if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+        if (env->ExceptionCheck() || !fid) { env->ExceptionClear(); return; }
         jclass str_cls = env->FindClass("java/lang/String");
-        if (!str_cls) { env->ExceptionClear(); return; }
+        if (env->ExceptionCheck() || !str_cls) { env->ExceptionClear(); return; }
         jobjectArray arr = env->NewObjectArray(static_cast<jsize>(items.size()), str_cls, nullptr);
-        if (arr) {
+        if (!env->ExceptionCheck() && arr) {
             for (size_t i = 0; i < items.size(); ++i) {
                 jstring s = env->NewStringUTF(items[i].c_str());
                 if (s) {
                     env->SetObjectArrayElement(arr, static_cast<jsize>(i), s);
                     env->DeleteLocalRef(s);
                 }
+                if (env->ExceptionCheck()) env->ExceptionClear();
             }
             env->SetStaticObjectField(cls, fid, arr);
             env->DeleteLocalRef(arr);

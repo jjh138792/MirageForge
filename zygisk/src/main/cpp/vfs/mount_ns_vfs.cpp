@@ -11,13 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sched.h>
 #include <string>
 #include <sys/mount.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -32,9 +31,17 @@ namespace mirage {
 
 namespace {
 
+struct CompVfsJob {
+    std::string path;
+    std::string content;
+    uint8_t live_kind = LIVE_NODE_NONE;
+    int32_t param_a   = 0;
+    int32_t param_b   = 0;
+};
+
 struct MountNsUnifiedChildReport {
     uint8_t mode;       // STAGE_MODE_* (1/2=Tier1 匿名零落盘, 3/4=Tier2 私有tmpfs, 5=Tier3 去特征实体)
-    uint8_t fail_stage; // 0=ok, 1=open_ns, 2=setns, 3=priv, 4=stage_label
+    uint8_t fail_stage; // 0=ok, 1=open_ns/unshare_fs, 2=setns, 3=priv, 4=stage_label
     int32_t last_errno;
     uint8_t t1_fail_stage;
     int32_t t1_errno;
@@ -63,12 +70,355 @@ struct DetachedVfsMount {
     int32_t param_b      = 0;
 };
 
+struct UnifiedMountWorkerArgs {
+    int32_t app_pid = 0;
+    const char *app_ns_path = nullptr;
+    bool need_prop = false;
+    bool need_vfs  = false;
+    const std::vector<PropMountCompJob> *prop_jobs = nullptr;
+    const std::vector<CompVfsJob> *vfs_jobs        = nullptr;
+    const TopoMountPlan *topo_plan                 = nullptr;
+
+    MountNsUnifiedChildReport rep{};
+    std::vector<LiveVfsItem> live_items;
+};
+
 void close_detached_vfs_mounts(std::vector<DetachedVfsMount> &list) noexcept {
     for (auto &dv : list) {
         if (dv.tree_fd >= 0) { close(dv.tree_fd); dv.tree_fd = -1; }
         if (dv.live_fd >= 0) { close(dv.live_fd); dv.live_fd = -1; }
     }
     list.clear();
+}
+
+// 短生命周期隔离 Worker 线程（替代多线程 fork()，根除堆分配器锁死锁）：
+// 入口第一时间 unshare(CLONE_FS) 使 current->fs->users == 1，随后 unshare(CLONE_NEWNS) / setns(CLONE_NEWNS)
+// 仅作用于本线程私有 nsproxy，线程退出后内核自动释放，绝不污染 Companion 宿主机命名空间或 umask
+void *unified_mount_ns_worker_thread(void *arg) {
+    auto *w = static_cast<UnifiedMountWorkerArgs *>(arg);
+    if (!w || !w->app_ns_path || !w->prop_jobs || !w->vfs_jobs || !w->topo_plan) {
+        return nullptr;
+    }
+
+    auto &rep = w->rep;
+    int live_fds[kMaxLiveUpdateNodes];
+    for (uint32_t i = 0; i < kMaxLiveUpdateNodes; ++i) live_fds[i] = -1;
+
+    LiveFdCollector live_collector{
+        live_fds,
+        rep.live_kinds,
+        rep.live_param_a,
+        rep.live_param_b,
+        &rep.live_count,
+        kMaxLiveUpdateNodes,
+    };
+
+    if (unshare(CLONE_FS) != 0) {
+        rep.fail_stage = 1;
+        rep.last_errno = errno;
+        return nullptr;
+    }
+    umask(0);
+
+    int ns_fd_proc = open(w->app_ns_path, O_RDONLY | O_CLOEXEC);
+    if (ns_fd_proc < 0) {
+        rep.fail_stage = 1;
+        rep.last_errno = errno;
+        return nullptr;
+    }
+
+    const auto &prop_jobs = *w->prop_jobs;
+    const auto &vfs_jobs  = *w->vfs_jobs;
+    const auto &topo_plan = *w->topo_plan;
+    const uint32_t prop_count = static_cast<uint32_t>(prop_jobs.size());
+    const uint32_t vfs_count  = static_cast<uint32_t>(vfs_jobs.size());
+
+    char t1_anchor[64] = {0};
+    uint8_t t1_mode = try_prepare_tier1_anon_stage(
+        t1_anchor, sizeof(t1_anchor), &rep.t1_fail_stage, &rep.t1_errno);
+
+    std::vector<DetachedPropMount> detached_props;
+    std::vector<DetachedVfsMount> detached_vfs;
+    DetachedTopoMounts detached_topo{};
+
+    if (t1_mode != STAGE_MODE_NONE) {
+        const bool t1_force_ctx = is_force_ctx_stage_mode(t1_mode);
+
+        if (w->need_prop) {
+            stage_prop_mounts_detached_in_worker(
+                t1_anchor, t1_force_ctx, prop_jobs, &detached_props, &rep.t1_errno);
+        }
+
+        if (w->need_vfs) {
+            detached_vfs.reserve(vfs_count);
+            for (uint32_t i = 0; i < vfs_count; ++i) {
+                const char *tgt = vfs_jobs[i].path.c_str();
+                if (!is_safe_vfs_mount_target(tgt)) continue;
+                struct stat tst{};
+                if (lstat(tgt, &tst) != 0 || !S_ISREG(tst.st_mode)) continue;
+                bool is_proc = (std::strncmp(tgt, "/proc/", 6) == 0);
+
+                char src_path[128];
+                std::snprintf(src_path, sizeof(src_path), "%s/v%u", t1_anchor, i);
+                int sfd = open(src_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0444);
+                if (sfd < 0) continue;
+
+                const auto &content = vfs_jobs[i].content;
+                size_t written = 0;
+                while (written < content.size()) {
+                    ssize_t n = write(sfd, content.data() + written, content.size() - written);
+                    if (n <= 0) break;
+                    written += static_cast<size_t>(n);
+                }
+
+                int tree_fd = -1;
+                bool ro_pre = false;
+                if (written == content.size() &&
+                    apply_vfs_readable_selinux_label(src_path, t1_force_ctx) &&
+                    chmod(src_path, 0444) == 0 &&
+                    open_tree_clone_ro(src_path, &tree_fd, &ro_pre, &rep.t1_errno)) {
+                    DetachedVfsMount dv{};
+                    dv.job_idx = i;
+                    dv.tgt_path = tgt;
+                    dv.is_proc = is_proc;
+                    dv.tree_fd = tree_fd;
+                    dv.ro_preapplied = ro_pre;
+                    if (vfs_jobs[i].live_kind != LIVE_NODE_NONE) {
+                        dv.live_fd = sfd;
+                        dv.live_kind = vfs_jobs[i].live_kind;
+                        dv.param_a = vfs_jobs[i].param_a;
+                        dv.param_b = vfs_jobs[i].param_b;
+                        sfd = -1;
+                    }
+                    detached_vfs.push_back(dv);
+                }
+                if (sfd >= 0) close(sfd);
+            }
+
+            if (topo_plan.active()) {
+                stage_cpu_topo_detached_in_worker(
+                    t1_anchor, topo_plan, t1_force_ctx, &detached_topo, &rep.t1_errno);
+            }
+        }
+
+        umount2(t1_anchor, MNT_DETACH);
+    }
+
+    if (syscall(__NR_setns, ns_fd_proc, CLONE_NEWNS) != 0) {
+        rep.fail_stage = 2;
+        rep.last_errno = errno;
+        close(ns_fd_proc);
+        close_detached_prop_mounts(detached_props);
+        close_detached_vfs_mounts(detached_vfs);
+        close_detached_cpu_topo(detached_topo);
+        return nullptr;
+    }
+    close(ns_fd_proc);
+
+    bool root_slave = (mount(nullptr, "/", nullptr, MS_REC | MS_SLAVE, nullptr) == 0);
+
+    bool prop_dir_priv = false;
+    if (w->need_prop) {
+        bool dev_priv = (mount(nullptr, "/dev", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
+        prop_dir_priv = (mount(nullptr, "/dev/__properties__", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0) ||
+                        (mount(nullptr, "/__properties__", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0) ||
+                        dev_priv;
+    }
+
+    bool proc_priv = false;
+    bool sys_priv  = false;
+    if (w->need_vfs) {
+        proc_priv = (mount(nullptr, "/proc", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
+        sys_priv  = (mount(nullptr, "/sys", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
+    }
+
+    bool any_priv_ok = (w->need_prop && prop_dir_priv) || (w->need_vfs && (proc_priv || sys_priv));
+    if (!any_priv_ok) {
+        rep.fail_stage = 3;
+        rep.last_errno = errno;
+        close_detached_prop_mounts(detached_props);
+        close_detached_vfs_mounts(detached_vfs);
+        close_detached_cpu_topo(detached_topo);
+        return nullptr;
+    }
+
+    uint32_t t1_attached = 0;
+
+    if (t1_mode != STAGE_MODE_NONE) {
+        if (w->need_prop && prop_dir_priv) {
+            t1_attached += attach_detached_prop_mounts_in_worker(
+                detached_props,
+                rep.prop_results,
+                &rep.prop_patched,
+                &rep.prop_inserted,
+                &rep.t1_errno
+            );
+        } else {
+            close_detached_prop_mounts(detached_props);
+        }
+
+        if (w->need_vfs && (proc_priv || sys_priv)) {
+            for (auto &dv : detached_vfs) {
+                bool can_attach = ((dv.is_proc && proc_priv) || (!dv.is_proc && sys_priv)) &&
+                                  is_safe_vfs_mount_target(dv.tgt_path);
+                struct stat tst{};
+                bool ok = can_attach &&
+                          lstat(dv.tgt_path, &tst) == 0 &&
+                          S_ISREG(tst.st_mode) &&
+                          attach_detached_mount_ro(
+                              dv.tree_fd, dv.tgt_path, dv.ro_preapplied, &rep.t1_errno);
+                close(dv.tree_fd);
+                dv.tree_fd = -1;
+
+                if (ok) {
+                    rep.vfs_results[dv.job_idx] = 1;
+                    ++t1_attached;
+                    if (dv.live_fd >= 0) {
+                        if (!live_collector.try_push(dv.live_fd, dv.live_kind, dv.param_a, dv.param_b)) {
+                            close(dv.live_fd);
+                        }
+                        dv.live_fd = -1;
+                    }
+                } else if (dv.live_fd >= 0) {
+                    close(dv.live_fd);
+                    dv.live_fd = -1;
+                }
+            }
+            detached_vfs.clear();
+
+            if (sys_priv && topo_plan.active() && detached_topo.has_any_tree()) {
+                TopoMountResult tres = attach_detached_cpu_topo_in_worker(
+                    detached_topo, &live_collector, &rep.t1_errno);
+                rep.topo_flags          = tres.flags;
+                rep.topo_policy_mounted = tres.policies_mounted;
+                rep.topo_core_mounted   = tres.cores_mounted;
+                if (tres.any_mounted()) ++t1_attached;
+            } else {
+                close_detached_cpu_topo(detached_topo);
+            }
+        } else {
+            close_detached_vfs_mounts(detached_vfs);
+            close_detached_cpu_topo(detached_topo);
+        }
+
+        if (t1_attached > 0) {
+            rep.mode = t1_mode;
+        } else if (rep.t1_fail_stage == 0) {
+            rep.t1_fail_stage = 6;
+        }
+    }
+
+    if (rep.mode == STAGE_MODE_NONE) {
+        char pid_stage_dir[160] = {0};
+        bool need_umount = false;
+        rep.mode = prepare_fallback_stage_dir_in_worker(
+            w->app_pid,
+            root_slave,
+            pid_stage_dir,
+            sizeof(pid_stage_dir),
+            &need_umount,
+            &rep.fail_stage,
+            &rep.last_errno
+        );
+
+        if (rep.mode != STAGE_MODE_NONE) {
+            const bool is_force_ctx = is_force_ctx_stage_mode(rep.mode);
+            const bool allow_live   = is_tmpfs_stage_mode(rep.mode);
+            uint32_t fb_mounted     = 0;
+
+            if (w->need_prop && prop_dir_priv) {
+                execute_prop_mounts_in_worker(
+                    pid_stage_dir,
+                    rep.mode,
+                    is_force_ctx,
+                    prop_jobs,
+                    rep.prop_results,
+                    &rep.prop_patched,
+                    &rep.prop_inserted,
+                    &rep.last_errno
+                );
+                for (uint32_t i = 0; i < prop_count; ++i) {
+                    if (rep.prop_results[i] == 1) ++fb_mounted;
+                }
+            }
+
+            if (w->need_vfs && (proc_priv || sys_priv)) {
+                for (uint32_t i = 0; i < vfs_count; ++i) {
+                    const char *tgt = vfs_jobs[i].path.c_str();
+                    if (!is_safe_vfs_mount_target(tgt)) continue;
+                    bool is_proc = (std::strncmp(tgt, "/proc/", 6) == 0);
+                    bool is_sys  = (std::strncmp(tgt, "/sys/", 5) == 0);
+                    if ((is_proc && !proc_priv) || (is_sys && !sys_priv) || (!is_proc && !is_sys)) {
+                        continue;
+                    }
+                    struct stat tst{};
+                    if (lstat(tgt, &tst) != 0 || !S_ISREG(tst.st_mode)) continue;
+
+                    char src_path[200];
+                    std::snprintf(src_path, sizeof(src_path), "%s/v%u", pid_stage_dir, i);
+                    int sfd = open(src_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0444);
+                    if (sfd < 0) continue;
+
+                    const auto &content = vfs_jobs[i].content;
+                    size_t written = 0;
+                    while (written < content.size()) {
+                        ssize_t n = write(sfd, content.data() + written, content.size() - written);
+                        if (n <= 0) break;
+                        written += static_cast<size_t>(n);
+                    }
+
+                    bool mounted_ok = false;
+                    bool keep_live_fd = false;
+                    if (written == content.size() &&
+                        apply_vfs_readable_selinux_label(src_path, is_force_ctx)) {
+                        chmod(src_path, 0444);
+                        if (mount(src_path, tgt, nullptr, MS_BIND, nullptr) == 0) {
+                            mount(nullptr, tgt, nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
+                            rep.vfs_results[i] = 1;
+                            mounted_ok = true;
+                            ++fb_mounted;
+                            if (allow_live && vfs_jobs[i].live_kind != LIVE_NODE_NONE) {
+                                keep_live_fd = live_collector.try_push(
+                                    sfd, vfs_jobs[i].live_kind, vfs_jobs[i].param_a, vfs_jobs[i].param_b);
+                            }
+                        } else {
+                            rep.last_errno = errno;
+                        }
+                    }
+
+                    if (!keep_live_fd) close(sfd);
+                    if (!mounted_ok && rep.mode == STAGE_MODE_DATA_XATTR) {
+                        unlink(src_path);
+                    }
+                }
+
+                if (sys_priv && allow_live && topo_plan.active()) {
+                    TopoMountResult tres = apply_cpu_topo_overlay_in_worker(
+                        pid_stage_dir, topo_plan, is_force_ctx, &live_collector);
+                    rep.topo_flags          = tres.flags;
+                    rep.topo_policy_mounted = tres.policies_mounted;
+                    rep.topo_core_mounted   = tres.cores_mounted;
+                    if (tres.any_mounted()) ++fb_mounted;
+                }
+            }
+
+            if (need_umount) {
+                umount2(pid_stage_dir, MNT_DETACH);
+                rmdir(pid_stage_dir);
+            } else if (fb_mounted == 0 && pid_stage_dir[0] != '\0') {
+                rmdir(pid_stage_dir);
+            }
+        }
+    }
+
+    w->live_items.reserve(rep.live_count);
+    for (uint8_t i = 0; i < rep.live_count; ++i) {
+        if (live_fds[i] >= 0) {
+            w->live_items.push_back({live_fds[i], rep.live_kinds[i], rep.live_param_a[i], rep.live_param_b[i]});
+            live_fds[i] = -1;
+        }
+    }
+    return nullptr;
 }
 
 // 哨兵节点物理自检（以 untrusted_app 身份验证可读性与精确字节长度，耗时 < 0.1ms）
@@ -120,7 +470,7 @@ bool verify_vfs_sentinel_as_app(
 
 // ============================================================================
 // 统一 MountNS（App 侧，postAppSpecialize）：
-// 单次 IPC 合并提交属性区补丁任务 + 4 硬件域正交 VFS 任务 + CPU 拓扑挂载计划
+// 单次 IPC 合并提交属性区补丁任务 + CPU/内存正交 VFS 任务 + CPU 拓扑挂载计划（GPU 域不触碰文件系统）
 // ============================================================================
 MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
     MountNsExecSummary summary{};
@@ -152,7 +502,7 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
         summary.prop_requested = static_cast<uint32_t>(prop_jobs.size());
     }
 
-    // 2. 规划 VFS 文件节点任务（严格按 4 硬件域 1:1 归属，绝不跨界泄漏）
+    // 2. 规划 VFS 文件节点任务（严格仅服务 CPU / 内存与内核域，绝不越界挂载 GPU sysfs）
     struct VfsMountJob {
         std::string path;
         std::string content;
@@ -183,6 +533,9 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
 
             char resolved[PATH_MAX];
             std::string canonical = (realpath(path.c_str(), resolved) != nullptr) ? std::string(resolved) : path;
+            if (!is_safe_vfs_mount_target(canonical.c_str())) {
+                return;
+            }
 
             auto it = canonical_to_idx.find(canonical);
             if (it != canonical_to_idx.end()) {
@@ -241,10 +594,6 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
             add_vfs_node("/sys/firmware/devicetree/base/memory/ddr_device_type");
             add_vfs_node("/proc/version");
             add_vfs_node("/proc/sys/kernel/osrelease");
-        }
-
-        if (g_cfg.gl.enabled) {
-            add_vfs_node("/sys/class/kgsl/kgsl-3d0/gpu_model");
         }
     }
 
@@ -424,9 +773,8 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
 
 // ============================================================================
 // 统一 MountNS（Companion 侧）：
-// Tier 1（主路径，GKI 5.10+）：fsopen/fsmount/open_tree 匿名零落盘构树 -> setns -> move_mount
-// Tier 2 / Tier 3（自动降级）：私有 .run/<pid>_u tmpfs 或 .rt_s/<pid>_u 实体只读 bind（不 unlink）
-// 生命周期托管：活体 FD 与 Tier 3 退出清理均注册到单线程 epoll + pidfd + timerfd 事件环
+// 通过独立 pthread + unshare(CLONE_FS) + unshare(CLONE_NEWNS)/setns 执行三级零落盘挂载，
+// 消除多线程 fork() 潜在堆锁死锁，并由单线程 epoll + pidfd + timerfd 事件环统一托管活体节点
 // ============================================================================
 MountNsExecSummary companion_handle_unified_mount_ns_sync(int ns_fd, int32_t app_pid) {
     MountNsExecSummary summary{};
@@ -452,13 +800,6 @@ MountNsExecSummary companion_handle_unified_mount_ns_sync(int ns_fd, int32_t app
     }
     if (vfs_count > kMaxVfsMountJobs) vfs_count = kMaxVfsMountJobs;
 
-    struct CompVfsJob {
-        std::string path;
-        std::string content;
-        uint8_t live_kind;
-        int32_t param_a;
-        int32_t param_b;
-    };
     std::vector<CompVfsJob> vfs_jobs;
     vfs_jobs.reserve(vfs_count);
     for (uint32_t i = 0; i < vfs_count; ++i) {
@@ -509,394 +850,25 @@ MountNsExecSummary companion_handle_unified_mount_ns_sync(int ns_fd, int32_t app
 
     cleanup_stale_stage_dirs_throttled();
 
-    std::vector<const char *> v_paths(vfs_count, nullptr);
-    std::vector<const char *> v_datas(vfs_count, nullptr);
-    std::vector<size_t>       v_lens(vfs_count, 0);
-    std::vector<uint8_t>      v_live(vfs_count, LIVE_NODE_NONE);
-    std::vector<int32_t>      v_pa(vfs_count, 0);
-    std::vector<int32_t>      v_pb(vfs_count, 0);
-    for (uint32_t i = 0; i < vfs_count; ++i) {
-        v_paths[i] = vfs_jobs[i].path.c_str();
-        v_datas[i] = vfs_jobs[i].content.data();
-        v_lens[i]  = vfs_jobs[i].content.size();
-        v_live[i]  = vfs_jobs[i].live_kind;
-        v_pa[i]    = vfs_jobs[i].param_a;
-        v_pb[i]    = vfs_jobs[i].param_b;
+    UnifiedMountWorkerArgs wargs{};
+    wargs.app_pid     = app_pid;
+    wargs.app_ns_path = app_ns_path;
+    wargs.need_prop   = (prop_count > 0);
+    wargs.need_vfs    = (vfs_count > 0 || topo_plan.active());
+    wargs.prop_jobs   = &prop_jobs;
+    wargs.vfs_jobs    = &vfs_jobs;
+    wargs.topo_plan   = &topo_plan;
+
+    pthread_t wtid;
+    int perr = pthread_create(&wtid, nullptr, unified_mount_ns_worker_thread, &wargs);
+    if (perr == 0) {
+        pthread_join(wtid, nullptr);
+    } else {
+        wargs.rep.fail_stage = 1;
+        wargs.rep.last_errno = perr;
     }
 
-    int sp[2] = {-1, -1};
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sp) != 0) {
-        summary.diag = "ns_fail=socketpair";
-        send_reply();
-        return summary;
-    }
-
-    const bool need_prop = (prop_count > 0);
-    const bool need_vfs  = (vfs_count > 0 || topo_plan.active());
-
-    pid_t worker = fork();
-    if (worker == 0) {
-        close(sp[0]);
-        umask(0);
-        MountNsUnifiedChildReport rep{};
-        int live_fds[kMaxLiveUpdateNodes];
-        for (uint32_t i = 0; i < kMaxLiveUpdateNodes; ++i) live_fds[i] = -1;
-
-        LiveFdCollector live_collector{
-            live_fds,
-            rep.live_kinds,
-            rep.live_param_a,
-            rep.live_param_b,
-            &rep.live_count,
-            kMaxLiveUpdateNodes,
-        };
-
-        int ns_fd_proc = open(app_ns_path, O_RDONLY | O_CLOEXEC);
-        if (ns_fd_proc < 0) {
-            rep.fail_stage = 1;
-            rep.last_errno = errno;
-        } else {
-            char t1_anchor[64] = {0};
-            uint8_t t1_mode = try_prepare_tier1_anon_stage(
-                t1_anchor, sizeof(t1_anchor), &rep.t1_fail_stage, &rep.t1_errno);
-
-            std::vector<DetachedPropMount> detached_props;
-            std::vector<DetachedVfsMount> detached_vfs;
-            DetachedTopoMounts detached_topo{};
-
-            if (t1_mode != STAGE_MODE_NONE) {
-                const bool t1_force_ctx = is_force_ctx_stage_mode(t1_mode);
-
-                if (need_prop) {
-                    stage_prop_mounts_detached_in_worker(
-                        t1_anchor, t1_force_ctx, prop_jobs, &detached_props, &rep.t1_errno);
-                }
-
-                if (need_vfs) {
-                    detached_vfs.reserve(vfs_count);
-                    for (uint32_t i = 0; i < vfs_count; ++i) {
-                        const char *tgt = v_paths[i];
-                        if (!tgt || tgt[0] != '/') continue;
-                        bool is_proc = (std::strncmp(tgt, "/proc/", 6) == 0);
-                        bool is_sys  = (std::strncmp(tgt, "/sys/", 5) == 0);
-                        if (!is_proc && !is_sys) continue;
-                        if (access(tgt, F_OK) != 0) continue;
-
-                        char src_path[128];
-                        std::snprintf(src_path, sizeof(src_path), "%s/v%u", t1_anchor, i);
-                        int sfd = open(src_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0444);
-                        if (sfd < 0) continue;
-
-                        size_t written = 0;
-                        while (written < v_lens[i]) {
-                            ssize_t n = write(sfd, v_datas[i] + written, v_lens[i] - written);
-                            if (n <= 0) break;
-                            written += static_cast<size_t>(n);
-                        }
-
-                        int tree_fd = -1;
-                        bool ro_pre = false;
-                        if (written == v_lens[i] &&
-                            apply_vfs_readable_selinux_label(src_path, t1_force_ctx) &&
-                            chmod(src_path, 0444) == 0 &&
-                            open_tree_clone_ro(src_path, &tree_fd, &ro_pre, &rep.t1_errno)) {
-                            DetachedVfsMount dv{};
-                            dv.job_idx = i;
-                            dv.tgt_path = tgt;
-                            dv.is_proc = is_proc;
-                            dv.tree_fd = tree_fd;
-                            dv.ro_preapplied = ro_pre;
-                            if (v_live[i] != LIVE_NODE_NONE) {
-                                dv.live_fd = sfd;
-                                dv.live_kind = v_live[i];
-                                dv.param_a = v_pa[i];
-                                dv.param_b = v_pb[i];
-                                sfd = -1;
-                            }
-                            detached_vfs.push_back(dv);
-                        }
-                        if (sfd >= 0) close(sfd);
-                    }
-
-                    if (topo_plan.active()) {
-                        stage_cpu_topo_detached_in_worker(
-                            t1_anchor, topo_plan, t1_force_ctx, &detached_topo, &rep.t1_errno);
-                    }
-                }
-
-                umount2(t1_anchor, MNT_DETACH);
-            }
-
-            if (syscall(__NR_setns, ns_fd_proc, CLONE_NEWNS) != 0) {
-                rep.fail_stage = 2;
-                rep.last_errno = errno;
-                close(ns_fd_proc);
-                close_detached_prop_mounts(detached_props);
-                close_detached_vfs_mounts(detached_vfs);
-                close_detached_cpu_topo(detached_topo);
-            } else {
-                close(ns_fd_proc);
-                bool root_slave = (mount(nullptr, "/", nullptr, MS_REC | MS_SLAVE, nullptr) == 0);
-
-                bool prop_dir_priv = false;
-                if (need_prop) {
-                    bool dev_priv = (mount(nullptr, "/dev", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
-                    prop_dir_priv = (mount(nullptr, "/dev/__properties__", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0) ||
-                                    (mount(nullptr, "/__properties__", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0) ||
-                                    dev_priv;
-                }
-
-                bool proc_priv = false;
-                bool sys_priv  = false;
-                if (need_vfs) {
-                    proc_priv = (mount(nullptr, "/proc", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
-                    sys_priv  = (mount(nullptr, "/sys", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
-                }
-
-                bool any_priv_ok = (need_prop && prop_dir_priv) || (need_vfs && (proc_priv || sys_priv));
-                if (!any_priv_ok) {
-                    rep.fail_stage = 3;
-                    rep.last_errno = errno;
-                    close_detached_prop_mounts(detached_props);
-                    close_detached_vfs_mounts(detached_vfs);
-                    close_detached_cpu_topo(detached_topo);
-                } else {
-                    uint32_t t1_attached = 0;
-
-                    if (t1_mode != STAGE_MODE_NONE) {
-                        if (need_prop && prop_dir_priv) {
-                            t1_attached += attach_detached_prop_mounts_in_worker(
-                                detached_props,
-                                rep.prop_results,
-                                &rep.prop_patched,
-                                &rep.prop_inserted,
-                                &rep.t1_errno
-                            );
-                        } else {
-                            close_detached_prop_mounts(detached_props);
-                        }
-
-                        if (need_vfs && (proc_priv || sys_priv)) {
-                            for (auto &dv : detached_vfs) {
-                                bool can_attach = (dv.is_proc && proc_priv) || (!dv.is_proc && sys_priv);
-                                bool ok = can_attach &&
-                                          attach_detached_mount_ro(
-                                              dv.tree_fd, dv.tgt_path, dv.ro_preapplied, &rep.t1_errno);
-                                close(dv.tree_fd);
-                                dv.tree_fd = -1;
-
-                                if (ok) {
-                                    rep.vfs_results[dv.job_idx] = 1;
-                                    ++t1_attached;
-                                    if (dv.live_fd >= 0) {
-                                        if (!live_collector.try_push(dv.live_fd, dv.live_kind, dv.param_a, dv.param_b)) {
-                                            close(dv.live_fd);
-                                        }
-                                        dv.live_fd = -1;
-                                    }
-                                } else if (dv.live_fd >= 0) {
-                                    close(dv.live_fd);
-                                    dv.live_fd = -1;
-                                }
-                            }
-                            detached_vfs.clear();
-
-                            if (sys_priv && topo_plan.active() && detached_topo.has_any_tree()) {
-                                TopoMountResult tres = attach_detached_cpu_topo_in_worker(
-                                    detached_topo, &live_collector, &rep.t1_errno);
-                                rep.topo_flags          = tres.flags;
-                                rep.topo_policy_mounted = tres.policies_mounted;
-                                rep.topo_core_mounted   = tres.cores_mounted;
-                                if (tres.any_mounted()) ++t1_attached;
-                            } else {
-                                close_detached_cpu_topo(detached_topo);
-                            }
-                        } else {
-                            close_detached_vfs_mounts(detached_vfs);
-                            close_detached_cpu_topo(detached_topo);
-                        }
-
-                        if (t1_attached > 0) {
-                            rep.mode = t1_mode;
-                        } else if (rep.t1_fail_stage == 0) {
-                            rep.t1_fail_stage = 6;
-                        }
-                    }
-
-                    if (rep.mode == STAGE_MODE_NONE) {
-                        char pid_stage_dir[160] = {0};
-                        bool need_umount = false;
-                        rep.mode = prepare_fallback_stage_dir_in_worker(
-                            app_pid,
-                            root_slave,
-                            pid_stage_dir,
-                            sizeof(pid_stage_dir),
-                            &need_umount,
-                            &rep.fail_stage,
-                            &rep.last_errno
-                        );
-
-                        if (rep.mode != STAGE_MODE_NONE) {
-                            const bool is_force_ctx = is_force_ctx_stage_mode(rep.mode);
-                            const bool allow_live   = is_tmpfs_stage_mode(rep.mode);
-                            uint32_t fb_mounted     = 0;
-
-                            if (need_prop && prop_dir_priv) {
-                                execute_prop_mounts_in_worker(
-                                    pid_stage_dir,
-                                    rep.mode,
-                                    is_force_ctx,
-                                    prop_jobs,
-                                    rep.prop_results,
-                                    &rep.prop_patched,
-                                    &rep.prop_inserted,
-                                    &rep.last_errno
-                                );
-                                for (uint32_t i = 0; i < prop_count; ++i) {
-                                    if (rep.prop_results[i] == 1) ++fb_mounted;
-                                }
-                            }
-
-                            if (need_vfs && (proc_priv || sys_priv)) {
-                                for (uint32_t i = 0; i < vfs_count; ++i) {
-                                    const char *tgt = v_paths[i];
-                                    if (!tgt || tgt[0] != '/') continue;
-                                    bool is_proc = (std::strncmp(tgt, "/proc/", 6) == 0);
-                                    bool is_sys  = (std::strncmp(tgt, "/sys/", 5) == 0);
-                                    if ((is_proc && !proc_priv) || (is_sys && !sys_priv) || (!is_proc && !is_sys)) {
-                                        continue;
-                                    }
-                                    if (access(tgt, F_OK) != 0) continue;
-
-                                    char src_path[200];
-                                    std::snprintf(src_path, sizeof(src_path), "%s/v%u", pid_stage_dir, i);
-                                    int sfd = open(src_path, O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, 0444);
-                                    if (sfd < 0) continue;
-
-                                    size_t written = 0;
-                                    while (written < v_lens[i]) {
-                                        ssize_t n = write(sfd, v_datas[i] + written, v_lens[i] - written);
-                                        if (n <= 0) break;
-                                        written += static_cast<size_t>(n);
-                                    }
-
-                                    bool mounted_ok = false;
-                                    bool keep_live_fd = false;
-                                    if (written == v_lens[i] &&
-                                        apply_vfs_readable_selinux_label(src_path, is_force_ctx)) {
-                                        chmod(src_path, 0444);
-                                        if (mount(src_path, tgt, nullptr, MS_BIND, nullptr) == 0) {
-                                            mount(nullptr, tgt, nullptr, MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr);
-                                            rep.vfs_results[i] = 1;
-                                            mounted_ok = true;
-                                            ++fb_mounted;
-                                            if (allow_live && v_live[i] != LIVE_NODE_NONE) {
-                                                keep_live_fd = live_collector.try_push(sfd, v_live[i], v_pa[i], v_pb[i]);
-                                            }
-                                        } else {
-                                            rep.last_errno = errno;
-                                        }
-                                    }
-
-                                    if (!keep_live_fd) close(sfd);
-                                    if (!mounted_ok && rep.mode == STAGE_MODE_DATA_XATTR) {
-                                        unlink(src_path);
-                                    }
-                                }
-
-                                if (sys_priv && allow_live && topo_plan.active()) {
-                                    TopoMountResult tres = apply_cpu_topo_overlay_in_worker(
-                                        pid_stage_dir, topo_plan, is_force_ctx, &live_collector);
-                                    rep.topo_flags          = tres.flags;
-                                    rep.topo_policy_mounted = tres.policies_mounted;
-                                    rep.topo_core_mounted   = tres.cores_mounted;
-                                    if (tres.any_mounted()) ++fb_mounted;
-                                }
-                            }
-
-                            if (need_umount) {
-                                umount2(pid_stage_dir, MNT_DETACH);
-                                rmdir(pid_stage_dir);
-                            } else if (fb_mounted == 0 && pid_stage_dir[0] != '\0') {
-                                rmdir(pid_stage_dir);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        struct msghdr msg{};
-        struct iovec iov{};
-        iov.iov_base = &rep;
-        iov.iov_len  = sizeof(rep);
-        msg.msg_iov    = &iov;
-        msg.msg_iovlen = 1;
-
-        union {
-            char buf[CMSG_SPACE(sizeof(int) * kMaxLiveUpdateNodes)];
-            struct cmsghdr align;
-        } cmsg_u{};
-
-        if (rep.live_count > 0) {
-            msg.msg_control = cmsg_u.buf;
-            msg.msg_controllen = CMSG_SPACE(sizeof(int) * rep.live_count);
-            struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
-            cmsg->cmsg_level = SOL_SOCKET;
-            cmsg->cmsg_type  = SCM_RIGHTS;
-            cmsg->cmsg_len   = CMSG_LEN(sizeof(int) * rep.live_count);
-            std::memcpy(CMSG_DATA(cmsg), live_fds, sizeof(int) * rep.live_count);
-        }
-
-        ssize_t sr = sendmsg(sp[1], &msg, MSG_NOSIGNAL);
-        (void)sr;
-
-        for (uint8_t i = 0; i < rep.live_count; ++i) {
-            if (live_fds[i] >= 0) close(live_fds[i]);
-        }
-        close(sp[1]);
-        _exit(0);
-    }
-
-    close(sp[1]);
-    MountNsUnifiedChildReport rep{};
-    int recv_fds[kMaxLiveUpdateNodes];
-    for (uint32_t i = 0; i < kMaxLiveUpdateNodes; ++i) recv_fds[i] = -1;
-    uint32_t recv_fd_cnt = 0;
-
-    if (worker > 0) {
-        struct msghdr msg{};
-        struct iovec iov{};
-        iov.iov_base = &rep;
-        iov.iov_len  = sizeof(rep);
-        msg.msg_iov    = &iov;
-        msg.msg_iovlen = 1;
-
-        union {
-            char buf[CMSG_SPACE(sizeof(int) * kMaxLiveUpdateNodes)];
-            struct cmsghdr align;
-        } cmsg_u{};
-        msg.msg_control = cmsg_u.buf;
-        msg.msg_controllen = sizeof(cmsg_u.buf);
-
-        ssize_t nr = recvmsg(sp[0], &msg, MSG_WAITALL);
-        if (nr == static_cast<ssize_t>(sizeof(rep))) {
-            for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
-                if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
-                    size_t data_len = cmsg->cmsg_len - CMSG_LEN(0);
-                    uint32_t nfd = static_cast<uint32_t>(data_len / sizeof(int));
-                    if (nfd > kMaxLiveUpdateNodes) nfd = kMaxLiveUpdateNodes;
-                    std::memcpy(recv_fds, CMSG_DATA(cmsg), nfd * sizeof(int));
-                    recv_fd_cnt = nfd;
-                    break;
-                }
-            }
-        }
-        int status = 0;
-        waitpid(worker, &status, 0);
-    }
-    close(sp[0]);
-
+    const auto &rep = wargs.rep;
     for (uint32_t i = 0; i < prop_count; ++i) {
         prop_results[i] = rep.prop_results[i];
         if (prop_results[i] == 1) ++summary.prop_vmas_ok;
@@ -918,23 +890,6 @@ MountNsExecSummary companion_handle_unified_mount_ns_sync(int ns_fd, int32_t app
         ++summary.vfs_mounted;
     }
 
-    std::vector<LiveVfsItem> live_items;
-    if (recv_fd_cnt > 0 && rep.live_count > 0) {
-        uint32_t usable = recv_fd_cnt < rep.live_count ? recv_fd_cnt : rep.live_count;
-        live_items.reserve(usable);
-        for (uint32_t i = 0; i < usable; ++i) {
-            live_items.push_back({recv_fds[i], rep.live_kinds[i], rep.live_param_a[i], rep.live_param_b[i]});
-            recv_fds[i] = -1;
-        }
-        for (uint32_t i = usable; i < recv_fd_cnt; ++i) {
-            if (recv_fds[i] >= 0) close(recv_fds[i]);
-        }
-    } else {
-        for (uint32_t i = 0; i < recv_fd_cnt; ++i) {
-            if (recv_fds[i] >= 0) close(recv_fds[i]);
-        }
-    }
-
     std::string tier3_cleanup_dir;
     if (rep.mode == STAGE_MODE_DATA_XATTR && (summary.prop_vmas_ok > 0 || summary.vfs_mounted > 0)) {
         char t3_buf[160];
@@ -942,9 +897,9 @@ MountNsExecSummary companion_handle_unified_mount_ns_sync(int ns_fd, int32_t app
         tier3_cleanup_dir = t3_buf;
     }
 
-    if (!live_items.empty() || !tier3_cleanup_dir.empty()) {
+    if (!wargs.live_items.empty() || !tier3_cleanup_dir.empty()) {
         summary.live_nodes = register_companion_mount_session(
-            app_pid, std::move(live_items), tier3_cleanup_dir);
+            app_pid, std::move(wargs.live_items), tier3_cleanup_dir);
     }
 
     const char *mode_name = stage_mode_to_str(rep.mode);

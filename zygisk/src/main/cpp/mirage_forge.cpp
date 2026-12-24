@@ -34,6 +34,8 @@ using namespace mirage;
 
 namespace {
 
+constexpr uint32_t kMaxConfigEntries = 4096;
+
 std::string compute_residence_blockers() {
     std::string out;
     auto add = [&](const char *tag) {
@@ -112,10 +114,14 @@ public:
 
         int32_t app_pid = static_cast<int32_t>(getpid());
         int32_t app_uid = static_cast<int32_t>(args->uid);
-        write_str(fd, pkg_name);
-        write_str(fd, full_proc_name);
-        write_full(fd, &app_pid, sizeof(app_pid));
-        write_full(fd, &app_uid, sizeof(app_uid));
+        if (!write_str(fd, pkg_name) ||
+            !write_str(fd, full_proc_name) ||
+            !write_full(fd, &app_pid, sizeof(app_pid)) ||
+            !write_full(fd, &app_uid, sizeof(app_uid))) {
+            close(fd);
+            api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
 
         uint8_t hit = 0;
         if (!read_full(fd, &hit, sizeof(hit)) || !hit) {
@@ -127,8 +133,15 @@ public:
         g_cfg.pkg_name = pkg_name;
         proc_name_ = full_proc_name;
         g_cfg.module_version = read_str(fd);
+
         uint32_t entry_count = 0;
-        read_full(fd, &entry_count, sizeof(entry_count));
+        if (!read_full(fd, &entry_count, sizeof(entry_count)) ||
+            entry_count == 0 ||
+            entry_count > kMaxConfigEntries) {
+            close(fd);
+            api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
 
         std::vector<std::pair<std::string, std::string>> raw_kvs;
         raw_kvs.reserve(entry_count);
@@ -248,6 +261,7 @@ public:
         }
 
         g_cfg.active = true;
+        publish_modular_config_fence();
         pending_post_ns_ = want_post_ns;
         pending_prop_ns_ = want_prop_ns;
 
@@ -299,6 +313,7 @@ public:
                 pending_prop_ns_ = false;
             }
 
+            publish_modular_config_fence();
             need_resident_hooks_ = needs_any_plt_hooks() || will_hook_binder;
             pending_post_ns_ = false;
 
