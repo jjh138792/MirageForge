@@ -161,9 +161,21 @@ const char *trace_kind_to_str(TraceKind k) noexcept;
 const char *mem_range_kind_to_str(MemRangeKind k) noexcept;
 
 // ============================================================================
-// App 侧生命周期（匿名 memfd mmap 后立即 close(fd)，零驻留前 munmap 零痕迹）
+// App 侧生命周期：由 App (preAppSpecialize) 创建本域匿名 memfd 并 mmap，
+// 将 fd 通过 SCM_RIGHTS 移交 Companion 后立即 close(fd)；零驻留前 munmap 零痕迹
 // ============================================================================
-bool blackbox_attach_and_close_fd(int bb_fd) noexcept;
+int blackbox_create_and_attach(
+    const std::string &sid,
+    int32_t pid,
+    int32_t uid,
+    const std::string &pkg,
+    const std::string &proc,
+    const std::string &version_str,
+    int64_t start_epoch_ms,
+    int64_t start_mono_ms,
+    uint8_t *out_fail_stage = nullptr,
+    int32_t *out_errno = nullptr) noexcept;
+
 void blackbox_mark_finished(bool zero_residence) noexcept;
 void blackbox_detach() noexcept;
 bool blackbox_is_attached() noexcept;
@@ -241,18 +253,8 @@ int   mf_setxattr(const char *path, const char *name, const void *val, size_t si
 int   mf_lsetxattr(const char *path, const char *name, const void *val, size_t size, int flags, const char *tag = "lsetxattr") noexcept;
 
 // ============================================================================
-// Companion / Root 侧：创建匿名 256KB memfd 黑匣子 & 一源二出解码落盘
+// Companion / Root 侧：解码 App 传来的匿名 256KB memfd 黑匣子并一源二出落盘
 // ============================================================================
-int companion_create_blackbox_memfd(
-    const std::string &sid,
-    int32_t pid,
-    int32_t uid,
-    const std::string &pkg,
-    const std::string &proc,
-    const std::string &version_str,
-    int64_t start_epoch_ms,
-    int64_t start_mono_ms) noexcept;
-
 void companion_decode_and_flush_blackbox(
     int bb_fd,
     bool app_crashed_or_eof,

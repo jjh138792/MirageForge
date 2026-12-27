@@ -377,7 +377,6 @@ void *companion_log_sink_thread(void *arg) {
             return;
         }
 
-        // 频次折叠增量：仅更新内存计数，定期或退出时聚合写入 probe_events.log，绝不倒灌 flight_log
         if (line.rfind("[PROBE_FOLD]|", 0) == 0) {
             std::string dom, key, val;
             uint32_t delta = 0;
@@ -390,8 +389,6 @@ void *companion_log_sink_thread(void *arg) {
             return;
         }
 
-        // 探针分流：全部进入 probe_events.log（按 domain/target/val 折叠）；
-        // 彻底切断普通探针向 flight_log.jsonl 的倒灌，仅唯一 UNMAPPED 缺口报 1 条 WARN
         ParsedProbeLine parsed{};
         if (parse_probe_line_fields(line, &parsed)) {
             std::string fk = make_fold_key(parsed.domain, parsed.target, parsed.val);
@@ -490,7 +487,6 @@ void *companion_log_sink_thread(void *arg) {
 
     flush_probe_folds(true);
 
-    // 进程退出或连接断开时对匿名黑匣子做最终解码落盘（捕获运行期记录或 in_flight_op 遗言）
     if (ctx->bb_fd >= 0) {
         companion_decode_and_flush_blackbox(ctx->bb_fd, /*app_crashed_or_eof=*/true, &flight_batch);
         close(ctx->bb_fd);
@@ -648,7 +644,6 @@ void *companion_post_ns_thread(void *arg) {
                 0,
                 "total_ms=" + std::to_string(total_ms) + " blockers=" + blockers));
 
-            // 解码匿名共享内存黑匣子：落盘 sessions/<sid>.alert.log + .trace.log 并同步高价值告警至 flight_log
             if (ctx->bb_fd >= 0) {
                 companion_decode_and_flush_blackbox(ctx->bb_fd, /*app_crashed_or_eof=*/false, &post_events);
             }
@@ -666,7 +661,6 @@ void *companion_post_ns_thread(void *arg) {
     }
 
     if (!ack_ok && ctx->bb_fd >= 0) {
-        // App 在 pre/postAppSpecialize 期间异常崩溃断开：立刻提取黑匣子与 in_flight_op 遗言
         std::vector<std::string> crash_events;
         companion_decode_and_flush_blackbox(ctx->bb_fd, /*app_crashed_or_eof=*/true, &crash_events);
         push_flight_events_as_root(crash_events);
@@ -693,7 +687,6 @@ struct CompanionCache {
             cached_version = read_module_prop_version();
         }
         struct stat db_st{};
-        // 优先检测 WAL 免疫同步戳 apps/.sync_stamp，升级过渡期回退旧 routes.db
         if (stat(APPS_SYNC_STAMP_PATH, &db_st) != 0 &&
             stat(ROUTES_DB_PATH, &db_st) != 0) {
             pkg_configs.clear();
@@ -840,6 +833,10 @@ void companion_handler(int fd) {
         return;
     }
 
+    int64_t now_ms     = flight_now_epoch_ms();
+    int64_t start_mono = flight_monotonic_ms();
+    std::string sid    = make_session_id(app_pid, now_ms);
+
     uint8_t one = 1;
     if (!write_full(fd, &one, sizeof(one)) || !write_str(fd, version_snapshot)) {
         return;
@@ -853,18 +850,21 @@ void companion_handler(int fd) {
             return;
         }
     }
-
-    // 0. Phase 1 最开头创建 256KB 匿名共享内存黑匣子并通过 SCM_RIGHTS 移交 App 侧
-    int64_t now_ms     = flight_now_epoch_ms();
-    int64_t start_mono = flight_monotonic_ms();
-    std::string sid    = make_session_id(app_pid, now_ms);
-
-    int bb_fd = companion_create_blackbox_memfd(
-        sid, app_pid, app_uid, pkg_name, proc_name, version_snapshot, now_ms, start_mono);
-    uint8_t bb_mask = (bb_fd >= 0) ? kChanBitBlackbox : 0u;
-    if (!send_fds_over_unix(fd, bb_mask, &bb_fd, bb_fd >= 0 ? 1 : 0)) {
-        if (bb_fd >= 0) close(bb_fd);
+    // 下发会话 ID 与起始时间戳，由 App (zygote 域) 在本域创建 256KB memfd 并经 SCM_RIGHTS 传回 Root Companion，
+    // 彻底避免 SELinux 拦截 zygote 对 su/magisk 域 tmpfs 的 mmap
+    if (!write_str(fd, sid) || !write_full(fd, &now_ms, sizeof(now_ms))) {
         return;
+    }
+
+    uint8_t bb_mask = 0;
+    int bb_fd = -1;
+    int bb_rx = recv_fds_over_unix(fd, &bb_mask, &bb_fd, 1);
+    if (bb_rx < 0) {
+        return;
+    }
+    if (bb_rx != 1 || (bb_mask & kChanBitBlackbox) == 0) {
+        if (bb_fd >= 0) close(bb_fd);
+        bb_fd = -1;
     }
 
     // 立即向 Rust Daemon 注册目标进程会话，启动 pidfd 退出监听与 liblog PID 过滤
@@ -1029,7 +1029,6 @@ void companion_handler(int fd) {
                 "pre_ms=" + std::to_string(pre_dt_ms) + " blockers=" + pre_blockers));
         }
 
-        // 无 postAppSpecialize 通道且无探针常驻：立即在此解码落盘黑匣子
         if (!probe_on && bb_fd >= 0) {
             companion_decode_and_flush_blackbox(bb_fd, /*app_crashed_or_eof=*/false, &pre_events);
             close(bb_fd);

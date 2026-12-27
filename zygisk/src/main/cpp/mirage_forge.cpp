@@ -155,14 +155,29 @@ public:
             }
         }
 
-        // Phase 1 最开头接收 Companion 创建的 256KB 匿名共享内存黑匣子，mmap 后立即关闭 fd
-        uint8_t bb_mask = 0;
-        int rx_bb_fd = -1;
-        int bb_rx_cnt = recv_fds_over_unix(fd, &bb_mask, &rx_bb_fd, 1);
-        if (bb_rx_cnt == 1 && (bb_mask & kChanBitBlackbox) && rx_bb_fd >= 0) {
-            blackbox_attach_and_close_fd(rx_bb_fd);
-        } else if (rx_bb_fd >= 0) {
-            close(rx_bb_fd);
+        // Phase 1 最开头：读取 Companion 分配的 sid 与起始时间，由本进程 (zygote 域) 创建匿名 256KB memfd，
+        // 经 SCM_RIGHTS 移交 Root Companion 后立刻关闭本地 fd（零 FD 暴露 + 零跨主体 SELinux mmap 拦截）
+        std::string sid = read_str(fd);
+        int64_t start_epoch_ms = 0;
+        if (!read_full(fd, &start_epoch_ms, sizeof(start_epoch_ms))) {
+            close(fd);
+            api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+            return;
+        }
+
+        uint8_t bb_fail_stage = 0;
+        int32_t bb_errno = 0;
+        int bb_fd = -1;
+        if (!sid.empty()) {
+            bb_fd = blackbox_create_and_attach(
+                sid, app_pid, app_uid, pkg_name, full_proc_name, g_cfg.module_version,
+                start_epoch_ms, g_session_start_mono_ms, &bb_fail_stage, &bb_errno);
+        }
+        uint8_t bb_mask = (bb_fd >= 0) ? kChanBitBlackbox : 0u;
+        send_fds_over_unix(fd, bb_mask, &bb_fd, bb_fd >= 0 ? 1 : 0);
+        if (bb_fd >= 0) {
+            close(bb_fd);
+            bb_fd = -1;
         }
 
         load_modular_config(raw_kvs);
@@ -233,6 +248,10 @@ public:
         final_prop_verified_ = 0;
         final_prop_inserted_ = 0;
         status_diag_.clear();
+        if (bb_fail_stage != 0) {
+            append_diag(status_diag_,
+                        "bb_fail=" + std::to_string(bb_fail_stage) + ":" + std::to_string(bb_errno));
+        }
 
         if (g_cfg.build.any_prop_enabled() && !g_cfg.build.prop_map.empty()) {
             g_cfg.build.effective_prop_mode = g_cfg.build.prop_mode;
@@ -531,13 +550,11 @@ private:
                                     ",ins=" + std::to_string(cow_st.inserted_new));
                 }
                 if (!cow_st.used_anon_redirect && cow_st.remapped_vmas > 0) {
-                    // 引擎内降级（cow_anon -> cow_inplace）显式记账浮上 .alert.log
                     cow_span.fallback_to("cow_inplace", 0, cow_st.diag.c_str());
                 } else {
                     cow_span.commit(cow_st.diag.c_str(), static_cast<int64_t>(cow_st.verified_ok));
                 }
             } else {
-                // 严禁跨引擎回退 Hook：失败直接 Fail-Closed 并上报告警
                 g_cfg.build.effective_prop_mode = PropSpoofMode::OFF;
                 final_prop_verified_ = 0;
                 final_prop_inserted_ = 0;

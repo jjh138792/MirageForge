@@ -245,28 +245,71 @@ const char *mem_range_kind_to_str(MemRangeKind k) noexcept {
     }
 }
 
-bool blackbox_attach_and_close_fd(int bb_fd) noexcept {
-    if (bb_fd < 0) return false;
+int blackbox_create_and_attach(
+    const std::string &sid,
+    int32_t pid,
+    int32_t uid,
+    const std::string &pkg,
+    const std::string &proc,
+    const std::string &version_str,
+    int64_t start_epoch_ms,
+    int64_t start_mono_ms,
+    uint8_t *out_fail_stage,
+    int32_t *out_errno) noexcept {
+    if (out_fail_stage) *out_fail_stage = 0;
+    if (out_errno) *out_errno = 0;
     if (g_bb_region) {
-        close(bb_fd);
-        return true;
+        blackbox_detach();
     }
 
-    void *mem = mmap(nullptr, kBlackboxTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, bb_fd, 0);
-    close(bb_fd); // MAP_SHARED 持有独立内核引用，立即关 fd 避免在 /proc/self/fd 暴露
+    int fd = static_cast<int>(syscall(__NR_memfd_create, "", MFD_CLOEXEC));
+    if (fd < 0) {
+        if (out_fail_stage) *out_fail_stage = 1;
+        if (out_errno) *out_errno = errno;
+        return -1;
+    }
+
+    if (ftruncate(fd, static_cast<off_t>(kBlackboxTotalBytes)) != 0) {
+        int saved = errno;
+        close(fd);
+        if (out_fail_stage) *out_fail_stage = 2;
+        if (out_errno) *out_errno = saved;
+        return -1;
+    }
+
+    void *mem = mmap(nullptr, kBlackboxTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mem == MAP_FAILED) {
-        return false;
+        int saved = errno;
+        close(fd);
+        if (out_fail_stage) *out_fail_stage = 3;
+        if (out_errno) *out_errno = saved;
+        return -1;
     }
 
+    std::memset(mem, 0, kBlackboxTotalBytes);
     auto *reg = static_cast<BlackboxRegion *>(mem);
-    if (reg->hdr.magic != kBlackboxMagic || reg->hdr.version != kBlackboxVersion) {
-        munmap(mem, kBlackboxTotalBytes);
-        return false;
-    }
+    reg->hdr.magic          = kBlackboxMagic;
+    reg->hdr.version        = kBlackboxVersion;
+    reg->hdr.flags          = 0;
+    reg->hdr.pid            = pid;
+    reg->hdr.uid            = uid;
+    reg->hdr.start_epoch_ms = start_epoch_ms;
+    reg->hdr.start_mono_ms  = start_mono_ms;
+    reg->hdr.write_seq.store(0u, std::memory_order_relaxed);
+    reg->hdr.dropped_records.store(0u, std::memory_order_relaxed);
+    reg->hdr.alert_count.store(0u, std::memory_order_relaxed);
+    reg->hdr.map_range_count.store(0u, std::memory_order_relaxed);
+    reg->in_flight.active.store(0u, std::memory_order_relaxed);
 
+    copy_cstr_trunc(reg->hdr.sid, sizeof(reg->hdr.sid), sid.c_str());
+    copy_cstr_trunc(reg->hdr.pkg, sizeof(reg->hdr.pkg), pkg.c_str());
+    copy_cstr_trunc(reg->hdr.proc, sizeof(reg->hdr.proc), proc.c_str());
+    copy_cstr_trunc(reg->hdr.version_str, sizeof(reg->hdr.version_str), version_str.c_str());
+
+    std::atomic_thread_fence(std::memory_order_release);
     g_bb_start_mono_us = monotonic_us();
     g_bb_region = reg;
-    return true;
+    return fd;
 }
 
 void blackbox_mark_finished(bool zero_residence) noexcept {
@@ -610,56 +653,8 @@ int mf_lsetxattr(const char *path, const char *name, const void *val, size_t siz
 }
 
 // ============================================================================
-// Companion 侧：创建匿名 256KB memfd 黑匣子 & 一源二出落盘解码
+// Companion / Root 侧：一源二出解码落盘
 // ============================================================================
-int companion_create_blackbox_memfd(
-    const std::string &sid,
-    int32_t pid,
-    int32_t uid,
-    const std::string &pkg,
-    const std::string &proc,
-    const std::string &version_str,
-    int64_t start_epoch_ms,
-    int64_t start_mono_ms) noexcept {
-    int fd = static_cast<int>(syscall(__NR_memfd_create, "", MFD_CLOEXEC));
-    if (fd < 0) return -1;
-
-    if (ftruncate(fd, static_cast<off_t>(kBlackboxTotalBytes)) != 0) {
-        close(fd);
-        return -1;
-    }
-
-    void *mem = mmap(nullptr, kBlackboxTotalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (mem == MAP_FAILED) {
-        close(fd);
-        return -1;
-    }
-
-    std::memset(mem, 0, kBlackboxTotalBytes);
-    auto *reg = static_cast<BlackboxRegion *>(mem);
-    reg->hdr.magic          = kBlackboxMagic;
-    reg->hdr.version        = kBlackboxVersion;
-    reg->hdr.flags          = 0;
-    reg->hdr.pid            = pid;
-    reg->hdr.uid            = uid;
-    reg->hdr.start_epoch_ms = start_epoch_ms;
-    reg->hdr.start_mono_ms  = start_mono_ms;
-    reg->hdr.write_seq.store(0u, std::memory_order_relaxed);
-    reg->hdr.dropped_records.store(0u, std::memory_order_relaxed);
-    reg->hdr.alert_count.store(0u, std::memory_order_relaxed);
-    reg->hdr.map_range_count.store(0u, std::memory_order_relaxed);
-    reg->in_flight.active.store(0u, std::memory_order_relaxed);
-
-    copy_cstr_trunc(reg->hdr.sid, sizeof(reg->hdr.sid), sid.c_str());
-    copy_cstr_trunc(reg->hdr.pkg, sizeof(reg->hdr.pkg), pkg.c_str());
-    copy_cstr_trunc(reg->hdr.proc, sizeof(reg->hdr.proc), proc.c_str());
-    copy_cstr_trunc(reg->hdr.version_str, sizeof(reg->hdr.version_str), version_str.c_str());
-
-    std::atomic_thread_fence(std::memory_order_release);
-    munmap(mem, kBlackboxTotalBytes);
-    return fd;
-}
-
 void companion_decode_and_flush_blackbox(
     int bb_fd,
     bool app_crashed_or_eof,
@@ -730,7 +725,7 @@ void companion_decode_and_flush_blackbox(
         }
     }
 
-    // 2. 地址归属区间登记表（写入 .trace.log，供 1C-3 尸检与人工复盘）
+    // 2. 地址归属区间登记表（写入 .trace.log，供尸检交叉判责与人工复盘）
     if (range_cnt > 0) {
         trace_ss << "--- Memory Ranges (" << range_cnt << ") ---\n";
         for (uint32_t i = 0; i < range_cnt; ++i) {
