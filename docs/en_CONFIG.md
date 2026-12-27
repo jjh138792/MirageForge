@@ -1,139 +1,201 @@
-# MirageForge Configuration & CLI Reference (v1.4.0)
+# Configuration & CLI Guide (v1.5.0)
 
 **[简体中文](CONFIG.md)** | **[Back to README](en_README.md)**
 
-This reference documents MirageForge's storage layout, route and compiled config schemas, spoofing backends, process isolation, and `mirageforge_cli` commands.
+MirageForge uses **SQLite** (`mirage.db`) as its single source of truth and automatically compiles per-app flat profiles for Zygisk. Changes are **hot-reloaded**—simply restart the target app; no device reboot is required.
 
----
+## 1. Data Directory & Files
 
-## 1. Storage Layout
-
-All runtime data, daemon IPC socket, and logs reside under `/data/adb/mirage_forge/` (dir mode `0700`, file mode `0600`):
+All files are stored under `/data/adb/mirage_forge/` (dir `0700`, files `0600`):
 
 | Path | Description |
 | :--- | :--- |
-| `templates/<id>.tpl` | Individual hardware template JSON files (zero-default-fake-value; empty/`0` fields stay native) |
-| `routes.db` | Primary app routing table (v4 19-column pipe-delimited; triggers daemon hot-reload on update) |
-| `apps/<pkg>.conf` | Compiled flat `KEY=VALUE` profile cached by the daemon and dispatched to Zygisk Companion |
-| `config.json` | Full aggregated state snapshot (templates, routes, and auto-spoof config) |
-| `auto_spoof.json` | Auto-enrollment policy for newly installed user apps |
-| `known_pkgs.db` | Baseline user-package snapshot maintained by the embedded watcher |
-| `.ipc.sock` | Private Unix Domain Socket for the unified Rust daemon (root-peer verified) |
-| `daemon.pid` / `daemon.lock` | Single-instance lock and PID file for the unified daemon |
-| `runtime_status.json` | Per-app last live injection status and fallback diagnostics |
-| `flight_log.jsonl` | Structured 6-stage flight recorder log (auto-rotating) |
-| `probe_events.log` | Probe radar events and native backtraces |
-| `crash_events.log` | Async-signal-safe native crash register dumps captured when Probe is enabled |
-| `launch_history.log` | App attachment telemetry log |
+| `mirage.db` | Primary SQLite database (WAL mode) storing templates, app routes, auto-spoof policy, and runtime status |
+| `apps/<pkg>.conf` | Auto-compiled per-app flat config (generated artifact; do not edit manually) |
+| `daemon_settings.json` | Daemon settings (e.g., `dmesgMirror` toggle) |
+| `sessions/<sid>.alert.log` | High-signal warnings, fallbacks, and post-exit autopsy report for a session |
+| `sessions/<sid>.trace.log` | Full execution trace and Before→After physical diffs for a session |
+| `flight_log.jsonl` | 6-stage launch summary ledger |
+| `probe_events.log` | Deduplicated and frequency-folded property probe records |
+| `crash_events.log` | Out-of-process crash & abnormal exit attribution records |
+
+> Upgrading from v1.4.0 automatically migrates legacy `templates/*.tpl`, `routes.db`, and `auto_spoof.json` into `mirage.db` and renames old files to `*.v14.bak`.
 
 ---
 
-## 2. Spoofing Backends & Isolation
+## 2. Editing Configuration
 
-### 2.1 Tri-Engine System Properties (`propMode`)
+Use the **WebUI** or **`mirageforge_cli`** to edit templates and routes. Both share the same write path, compiling profiles and notifying the daemon automatically.
 
-Java `android.os.Build` / `Build$VERSION` reflection is applied across all modes. Native Bionic properties follow the selected backend with automatic fallback **`mount_ns` → `cow` → `hook`**:
+### 2.1 Create or Update a Template
 
-| Mode | Mechanism | Stealth Characteristics |
-| :--- | :--- | :--- |
-| `hook` | Bionic `__system_property_*` PLT hooks + read-only `[anon:SystemProperties]` arena | Maximum compatibility; leaves PLT/GOT and anonymous VMA traces. |
-| `cow` | `MAP_PRIVATE \| MAP_FIXED` copy-on-write on matched prop areas + native `prop_trie` tail insertion, then re-protected to `r--p` | Zero property PLT hooks and no `[anon:SystemProperties]`; exposes `r--p` and small `Private_Dirty` pages in `smaps`. |
-| `mount_ns` | Companion clones prop areas to private tmpfs in `preAppSpecialize`, patches/inserts entries, clones original SELinux contexts, read-only bind-mounts inside private mount namespace, and remaps via `PROT_READ \| MAP_SHARED \| MAP_FIXED` | Zero property PLT hooks, clean `r--s` mappings, `Private_Dirty: 0 kB`; resists raw `svc #0` reads and dirty-page audits. |
-
-### 2.2 GPU Dual Modes (`gpuMode`) & Independent OpenCL
-
-All graphics/compute hooks enforce a **Default-Deny pure whitelist** based on kernel `/proc/self/maps` executable ranges and the target package name—never touching system libraries, HWUI, WebView, or vendor GPU drivers.
-
-* **Decoupled Backends**: OpenGL ES, Vulkan, and OpenCL are completely independent and never borrow values across backends. Leaving all 8 `OCL_*` fields empty/`0` skips OpenCL hooking entirely.
-* **`safe` (default)**: Overrides GLES strings and explicitly configured Vulkan/OpenCL device/vendor names while preserving host `apiVersion`, `vendorID`, `deviceID`, driver versions, and compute units to prevent cross-vendor crashes.
-* **`full`**: Additionally overrides explicitly configured PCI IDs, driver versions, and OpenCL CU/clock fields (Vulkan `apiVersion` is strictly clamped downward).
-
-### 2.3 Per-Process Isolation (`processScope`)
-
-Evaluated upfront inside `companion_handler`. Skipped processes immediately `DLCLOSE` with zero mounts, zero hooks, and no overwrite of main-process status, logged as `PROCESS_SKIPPED`:
-
-| Mode | Behavior |
-| :--- | :--- |
-| `smart` (default) | Allows main and regular sub-processes; automatically skips `isolatedProcess` (`uid % 100000` in `90000..=99999`) and WebView sandbox processes |
-| `main_only` | Active only when process name equals package name; all `:subprocesses` remain untouched |
-| `all` | Active across all processes including isolated/sandboxed ones |
-| `custom` | Rule-based matching via `processRules` (comma-separated, `+` allow / `-` deny, supports `main` and trailing `*`) |
-
-### 2.4 Two-Stage VFS MountNS & Heterogeneous Topology Decoupling (`mountNs`)
-
-* When `mountNs=1`, Companion hands over an isolated `socketpair` via `SCM_RIGHTS` in `preAppSpecialize` and mounts `/proc/*` and `/sys/*` in `postAppSpecialize` after KernelSU/Zygisk Next unmount passes finish, bypassing all 29 legacy file I/O PLT hooks upon sentinel verification.
-* When `CPU_CLUSTERS` is configured, MirageForge dynamically reconstructs `/sys/devices/system/cpu/cpufreq/policy*` in private `tmpfs` (inheriting real host governor/driver names) and decouples mismatched `cpuN` directories with independent `cpufreq` symlinks, preventing cross-cluster frequency leakage on heterogeneous hosts.
-
-### 2.5 Zero-Residence Self-Unload (`zeroResidence`)
-
-When an app only enables `cow` or `mount_ns` properties without graphics, refresh-rate/HDR, Binder router, syscall VFS hooks, or Probe, MirageForge invokes `DLCLOSE_MODULE_LIBRARY` right after `postAppSpecialize`, leaving zero `.so` footprint in `/proc/self/maps`.
-
----
-
-## 3. Route Table Format (`routes.db`)
-
-v1.4.0 uses a 19-column `|`-delimited schema (legacy 6/13/16-column tables migrate automatically):
-
-```text
-pkg|tplId|build|gl|vfs|probe|sdkSpoof|refreshRate|mountNs|cowProp|cpu|mem|vfsNodes|propMode|hdrSpoof|overridesB64|gpuMode|processScope|processRulesB64
-```
-
-* `0–1`: `pkg` / `tplId`
-* `2–5`: `build` / `gl` / `vfs` (`cpu || mem || vfsNodes`) / `probe` (`0` or `1`)
-* `6–7`: `sdkSpoof` (`0`/`1`) / `refreshRate` (`0` = native, valid range `90`–`240`)
-* `8–9`: `mountNs` (`0`/`1`) / `cowProp` (derived compatibility flag: `build && propMode == "cow"`)
-* `10–12`: `cpu` / `mem` / `vfsNodes` (`0`/`1`)
-* `13`: `propMode` (`hook` | `cow` | `mount_ns`)
-* `14`: `hdrSpoof` (`0`/`1`, Dolby Vision / HDR10 / HLG / HDR10+)
-* `15`: `overridesB64` — URL-Safe Base64 JSON for per-app overrides
-* `16`: `gpuMode` (`safe` | `full`)
-* `17`: `processScope` (`smart` | `main_only` | `all` | `custom`)
-* `18`: `processRulesB64` — URL-Safe Base64 custom process filter rules
-
----
-
-## 4. Compiled App Profile (`apps/<pkg>.conf`)
-
-Flat `KEY=VALUE` file compiled with strict zero-touch gating (empty/`0` template fields emit nothing; `CUSTOM_PROPS` entries including `=0` are preserved verbatim):
-
-* `META:*`: Module switches (`ENABLE_BUILD`, `PROP_MODE`, `ENABLE_GL`, `GPU_MODE`, `ENABLE_HDR`, `ENABLE_CPU`, `ENABLE_MEM`, `ENABLE_VFS_NODES`, `ENABLE_MOUNT_NS`, `ENABLE_PROBE`, `FORCE_SPOOF_SDK`, `PROCESS_SCOPE`, `PROCESS_RULES`, `REFRESH_RATE`).
-* `GLES:*` / `VULKAN:*` / `OPENCL:*`: Independent graphics and OpenCL compute properties.
-* `VFS:*`: CPU topology, RAM/DDR specs, SoC IDs, and kernel strings.
-* `BUILD:*` / `VERSION:*` and unprefixed system properties (`ro.*`, `sys.*`, `persist.*`); DPI keys are stripped and SDK/Release keys are filtered unless `FORCE_SPOOF_SDK=1`.
-
----
-
-## 5. `mirageforge_cli` Command Reference
+Pipe template JSON into `mirageforge_cli` (empty or `0` fields stay native):
 
 ```bash
-# Unified daemon, hot-reload & flight recorder
-su -c "mirageforge_cli daemon status [--json]"
-su -c "mirageforge_cli daemon reload"
-su -c "mirageforge_cli daemon logs --pkg flar2.devcheck --limit 100 [--follow]"
-su -c "mirageforge_cli probe sessions --pkg flar2.devcheck --limit 5"
+su -c 'mirageforge_cli template set-stdin' << 'EOF'
+{
+  "id": "xiaomi_15_pro",
+  "name": "Xiaomi 15 Pro",
+  "MODEL": "2410DPN6CC",
+  "BRAND": "Xiaomi",
+  "MANUFACTURER": "Xiaomi",
+  "DEVICE": "haotian",
+  "PRODUCT": "haotian",
+  "BOARD": "sun",
+  "HARDWARE": "qcom",
+  "CHARACTERISTICS": "default",
+  "SOC_MANUFACTURER": "Qualcomm",
+  "SOC_MODEL": "SM8750-AB",
+  "BUILD_ID": "AP3A.240905.015.A2",
+  "INCREMENTAL": "OS2.0.102.0.VOBCNXM",
+  "SECURITY_PATCH": "2025-02-01",
+  "FINGERPRINT": "Xiaomi/haotian/haotian:15/AP3A.240905.015.A2/OS2.0.102.0.VOBCNXM:user/release-keys",
+  "CUSTOM_PROPS": "ro.product.marketname=Xiaomi 15 Pro\nro.miui.ui.version.name=V816"
+}
+EOF
+```
 
-# Kernel-level Red Team audit (6 metrics + active process matrix)
-su -c "mirageforge_cli audit flar2.devcheck [--json]"
+You can also clone the host device or parse a `build.prop`:
 
-# Full backup & restore (merge / replace)
+```bash
+su -c "mirageforge_cli clone-device --id my_host --save"
+su -c "mirageforge_cli parse-prop /sdcard/build.prop --id my_rom --save"
+su -c "mirageforge_cli template export-share xiaomi_15_pro"
+su -c "mirageforge_cli template import-share 'mf://...' --save"
+```
+
+### 2.2 Bind an App Route
+
+```bash
+# Example 1: System Props & Build only (default Pure COW; module unloads after init)
+su -c "mirageforge_cli route set com.example.app xiaomi_15_pro \
+  --build 1 --prop-mode cow --restart"
+
+# Example 2: MountNS for Props + CPU/Memory nodes + Safe GPU
+su -c "mirageforge_cli route set flar2.devcheck xiaomi_15_pro \
+  --build 1 --prop-mode mount_ns \
+  --cpu 1 --cpu-mode minimal --mem 1 --vfs-mode mount_ns \
+  --gl 1 --gpu-mode safe --fps 120 --restart"
+
+# Example 3: Per-app local override without duplicating the template
+su -c "mirageforge_cli route set com.example.app xiaomi_15_pro \
+  --build 1 --mem 1 --vfs-mode mount_ns --ram-override 24 --restart"
+
+# Remove route (restore native 0-touch)
+su -c "mirageforge_cli route remove com.example.app --restart"
+```
+
+### 2.3 Backup & Bulk Edit (JSON)
+
+```bash
 su -c "mirageforge_cli backup export /sdcard/Download/mirage_backup.json"
 su -c "mirageforge_cli backup import /sdcard/Download/mirage_backup.json --mode merge"
+```
 
-# Per-app route configuration
-su -c "mirageforge_cli route set flar2.devcheck vivo_x200_pro \
-  --build 1 --prop-mode mount_ns --gl 1 --gpu-mode safe --hdr 1 \
-  --cpu 1 --mem 1 --vfs-nodes 1 --mount-ns 1 \
-  --process-scope smart --fps 120 --restart"
-su -c "mirageforge_cli route remove flar2.devcheck --restart"
+---
 
-# Host hardware info, cloning & share codes
-su -c "mirageforge_cli device-info --json"
-su -c "mirageforge_cli clone-device --id my_host --save"
-su -c "mirageforge_cli template export-share vivo_x200_pro"
-su -c "mirageforge_cli template import-share 'mf://...' --save"
+## 3. Route Options & Engines
 
-# Probe radar, crash logs & diagnostic bundle
-su -c "mirageforge_cli probe list --pkg flar2.devcheck --unmapped --limit 30"
-su -c "mirageforge_cli probe crashes --limit 10"
+Apps not present in the route table remain untouched and unload the module on launch.
+
+### 3.1 Property Engine (`--prop-mode`)
+
+Controls how Bionic `ro.*` properties are modified (Java `android.os.Build` reflection applies in all modes):
+
+| Mode | Description | Resident |
+| :--- | :--- | :--- |
+| `cow` (default) | Copy-on-write on process property areas (AArch64 prefers anonymous clone redirect; falls back to in-place COW if needed); no property hooks | No (unloads) |
+| `mount_ns` | Read-only bind-mounts patched property area files inside the app's private mount namespace; keeps `r--s` and 0 private dirty pages | No (unloads) |
+| `hook` | Intercepts Bionic property APIs via PLT hooks; broad compatibility, requires module residence | Yes |
+
+> **Fail-Closed Policy**: No silent cross-engine fallback. If `mount_ns` fails, it reports an error instead of falling back to `cow`; if `cow` fails, it does not fall back to `hook`.
+
+### 3.2 File Engine (`--vfs-mode`)
+
+Active only when `--cpu 1` or `--mem 1` is enabled (enabling GPU alone does not activate the file engine):
+
+| Mode | Description | Resident |
+| :--- | :--- | :--- |
+| `mount_ns` (default) | Read-only bind-mounts `/proc` and `/sys` nodes in the app's private mount namespace (prefers `fsopen`/`move_mount` anonymous tmpfs); no file I/O hooks | Unloads if `cpu(minimal)` only |
+| `plt` | Redirects file reads via file I/O PLT hooks | Yes |
+| `off` | Disables file node spoofing; keeps only property and `Build` changes | No (unloads) |
+
+### 3.3 Hardware Domains & Advanced Flags
+
+| Flag | Values | Description |
+| :--- | :--- | :--- |
+| `--build` | `0` / `1` | System properties, Java `Build` reflection, and `CUSTOM_PROPS` |
+| `--cpu` / `--cpu-mode` | `minimal` / `auto` | `minimal` modifies `/proc/cpuinfo` and SoC props only; `auto` also overlays `/sys/devices/system/cpu` and hooks `sysconf`/`uname` (resident) |
+| `--mem` | `0` / `1` | DDR props, `/proc/meminfo`, kernel strings, and `sysinfo`/`uname`/`getMemoryInfo` (resident when file engine is active) |
+| `--gl` / `--gpu-mode` | `safe` / `full` | App-boundary GLES / Vulkan / OpenCL hooks (resident). `safe` overrides names/strings only; `full` also overrides PCI IDs and driver versions |
+| `--hdr` / `--fps` | `0`/`1` / `90`–`240` | Modifies `DisplayInfo` HDR & refresh rate via Binder hook (resident) |
+| `--sdk` | `0` / `1` | Enables `SDK_INT` / `RELEASE` override (off by default; does not auto-fabricate `CODENAME`/`DEVICE_INITIAL_SDK_INT`) |
+| `--probe` | `0` / `1` | Enables property probe (Java zero-GOT JNI + app-private `.so` minimal native probing); disable after troubleshooting |
+| `--process-scope` | `smart` / `main_only` / `all` / `custom` | Process targeting: `smart` skips `isolatedProcess` and WebView sandboxes; `custom` uses `--process-rules "+:game,-:push"` |
+
+---
+
+## 4. Template Fields
+
+All structured fields are optional; empty or `0` fields are omitted.
+
+### 4.1 Identity & System Properties
+
+| Field | Behavior |
+| :--- | :--- |
+| `MODEL` / `BRAND` / `MANUFACTURER` / `DEVICE` / `PRODUCT` | Updates `Build.*` and `ro.product.*` (partition variants like `ro.product.vendor.*` are patch-only and skipped if absent on host) |
+| `BOARD` / `HARDWARE` / `BOOTLOADER` | Updates `Build.*` and `ro.product.board`, `ro.board.platform`, `ro.hardware`, `ro.bootloader` |
+| `CHARACTERISTICS` | Sets `ro.build.characteristics` (e.g., `default`, `tablet`, `tablet,nosdcard`) |
+| `BUILD_ID` / `DISPLAY_ID` / `INCREMENTAL` / `SECURITY_PATCH` | Updates `Build.*`, `Build.VERSION.*`, and matching `ro.build.*` properties |
+| `BUILD_HOST` / `BUILD_USER` / `BUILD_TIME` | Sets build host, user, and millisecond timestamp (syncs `ro.build.date.utc`) |
+| `FINGERPRINT` | Sets fingerprint and derives `TYPE`/`TAGS` (e.g., `user`/`release-keys`) |
+| `SUPPORTED_ABIS` | Comma-separated ABI list; derives 64/32-bit ABIs and `ro.product.cpu.abi*` |
+| `RELEASE` / `SDK_INT` | Applied only when `--sdk 1` is enabled |
+
+### 4.2 CPU, Memory, Kernel & Graphics
+
+| Category | Fields |
+| :--- | :--- |
+| CPU | `SOC_MANUFACTURER`, `SOC_MODEL`, `CPU_HARDWARE`, `CPU_CORES`, `CPU_MAX_FREQ`, `CPU_CLUSTERS` (`first-last:minKhz:maxKhz[:part[:impl]]`, `;`-separated), `SOC_ID`, `SOC_MACHINE` |
+| Memory & Kernel | `RAM_GB` (`/proc/meminfo` `Buffers`/`Swap` read real host values), `DDR_TYPE`, `DDR_VENDOR`, `KERNEL_RELEASE`, `KERNEL_VERSION` |
+| OpenGL ES | `GL_VENDOR`, `GL_RENDERER`, `GL_VERSION` |
+| Vulkan | `VK_DEVICE_NAME`, `VK_VENDOR_ID`, `VK_DEVICE_ID`, `VK_API_VERSION`, `VK_DRIVER_VERSION`, `VK_DRIVER_NAME`, `VK_DRIVER_INFO` |
+| OpenCL | `OCL_DEVICE_NAME`, `OCL_VENDOR`, `OCL_PLATFORM_NAME`, `OCL_VERSION`, `OCL_DRIVER_VERSION`, `OCL_VENDOR_ID`, `OCL_COMPUTE_UNITS`, `OCL_MAX_CLOCK_MHZ` |
+
+> GLES, Vulkan, and OpenCL are fully decoupled and never borrow values across backends.
+
+### 4.3 Custom Properties (`CUSTOM_PROPS`)
+
+One `key=value` per line (supports `=0`; absent host keys may be tail-inserted). The following keys are automatically blocked:
+- Keys containing `:` or control/whitespace characters (blocks internal control prefixes like `META:`, `GLES:`, `VFS:`, `PROP_PATCH:`)
+- Keys containing `lcd_density` or ending with `.dpi`
+- SDK / Release keys when `--sdk 1` is not enabled
+
+---
+
+## 5. Diagnostics & Common CLI Commands
+
+```bash
+# Check overall status and daemon health (includes liblog & dmesgMirror status)
+su -c "mirageforge_cli status"
+su -c "mirageforge_cli daemon status --json"
+
+# Toggle high-signal dmesg (/dev/kmsg) mirroring (off by default)
+su -c "mirageforge_cli daemon dmesg on"
+su -c "mirageforge_cli daemon dmesg off"
+
+# Inspect launch sessions and blackbox logs
+su -c "mirageforge_cli probe sessions --limit 10"
+su -c "mirageforge_cli probe blackbox-list --limit 10"
+su -c "mirageforge_cli probe session-log <sid> --kind alert"
+su -c "mirageforge_cli probe session-log <sid> --kind trace --tail 400"
+
+# Query daemon direct liblog ring buffer
+su -c "mirageforge_cli daemon liblog --limit 100"
+
+# Run live kernel audit on maps / smaps / mountinfo
+su -c "mirageforge_cli audit flar2.devcheck"
+
+# Export diagnostic bundle (routes, blackbox logs, autopsy & liblog)
 su -c "mirageforge_cli probe bundle /sdcard/Download/mirage_diag.txt"
 ```

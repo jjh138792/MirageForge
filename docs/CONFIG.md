@@ -1,143 +1,211 @@
-# MirageForge 配置与命令行技术文档 (v1.4.0)
+# 配置说明 (v1.5.0)
 
 **[English](en_CONFIG.md)** | **[返回主页](../README.md)**
 
-本文档面向进阶用户、脚本自动化场景及排障排查，说明 MirageForge 的数据目录布局、路由与编译文件格式、底层多引擎工作模式、进程隔离策略及 `mirageforge_cli` 命令行接口。
+MirageForge 使用 **SQLite 数据库**（`mirage.db`）作为唯一配置真相源，并在变更时自动编译生成供 Zygisk 读取的扁平配置文件。配置修改后**热加载生效**，重启目标应用即可，无需重启设备。
 
----
+## 1. 数据目录与文件
 
-## 1. 数据目录布局
+所有数据位于 `/data/adb/mirage_forge/`（目录 `0700`，文件 `0600`）：
 
-所有运行时配置、守护中枢套接字与日志统一保存在 `/data/adb/mirage_forge/`（目录权限 `0700`，文件权限 `0600`）：
-
-| 路径 | 作用 |
+| 路径 | 说明 |
 | :--- | :--- |
-| `templates/<id>.tpl` | 单套硬件模板 JSON（由 Rust CLI 原子维护，未填项保持空或 `0`） |
-| `routes.db` | 应用路由主索引表（v4 19 列管道分隔格式；变更时自动通知守护中枢热重载） |
-| `apps/<pkg>.conf` | 编译后的单应用扁平 `KEY=VALUE` 配置文件，供守护中枢缓存与 Zygisk Companion 分发 |
-| `config.json` | 完整状态聚合镜像（模板 + 路由 + 自动托管配置） |
-| `auto_spoof.json` | 新安装应用自动托管策略配置 |
-| `known_pkgs.db` | 新应用监听维护的存量用户应用基线快照 |
-| `.ipc.sock` | 统一守护中枢私有 Unix Domain Socket（仅限 Root Peer 通信） |
-| `daemon.pid` / `daemon.lock` | 统一守护中枢单例锁与 PID 文件 |
-| `runtime_status.json` | Companion 上报的各应用最近一次真实生效状态与降级诊断 |
-| `flight_log.jsonl` | 6 阶段结构化飞行记录仪日志（按会话聚合，自动滚动防膨胀） |
-| `probe_events.log` | 幻境探针事件与 Native 调用栈日志 |
-| `crash_events.log` | 探针开启时捕获的异步信号安全 Native 崩溃寄存器记录 |
-| `launch_history.log` | 应用注入遥测记录 |
+| `mirage.db` | 主配置数据库（SQLite WAL 模式，保存模板、应用路由、自动托管策略与运行态） |
+| `apps/<pkg>.conf` | 自动编译生成的单应用配置（只读产物，请勿手动编辑，修改会被覆盖） |
+| `daemon_settings.json` | 守护进程设置（如 `dmesgMirror` 开关） |
+| `sessions/<sid>.alert.log` | 单次冷启动的高价值告警、降级记录与进程退出尸检报告 |
+| `sessions/<sid>.trace.log` | 单次冷启动的完整执行流水与 Before→After 物理 Diff |
+| `flight_log.jsonl` | 6 阶段启动摘要日志 |
+| `probe_events.log` | 去重折叠后的属性探针记录 |
+| `crash_events.log` | 进程外尸检捕获的异常退出与崩溃归因记录 |
+
+> 从 v1.4.0 升级时，模块首次启动会自动将旧的 `templates/*.tpl`、`routes.db`、`auto_spoof.json` 迁移进 `mirage.db`，旧文件会重命名为 `*.v14.bak` 备份。
 
 ---
 
-## 2. 核心伪装引擎与隔离说明
+## 2. 如何编辑配置
 
-### 2.1 系统属性三引擎 (`propMode`)
+推荐通过 **WebUI** 或 **`mirageforge_cli`** 修改配置（两者共用同一写路径，自动完成入库、编译与通知守护进程热重载）。**不要直接手改 `apps/<pkg>.conf`**。
 
-无论选择哪种模式，Java 层 `android.os.Build` / `Build$VERSION` 反射均同步生效；底层系统属性按以下策略执行，并在环境受限时按 **`mount_ns` → `cow` → `hook`** 自动安全降级：
+### 2.1 创建或修改设备模板
 
-| 模式值 | 实现原理 | 隐蔽性与特点 |
-| :--- | :--- | :--- |
-| `hook` | Bionic `__system_property_*` PLT Hook + 只读匿名属性区 `[anon:SystemProperties]` | 兼容性最高，用于兜底魔改 ROM；存在 GOT/PLT 与匿名映射痕迹。 |
-| `cow` | 对命中的属性区执行 `MAP_PRIVATE \| MAP_FIXED` 写时复制，原地覆写已有属性并在属性区尾部空闲空间向 `prop_trie` 原生插入跨品牌新属性，写完恢复 `r--p` | 0 属性 PLT Hook、无 `[anon:SystemProperties]`；在 `smaps` 中可见 `r--p` 与少量 `Private_Dirty`。 |
-| `mount_ns` | 在 `preAppSpecialize` 由 Root Companion 复制属性区至私有 tmpfs，覆写并插入节点后克隆原 SELinux 标签，于私有挂载命名空间只读 bind-mount 覆盖，App 内以 `PROT_READ \| MAP_SHARED \| MAP_FIXED` 刷新映射 | 0 属性 PLT Hook、`maps` 保持 `r--s`、`Private_Dirty: 0 kB`，可应对直接 `svc #0` 裸读与脏页审计。 |
-
-### 2.2 GPU 双模式 (`gpuMode`) 与独立 OpenCL
-
-所有图形与计算层拦截严格遵循 **Default-Deny 纯白名单**（基于内核 `/proc/self/maps` 真实地址区间与目标包名校验，绝不侵入系统库、HWUI、WebView 与厂商 GPU 驱动）：
-
-* **OpenGL ES / Vulkan / OpenCL 三段完全独立**：互不借值；任一后端若模板未填写任何字段，底层完全不注册对应钩子。
-* **`safe`（安全兼容，默认）**：仅覆写 GLES 字符串与显式配置的 Vulkan/OpenCL 设备名及厂商名，保留宿主机真实 `apiVersion`、`vendorID`、`deviceID`、驱动版本与计算单元数，防止跨厂商游戏引擎闪退。
-* **`full`（全量标识）**：额外覆写显式配置的 PCI ID、驱动版本与 OpenCL CU/主频（Vulkan `apiVersion` 严格向下钳位，绝不向上虚标）。
-
-### 2.3 Per-Process 进程级隔离 (`processScope`)
-
-在 `companion_handler` 阶段前置裁决，被跳过的进程直接触发 `DLCLOSE` 零驻留退出（0 挂载、0 改动、不覆写主进程状态），并在飞行记录仪记为 `PROCESS_SKIPPED`：
-
-| 模式值 | 生效策略 |
-| :--- | :--- |
-| `smart`（默认） | 放行主进程与常规子进程，自动跳过 `isolatedProcess`（`uid % 100000` 位于 `90000..=99999`）与 WebView 沙盒进程 |
-| `main_only` | 仅当进程名与包名完全一致时生效，全部 `:子进程` 保持 0 改动 |
-| `all` | 全进程统一生效（含隔离与沙盒进程） |
-| `custom` | 按 `processRules` 自定义规则判定（逗号分隔，`+` 放行 / `-` 排除，支持 `main` 与末尾通配符 `*`） |
-
-### 2.4 VFS 两阶段 MountNS 与异构拓扑解耦 (`mountNs`)
-
-* 开启 `mountNs=1` 时，Companion 在 `preAppSpecialize` 通过 `SCM_RIGHTS` 向 App 交付独立 `socketpair`，待 `postAppSpecialize` 卸载清理结束后再将伪装节点挂入私有命名空间，验证通过即**免挂 29 个文件 I/O PLT Hook**。
-* 当配置了 `CPU_CLUSTERS` 时，会在私有 `tmpfs` 中按目标集群动态重建 `/sys/devices/system/cpu/cpufreq/policy*`（调速器与驱动名如实继承宿主机），并仅对符号链接错位的核心目录执行快照与独立链接覆盖，彻底解决跨拓扑宿主机共享 `policy` 串频问题。
-
-### 2.5 零驻留自卸载 (`zeroResidence`)
-
-当应用仅启用 `cow` 或 `mount_ns` 属性且未启用图形、高刷 / HDR、Binder 路由、系统调用级 VFS Hook 或探针时，`postAppSpecialize` 完成后直接触发 `DLCLOSE_MODULE_LIBRARY`，从 `/proc/self/maps` 彻底卸载自身 `.so`。
-
----
-
-## 3. 路由表格式 (`routes.db`)
-
-v1.4.0 使用 19 列 `|` 分隔格式（自动无损向上迁移 6 / 13 / 16 列旧表）：
-
-```text
-pkg|tplId|build|gl|vfs|probe|sdkSpoof|refreshRate|mountNs|cowProp|cpu|mem|vfsNodes|propMode|hdrSpoof|overridesB64|gpuMode|processScope|processRulesB64
-```
-
-| 列索引 | 字段 | 取值说明 |
-| :--- | :--- | :--- |
-| 0–1 | `pkg` / `tplId` | 目标应用包名 / 绑定的模板 ID |
-| 2–5 | `build` / `gl` / `vfs` / `probe` | `0` 或 `1`（`vfs` 为 `cpu \|\| mem \|\| vfsNodes` 兼容聚合位） |
-| 6–7 | `sdkSpoof` / `refreshRate` | SDK 强改开关 / 刷新率（`0` 表示原生，有效范围 `90`–`240`） |
-| 8–9 | `mountNs` / `cowProp` | VFS 命名空间挂载开关 / 兼容衍生位（`build && propMode == "cow"`） |
-| 10–12 | `cpu` / `mem` / `vfsNodes` | 细粒度 CPU / 内存 / 硬件文件节点独立开关 |
-| 13 | `propMode` | `hook` / `cow` / `mount_ns` |
-| 14 | `hdrSpoof` | `0` 或 `1`（Dolby Vision / HDR10 / HLG / HDR10+ 能力声明） |
-| 15 | `overridesB64` | URL-Safe Base64 编码的单应用局部覆写 JSON |
-| 16 | `gpuMode` | `safe` / `full` |
-| 17 | `processScope` | `smart` / `main_only` / `all` / `custom` |
-| 18 | `processRulesB64` | URL-Safe Base64 编码的自定义进程规则串（如 `+:game,-:push`） |
-
----
-
-## 4. 编译产物格式 (`apps/<pkg>.conf`)
-
-每行一条 `KEY=VALUE`，严格遵循「**结构化表单留空或为 `0` 不输出，自定义属性池 `CUSTOM_PROPS` 原样保留**」的零侵入原则：
-
-* **总控段 (`META:*`)**：`ENABLE_BUILD`、`PROP_MODE`、`ENABLE_GL`、`GPU_MODE`、`ENABLE_HDR`、`ENABLE_CPU`、`ENABLE_MEM`、`ENABLE_VFS_NODES`、`ENABLE_MOUNT_NS`、`ENABLE_PROBE`、`FORCE_SPOOF_SDK`、`PROCESS_SCOPE`、`PROCESS_RULES`、`REFRESH_RATE`。
-* **图形与计算段**：独立的 `GLES:*`、`VULKAN:*` 与 `OPENCL:*`（`DEVICE_NAME`、`VENDOR`、`PLATFORM_NAME`、`VERSION`、`DRIVER_VERSION`、`VENDOR_ID`、`COMPUTE_UNITS`、`MAX_CLOCK_MHZ`）。
-* **硬件拓扑段 (`VFS:*`)**：`CPU_HARDWARE`、`CPU_CORES`、`CPU_MAX_FREQ`、`CPU_CLUSTERS`、`RAM_GB`、`DDR_TYPE`、`DDR_VENDOR`、`SOC_ID`、`SOC_MACHINE`、`KERNEL_RELEASE`、`KERNEL_VERSION`。
-* **Java 反射段 (`BUILD:*` / `VERSION:*`)** 与 **系统属性段（无前缀）**：仅输出模板显式填写的字段及自定义属性池内容（自动过滤 DPI 键，并在 `FORCE_SPOOF_SDK=0` 时过滤 SDK / Release 键）。
-
----
-
-## 5. `mirageforge_cli` 命令行速查
-
-安装后自动链接至 `/system/bin/mirageforge_cli`，需 Root 权限执行：
+将模板 JSON 通过标准输入写入（支持任意字段留空，留空或 `0` 表示保持宿主机原值）：
 
 ```bash
-# 统一守护中枢状态、热重载与飞行记录仪日志
-su -c "mirageforge_cli daemon status [--json]"
-su -c "mirageforge_cli daemon reload"
-su -c "mirageforge_cli daemon logs --pkg flar2.devcheck --limit 100 [--follow]"
-su -c "mirageforge_cli probe sessions --pkg flar2.devcheck --limit 5"
+su -c 'mirageforge_cli template set-stdin' << 'EOF'
+{
+  "id": "xiaomi_15_pro",
+  "name": "Xiaomi 15 Pro",
+  "MODEL": "2410DPN6CC",
+  "BRAND": "Xiaomi",
+  "MANUFACTURER": "Xiaomi",
+  "DEVICE": "haotian",
+  "PRODUCT": "haotian",
+  "BOARD": "sun",
+  "HARDWARE": "qcom",
+  "CHARACTERISTICS": "default",
+  "SOC_MANUFACTURER": "Qualcomm",
+  "SOC_MODEL": "SM8750-AB",
+  "BUILD_ID": "AP3A.240905.015.A2",
+  "INCREMENTAL": "OS2.0.102.0.VOBCNXM",
+  "SECURITY_PATCH": "2025-02-01",
+  "FINGERPRINT": "Xiaomi/haotian/haotian:15/AP3A.240905.015.A2/OS2.0.102.0.VOBCNXM:user/release-keys",
+  "CUSTOM_PROPS": "ro.product.marketname=Xiaomi 15 Pro\nro.miui.ui.version.name=V816"
+}
+EOF
+```
 
-# 内核级红队自检（6 项硬指标 + 活跃进程矩阵）
-su -c "mirageforge_cli audit flar2.devcheck [--json]"
+也可以直接从本机或任意 `build.prop` 生成模板：
 
-# 全量备份导出与一键还原（merge 合并导入 / replace 覆盖还原）
-su -c "mirageforge_cli backup export /sdcard/Download/mirage_backup.json"
-su -c "mirageforge_cli backup import /sdcard/Download/mirage_backup.json --mode merge"
-
-# 配置应用路由（支持 GPU 双模式与 Per-Process 隔离）
-su -c "mirageforge_cli route set flar2.devcheck vivo_x200_pro \
-  --build 1 --prop-mode mount_ns --gl 1 --gpu-mode safe --hdr 1 \
-  --cpu 1 --mem 1 --vfs-nodes 1 --mount-ns 1 \
-  --process-scope smart --fps 120 --restart"
-su -c "mirageforge_cli route remove flar2.devcheck --restart"
-
-# 宿主硬件探测、一键克隆与模板分享码
-su -c "mirageforge_cli device-info --json"
+```bash
+# 克隆当前真机为模板并保存
 su -c "mirageforge_cli clone-device --id my_host --save"
-su -c "mirageforge_cli template export-share vivo_x200_pro"
-su -c "mirageforge_cli template import-share 'mf://...' --save"
 
-# 探针与诊断包
-su -c "mirageforge_cli probe list --pkg flar2.devcheck --unmapped --limit 30"
-su -c "mirageforge_cli probe crashes --limit 10"
+# 解析 build.prop 生成模板并保存
+su -c "mirageforge_cli parse-prop /sdcard/build.prop --id my_rom --save"
+
+# 导入 / 导出 mf:// 分享码
+su -c "mirageforge_cli template export-share xiaomi_15_pro"
+su -c "mirageforge_cli template import-share 'mf://...' --save"
+```
+
+### 2.2 为应用绑定模板与开关
+
+```bash
+# 示例 1：仅伪装系统属性与 Build（默认纯 COW，初始化后自动卸载模块）
+su -c "mirageforge_cli route set com.example.app xiaomi_15_pro \
+  --build 1 --prop-mode cow --restart"
+
+# 示例 2：使用 MountNS 伪装属性与 CPU/内存节点
+su -c "mirageforge_cli route set flar2.devcheck xiaomi_15_pro \
+  --build 1 --prop-mode mount_ns \
+  --cpu 1 --cpu-mode minimal --mem 1 --vfs-mode mount_ns \
+  --gl 1 --gpu-mode safe --fps 120 --restart"
+
+# 示例 3：单应用局部覆写（不修改原模板，仅对本应用覆盖 RAM/核数）
+su -c "mirageforge_cli route set com.example.app xiaomi_15_pro \
+  --build 1 --mem 1 --vfs-mode mount_ns --ram-override 24 --restart"
+
+# 移除伪装（恢复原生 0 改动）
+su -c "mirageforge_cli route remove com.example.app --restart"
+```
+
+### 2.3 批量备份与编辑（JSON）
+
+如果需要批量修改大量模板和路由，可以导出为 JSON 编辑后再导入：
+
+```bash
+# 导出全量配置
+su -c "mirageforge_cli backup export /sdcard/Download/mirage_backup.json"
+
+# 合并导入（保留未冲突项）或覆盖还原（replace）
+su -c "mirageforge_cli backup import /sdcard/Download/mirage_backup.json --mode merge"
+```
+
+---
+
+## 3. 应用路由选项与引擎说明
+
+未在路由表中配置的应用不会执行任何伪装，模块会在启动时直接卸载。
+
+### 3.1 属性引擎 (`--prop-mode`)
+
+控制 `ro.*` 等 Bionic 系统属性的修改方式（所有模式均同步执行 Java `android.os.Build` 反射）：
+
+| 模式 | 说明 | 是否常驻 |
+| :--- | :--- | :--- |
+| `cow`（默认） | 以写时复制的方式修改进程内的属性映射区（AArch64 优先匿名克隆重定向，失败时降级原地 COW），不挂属性 Hook | 否（可卸载） |
+| `mount_ns` | 在应用私有挂载命名空间内只读绑定修改后的属性区文件，保持 `r--s` 映射与 0 私有脏页 | 否（可卸载） |
+| `hook` | 通过 Bionic PLT Hook 拦截属性读取，兼容性较广，但模块需常驻进程 | 是 |
+
+> **Fail-Closed 策略**：禁止跨引擎静默回退。`mount_ns` 失败时直接报错，不会回退到 `cow`；`cow` 失败时直接报错，不会回退到 `hook`。
+
+### 3.2 文件引擎 (`--vfs-mode`)
+
+仅在开启 `--cpu 1` 或 `--mem 1` 时生效；单开 GPU 不会触发文件引擎：
+
+| 模式 | 说明 | 是否常驻 |
+| :--- | :--- | :--- |
+| `mount_ns`（默认） | 在应用私有挂载命名空间内只读绑定 `/proc`、`/sys` 节点（优先 `fsopen`/`move_mount` 匿名零落盘），不挂文件 I/O Hook | 仅开 `cpu(minimal)` 时可卸载 |
+| `plt` | 通过文件 I/O PLT Hook 重定向读取 | 是 |
+| `off` | 关闭文件节点伪装，仅保留对应域的系统属性与 `Build` 修改 | 否（可卸载） |
+
+### 3.3 硬件域与高阶开关
+
+| 参数 | 取值 | 说明 |
+| :--- | :--- | :--- |
+| `--build` | `0` / `1` | 系统属性、Java `Build` 反射与 `CUSTOM_PROPS` |
+| `--cpu` / `--cpu-mode` | `minimal` / `auto` | `minimal` 仅改 `/proc/cpuinfo` 与 SoC 属性；`auto` 同步覆盖 `/sys/devices/system/cpu` 并启用 `sysconf`/`uname` 常驻钩子 |
+| `--mem` | `0` / `1` | DDR 属性、`/proc/meminfo`、内核版本与 `sysinfo`/`uname`/`ActivityManager.getMemoryInfo`（开启文件引擎时需常驻） |
+| `--gl` / `--gpu-mode` | `safe` / `full` | 启用 GLES / Vulkan / OpenCL 应用边界钩子（需常驻）。`safe` 仅改设备名与驱动描述；`full` 额外覆写 PCI ID 与驱动版本 |
+| `--hdr` / `--fps` | `0`/`1` / `90`–`240` | 通过 Binder 钩子修改 `DisplayInfo` 的 HDR 与刷新率（需常驻） |
+| `--sdk` | `0` / `1` | 允许修改 `SDK_INT` 与 `RELEASE`（默认关闭，仅输出实填项，不自动补写 `CODENAME`/`DEVICE_INITIAL_SDK_INT`） |
+| `--probe` | `0` / `1` | 开启属性探针（Java 零 GOT JNI + App 私有 `.so` 最小探测），排查未映射属性后建议关闭 |
+| `--process-scope` | `smart` / `main_only` / `all` / `custom` | 进程作用范围：`smart` 自动跳过 `isolatedProcess` 与 WebView 沙盒；`custom` 配合 `--process-rules "+:game,-:push"` 使用 |
+
+---
+
+## 4. 模板字段说明
+
+所有结构化字段均为可选，留空或 `0` 时不输出、不做任何修改。
+
+### 4.1 设备身份与系统属性
+
+| 字段 | 作用 |
+| :--- | :--- |
+| `MODEL` / `BRAND` / `MANUFACTURER` / `DEVICE` / `PRODUCT` | 同步写入 `Build.*` 与 `ro.product.*`（分区变体如 `ro.product.vendor.*` 自动标为只修不插，宿主不存在时不注入） |
+| `BOARD` / `HARDWARE` / `BOOTLOADER` | 写入 `Build.*` 与 `ro.product.board`、`ro.board.platform`、`ro.hardware`、`ro.bootloader` |
+| `CHARACTERISTICS` | 写入 `ro.build.characteristics`（如 `default`、`tablet`、`tablet,nosdcard`） |
+| `BUILD_ID` / `DISPLAY_ID` / `INCREMENTAL` / `SECURITY_PATCH` | 写入 `Build.*`、`Build.VERSION.*` 与对应 `ro.build.*` 属性 |
+| `BUILD_HOST` / `BUILD_USER` / `BUILD_TIME` | 写入构建主机、用户与毫秒时间戳（自动同步 `ro.build.date.utc`） |
+| `FINGERPRINT` | 写入指纹并自动解析末段 `TYPE`/`TAGS`（如 `user`/`release-keys`） |
+| `SUPPORTED_ABIS` | 逗号分隔 ABI 列表，自动推导 64/32 位 ABI 与 `ro.product.cpu.abi*` |
+| `RELEASE` / `SDK_INT` | 仅在开启 `--sdk 1` 时生效 |
+
+### 4.2 CPU、内存、内核与图形字段
+
+| 分类 | 字段 |
+| :--- | :--- |
+| CPU | `SOC_MANUFACTURER`、`SOC_MODEL`、`CPU_HARDWARE`、`CPU_CORES`、`CPU_MAX_FREQ`、`CPU_CLUSTERS`（格式 `起始-结束:最小kHz:最大kHz[:part[:impl]]`，分号分隔）、`SOC_ID`、`SOC_MACHINE` |
+| 内存与内核 | `RAM_GB`（`/proc/meminfo` 的 `Buffers`/`Swap` 读取宿主机真值）、`DDR_TYPE`、`DDR_VENDOR`、`KERNEL_RELEASE`、`KERNEL_VERSION` |
+| OpenGL ES | `GL_VENDOR`、`GL_RENDERER`、`GL_VERSION` |
+| Vulkan | `VK_DEVICE_NAME`、`VK_VENDOR_ID`、`VK_DEVICE_ID`、`VK_API_VERSION`、`VK_DRIVER_VERSION`、`VK_DRIVER_NAME`、`VK_DRIVER_INFO` |
+| OpenCL | `OCL_DEVICE_NAME`、`OCL_VENDOR`、`OCL_PLATFORM_NAME`、`OCL_VERSION`、`OCL_DRIVER_VERSION`、`OCL_VENDOR_ID`、`OCL_COMPUTE_UNITS`、`OCL_MAX_CLOCK_MHZ` |
+
+> GLES、Vulkan、OpenCL 三者完全独立，互不借值；某一后端全留空时不会注册对应钩子。
+
+### 4.3 自定义属性 (`CUSTOM_PROPS`)
+
+每行一条 `key=value`，支持 `=0`，宿主不存在的键允许在属性区尾插。为防止配置越界，以下键会被自动过滤：
+- 包含冒号 `:` 或空白/控制字符的键（拦截 `META:`、`GLES:`、`VFS:`、`PROP_PATCH:` 等内部指令前缀）
+- `lcd_density` 及 `.dpi` 结尾的键
+- 未开启 `--sdk 1` 时的 SDK / Release 相关键
+
+---
+
+## 5. 常用排障与诊断命令
+
+```bash
+# 查看整体状态与守护进程运行情况（含 liblog 直读与 dmesg 镜像状态）
+su -c "mirageforge_cli status"
+su -c "mirageforge_cli daemon status --json"
+
+# 开启 / 关闭高信号 dmesg (/dev/kmsg) 镜像（默认关闭）
+su -c "mirageforge_cli daemon dmesg on"
+su -c "mirageforge_cli daemon dmesg off"
+
+# 查看冷启动会话与黑匣子详细日志
+su -c "mirageforge_cli probe sessions --limit 10"
+su -c "mirageforge_cli probe blackbox-list --limit 10"
+su -c "mirageforge_cli probe session-log <sid> --kind alert"
+su -c "mirageforge_cli probe session-log <sid> --kind trace --tail 400"
+
+# 查看守护进程直读的 liblog 环形缓冲
+su -c "mirageforge_cli daemon liblog --limit 100"
+
+# 对运行中的应用执行内核态 maps / smaps / mountinfo 核验
+su -c "mirageforge_cli audit flar2.devcheck"
+
+# 一键导出排障诊断包（含路由、黑匣子日志、尸检与 liblog）
 su -c "mirageforge_cli probe bundle /sdcard/Download/mirage_diag.txt"
 ```
