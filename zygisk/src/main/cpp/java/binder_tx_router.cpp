@@ -4,9 +4,12 @@
 
 #include "java/binder_tx_router.hpp"
 
+#include <cinttypes>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <string>
+#include "core/blackbox.hpp"
 #include "core/config.hpp"
 #include "core/logger.hpp"
 #include "java/jvm_art.hpp"
@@ -697,13 +700,19 @@ bool install_binder_tx_router(zygisk::Api *api, JNIEnv *env) {
     if (!api || !env || !needs_binder_tx_router()) return false;
     if (g_binder_router_hooked.load(std::memory_order_acquire)) return true;
 
-    if (!init_binder_common_refs(env)) return false;
+    TraceSpan binder_span(TraceDomain::BINDER, "install_binder_router", "BinderProxy.transactNative", true);
+
+    if (!init_binder_common_refs(env)) {
+        binder_span.fail(0, "init_common_refs_failed");
+        return false;
+    }
 
     bool am_ready = needs_am_mem_binder_route() && init_am_meminfo_route(env);
     bool pm_ready = needs_pm_feature_binder_route() && init_pm_feature_route(env);
     bool dm_ready = needs_display_binder_route() && init_dm_display_info_route(env);
     if (!am_ready && !pm_ready && !dm_ready) {
         cleanup_common_refs(env);
+        binder_span.fail(0, "no_binder_routes_initialized");
         return false;
     }
 
@@ -719,6 +728,7 @@ bool install_binder_tx_router(zygisk::Api *api, JNIEnv *env) {
         cleanup_pm_refs(env);
         cleanup_dm_refs(env);
         cleanup_common_refs(env);
+        binder_span.fail(0, "hookJniNativeMethods_exception");
         return false;
     }
 
@@ -730,13 +740,23 @@ bool install_binder_tx_router(zygisk::Api *api, JNIEnv *env) {
         if (pm_ready) g_binder_pm_hooked.store(true, std::memory_order_release);
         if (dm_ready) g_binder_display_hooked.store(true, std::memory_order_release);
 
-        emit_probe("BINDER_ROUTER", "BinderProxy.transactNative",
-                   "am_mem=" + std::string(am_ready ? "1" : "0") +
-                       "(tx=" + std::to_string(g_tx_get_memory_info) + ")" +
-                       " pm_feat=" + std::string(pm_ready ? "1" : "0") +
-                       "(tx=" + std::to_string(g_tx_has_system_feature) + ")" +
-                       " display=" + std::string(dm_ready ? "1" : "0") +
-                       "(tx=" + std::to_string(g_tx_get_display_info) + ")");
+        char jni_diff[112];
+        std::snprintf(jni_diff, sizeof(jni_diff), "0x%" PRIxPTR " -> 0x%" PRIxPTR,
+                      reinterpret_cast<uintptr_t>(orig_BinderProxy_transactNative),
+                      reinterpret_cast<uintptr_t>(&hook_BinderProxy_transactNative));
+        blackbox_write_record(
+            TraceLevel::DEBUG, TraceDomain::DIFF, TraceKind::DIFF_GOT,
+            "jni_hook", "BinderProxy.transactNative", jni_diff, 0, 1);
+
+        std::string summary =
+            "am_mem=" + std::string(am_ready ? "1" : "0") +
+            "(tx=" + std::to_string(g_tx_get_memory_info) + ")" +
+            " pm_feat=" + std::string(pm_ready ? "1" : "0") +
+            "(tx=" + std::to_string(g_tx_has_system_feature) + ")" +
+            " display=" + std::string(dm_ready ? "1" : "0") +
+            "(tx=" + std::to_string(g_tx_get_display_info) + ")";
+        binder_span.commit(summary.c_str(), 1);
+        emit_probe("BINDER_ROUTER", "BinderProxy.transactNative", summary);
         return true;
     }
 
@@ -744,6 +764,7 @@ bool install_binder_tx_router(zygisk::Api *api, JNIEnv *env) {
     cleanup_pm_refs(env);
     cleanup_dm_refs(env);
     cleanup_common_refs(env);
+    binder_span.fail(0, "hookJniNativeMethods_no_orig");
     return false;
 }
 

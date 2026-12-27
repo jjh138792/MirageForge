@@ -3,9 +3,11 @@
 // MirageForge: https://github.com/jjh138792/MirageForge
 
 use crate::audit;
+use crate::autopsy::{mirror_high_signal_to_kmsg, AutopsyHub};
 use crate::db;
 use crate::fs_atomic::{ensure_dir, is_safe_token, read_file_str, write_file_atomic};
 use crate::ipc::{read_frame, verify_peer_is_root, write_frame};
+use crate::liblog_reader::LiblogHub;
 use crate::models::*;
 use crate::store::StoreEngine;
 use std::collections::{BTreeMap, VecDeque};
@@ -32,12 +34,27 @@ extern "C" {
     fn flock(fd: c_int, operation: c_int) -> c_int;
 }
 
+pub fn load_daemon_settings() -> DaemonSettings {
+    let raw = read_file_str(DAEMON_SETTINGS_FILE);
+    if raw.trim().is_empty() {
+        return DaemonSettings::default();
+    }
+    serde_json::from_str::<DaemonSettings>(&raw).unwrap_or_default()
+}
+
+pub fn save_daemon_settings(settings: &DaemonSettings) -> bool {
+    ensure_dir(DATA_ROOT_DIR, 0o700);
+    let payload = serde_json::to_string_pretty(settings).unwrap_or_else(|_| "{}".into());
+    write_file_atomic(DAEMON_SETTINGS_FILE, &payload, 0o600)
+}
+
 pub struct DaemonState {
     pub version: String,
     pub sync_mtime: Option<SystemTime>,
     pub compiled_apps: BTreeMap<String, Vec<(String, String)>>,
     pub runtime_status: BTreeMap<String, RuntimeStatusEntry>,
     pub log_ring: VecDeque<FlightLogEvent>,
+    pub settings: DaemonSettings,
 }
 
 impl DaemonState {
@@ -49,6 +66,7 @@ impl DaemonState {
             compiled_apps: BTreeMap::new(),
             runtime_status: StoreEngine::load_runtime_status(),
             log_ring: VecDeque::with_capacity(256),
+            settings: load_daemon_settings(),
         };
         st.reload_from_disk();
         st.load_flight_log_tail();
@@ -229,6 +247,16 @@ impl DaemonState {
     }
 }
 
+struct DaemonRuntimeCtx {
+    state: Arc<RwLock<DaemonState>>,
+    io_lock: Arc<Mutex<()>>,
+    watcher_active: Arc<AtomicBool>,
+    dmesg_flag: Arc<AtomicBool>,
+    liblog: Arc<LiblogHub>,
+    autopsy: Arc<AutopsyHub>,
+    started_at: Instant,
+}
+
 fn flush_flight_log_disk(
     state: &Arc<RwLock<DaemonState>>,
     io_lock: &Mutex<()>,
@@ -325,29 +353,100 @@ fn append_telemetry_line(
     }
 }
 
-fn dispatch_rpc(
-    req: RpcRequest,
-    state: &Arc<RwLock<DaemonState>>,
-    io_lock: &Arc<Mutex<()>>,
-    watcher_active: &Arc<AtomicBool>,
-    started_at: Instant,
-) -> RpcResponse {
+fn dispatch_rpc(req: RpcRequest, ctx: &DaemonRuntimeCtx) -> RpcResponse {
     match req.op.as_str() {
         "daemon.ping" => {
-            let guard = match state.read() {
+            let guard = match ctx.state.read() {
                 Ok(g) => g,
                 Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
             };
             let info = DaemonPingInfo {
                 pid: process::id(),
-                uptime_sec: started_at.elapsed().as_secs(),
+                uptime_sec: ctx.started_at.elapsed().as_secs(),
                 version: guard.version.clone(),
                 cached_apps: guard.compiled_apps.len(),
                 runtime_statuses: guard.runtime_status.len(),
                 buffered_logs: guard.log_ring.len(),
-                watcher_active: watcher_active.load(Ordering::Acquire),
+                watcher_active: ctx.watcher_active.load(Ordering::Acquire),
+                dmesg_mirror: ctx.dmesg_flag.load(Ordering::Acquire),
+                liblog_active: ctx.liblog.is_active(),
+                tracked_pids: ctx.autopsy.watched_count(),
             };
             RpcResponse::ok(req.id, serde_json::to_value(info).unwrap_or_default())
+        }
+        "daemon.get_settings" => {
+            let guard = match ctx.state.read() {
+                Ok(g) => g,
+                Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
+            };
+            RpcResponse::ok(
+                req.id,
+                serde_json::to_value(&guard.settings).unwrap_or_default(),
+            )
+        }
+        "daemon.set_settings" => {
+            let next_dmesg = req
+                .params
+                .get("dmesgMirror")
+                .and_then(|v| v.as_bool())
+                .unwrap_or_else(|| ctx.dmesg_flag.load(Ordering::Acquire));
+            let updated = {
+                let mut wg = match ctx.state.write() {
+                    Ok(g) => g,
+                    Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
+                };
+                wg.settings.dmesg_mirror = next_dmesg;
+                wg.settings.clone()
+            };
+            ctx.dmesg_flag.store(updated.dmesg_mirror, Ordering::Release);
+            {
+                let _io = ctx.io_lock.lock().ok();
+                let _ = save_daemon_settings(&updated);
+            }
+            RpcResponse::ok(req.id, serde_json::to_value(&updated).unwrap_or_default())
+        }
+        "session.register" => {
+            let sid = req.params.get("sid").and_then(|v| v.as_str()).unwrap_or("");
+            let pkg = req.params.get("pkg").and_then(|v| v.as_str()).unwrap_or("");
+            let proc_name = req
+                .params
+                .get("proc")
+                .and_then(|v| v.as_str())
+                .unwrap_or(pkg);
+            let pid = req.params.get("pid").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let uid = req.params.get("uid").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if !is_safe_token(sid) || !is_safe_token(pkg) || pid <= 1 {
+                return RpcResponse::err(req.id, "invalid_session_params");
+            }
+            ctx.autopsy.register_session(
+                sid.to_string(),
+                pid,
+                uid,
+                pkg.to_string(),
+                proc_name.to_string(),
+            );
+            RpcResponse::ok(req.id, serde_json::json!({ "registered": true }))
+        }
+        "liblog.query" => {
+            let after_seq = req
+                .params
+                .get("afterSeq")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let pid = req
+                .params
+                .get("pid")
+                .and_then(|v| v.as_i64())
+                .filter(|&p| p > 0)
+                .map(|p| p as i32);
+            let limit = req
+                .params
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120)
+                .clamp(1, 500) as usize;
+            let entries = ctx.liblog.query_entries(after_seq, pid, limit);
+            RpcResponse::ok(req.id, serde_json::to_value(entries).unwrap_or_default())
         }
         "config.get_app" => {
             let pkg = req
@@ -360,19 +459,20 @@ fn dispatch_rpc(
             }
 
             let cur_mtime = DaemonState::current_sync_mtime();
-            let need_reload = state
+            let need_reload = ctx
+                .state
                 .read()
                 .map(|g| g.sync_mtime != cur_mtime)
                 .unwrap_or(false);
             if need_reload {
-                if let Ok(mut wg) = state.write() {
+                if let Ok(mut wg) = ctx.state.write() {
                     if wg.sync_mtime != cur_mtime {
                         wg.reload_from_disk();
                     }
                 }
             }
 
-            let guard = match state.read() {
+            let guard = match ctx.state.read() {
                 Ok(g) => g,
                 Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
             };
@@ -397,7 +497,7 @@ fn dispatch_rpc(
             }
         }
         "config.reload" => {
-            let mut wg = match state.write() {
+            let mut wg = match ctx.state.write() {
                 Ok(g) => g,
                 Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
             };
@@ -424,20 +524,20 @@ fn dispatch_rpc(
                 Err(_) => return RpcResponse::err(req.id, "invalid_status"),
             };
             {
-                let mut wg = match state.write() {
+                let mut wg = match ctx.state.write() {
                     Ok(g) => g,
                     Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
                 };
                 wg.upsert_runtime_status_mem(pkg.clone(), entry.clone());
             }
             {
-                let _io = io_lock.lock().ok();
+                let _io = ctx.io_lock.lock().ok();
                 let _ = db::upsert_runtime_status(&pkg, &entry);
             }
             RpcResponse::ok(req.id, serde_json::json!({ "saved": true }))
         }
         "status.get" => {
-            let guard = match state.read() {
+            let guard = match ctx.state.read() {
                 Ok(g) => g,
                 Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
             };
@@ -448,14 +548,14 @@ fn dispatch_rpc(
         }
         "status.clear" => {
             {
-                let mut wg = match state.write() {
+                let mut wg = match ctx.state.write() {
                     Ok(g) => g,
                     Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
                 };
                 wg.runtime_status.clear();
             }
             {
-                let _io = io_lock.lock().ok();
+                let _io = ctx.io_lock.lock().ok();
                 StoreEngine::clear_runtime_status();
             }
             RpcResponse::ok(req.id, serde_json::json!({ "cleared": true }))
@@ -469,7 +569,7 @@ fn dispatch_rpc(
             let model = req.params.get("model").and_then(|v| v.as_str()).unwrap_or("Native");
             let gpu = req.params.get("gpu").and_then(|v| v.as_str()).unwrap_or("NativeGPU");
             let ram_gb = req.params.get("ramGb").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            append_telemetry_line(io_lock, pkg, pid, model, gpu, ram_gb);
+            append_telemetry_line(&ctx.io_lock, pkg, pid, model, gpu, ram_gb);
             RpcResponse::ok(req.id, serde_json::json!({ "logged": true }))
         }
         "log.push_batch" => {
@@ -481,14 +581,43 @@ fn dispatch_rpc(
                 Ok(e) => e,
                 Err(_) => return RpcResponse::err(req.id, "invalid_events"),
             };
+
+            let dmesg_on = ctx.dmesg_flag.load(Ordering::Acquire);
+            let kmsg_alerts: Vec<(bool, String)> = if dmesg_on {
+                events
+                    .iter()
+                    .filter(|ev| {
+                        ev.level == "ERR"
+                            || ev.level == "FATAL"
+                            || ev.result == "SPAN_FALLBACK"
+                            || ev.result == "FAILED"
+                    })
+                    .take(4)
+                    .map(|ev| {
+                        (
+                            ev.level == "ERR" || ev.level == "FATAL",
+                            format!(
+                                "{}[{}] {}/{} -> {} {}",
+                                ev.pkg, ev.sid, ev.domain, ev.target, ev.result, ev.detail
+                            ),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             let (added, serialized_lines) = {
-                let mut wg = match state.write() {
+                let mut wg = match ctx.state.write() {
                     Ok(g) => g,
                     Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
                 };
                 wg.push_log_batch_mem(events)
             };
-            flush_flight_log_disk(state, io_lock, &serialized_lines);
+            flush_flight_log_disk(&ctx.state, &ctx.io_lock, &serialized_lines);
+            for (is_err, line) in kmsg_alerts {
+                mirror_high_signal_to_kmsg(true, is_err, "ALERT", &line);
+            }
             RpcResponse::ok(req.id, serde_json::json!({ "accepted": added }))
         }
         "log.query" => {
@@ -500,7 +629,7 @@ fn dispatch_rpc(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(150)
                 .clamp(1, 1000) as usize;
-            let guard = match state.read() {
+            let guard = match ctx.state.read() {
                 Ok(g) => g,
                 Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
             };
@@ -509,14 +638,14 @@ fn dispatch_rpc(
         }
         "log.clear" => {
             {
-                let mut wg = match state.write() {
+                let mut wg = match ctx.state.write() {
                     Ok(g) => g,
                     Err(_) => return RpcResponse::err(req.id, "lock_poisoned"),
                 };
                 wg.log_ring.clear();
             }
             {
-                let _io = io_lock.lock().ok();
+                let _io = ctx.io_lock.lock().ok();
                 ensure_dir(DATA_ROOT_DIR, 0o700);
                 write_file_atomic(FLIGHT_LOG_FILE, "", 0o600);
             }
@@ -538,13 +667,7 @@ fn dispatch_rpc(
     }
 }
 
-fn handle_client(
-    mut stream: UnixStream,
-    state: Arc<RwLock<DaemonState>>,
-    io_lock: Arc<Mutex<()>>,
-    watcher_active: Arc<AtomicBool>,
-    started_at: Instant,
-) {
+fn handle_client(mut stream: UnixStream, ctx: Arc<DaemonRuntimeCtx>) {
     if !verify_peer_is_root(&stream) {
         return;
     }
@@ -559,7 +682,7 @@ fn handle_client(
         };
 
         let resp = match serde_json::from_slice::<RpcRequest>(&frame) {
-            Ok(req) => dispatch_rpc(req, &state, &io_lock, &watcher_active, started_at),
+            Ok(req) => dispatch_rpc(req, &ctx),
             Err(_) => RpcResponse::err(0, "invalid_json"),
         };
 
@@ -580,6 +703,7 @@ pub fn run_daemon() {
     };
 
     ensure_dir(DATA_ROOT_DIR, 0o700);
+    ensure_dir(SESSIONS_DIR, 0o700);
 
     // 先完成 UDS 绑定再写 PID 与拉起后台监听线程，绑定失败立即释锁退出（杜绝假死占锁）
     let _ = fs::remove_file(IPC_SOCK_PATH);
@@ -599,10 +723,45 @@ pub fn run_daemon() {
     write_file_atomic(WATCHER_PID_FILE, &pid_text, 0o600);
 
     let started_at = Instant::now();
-    let state = Arc::new(RwLock::new(DaemonState::new()));
+    let initial_state = DaemonState::new();
+    let dmesg_flag = Arc::new(AtomicBool::new(initial_state.settings.dmesg_mirror));
+    let state = Arc::new(RwLock::new(initial_state));
     let io_lock = Arc::new(Mutex::new(()));
     let watcher_active = Arc::new(AtomicBool::new(false));
     let active_workers = Arc::new(AtomicUsize::new(0));
+
+    // 启动零 fork 的 liblog.so 直读线程
+    let liblog = LiblogHub::new();
+    liblog.spawn_reader();
+
+    // 启动 pidfd 退出监听与 300ms 延迟自动尸检线程
+    let sink_state = Arc::clone(&state);
+    let sink_io = Arc::clone(&io_lock);
+    let autopsy = AutopsyHub::new(
+        Arc::clone(&liblog),
+        Arc::clone(&io_lock),
+        Arc::clone(&dmesg_flag),
+        Arc::new(move |ev: FlightLogEvent| {
+            let serialized = {
+                if let Ok(mut wg) = sink_state.write() {
+                    wg.push_log_batch_mem(vec![ev]).1
+                } else {
+                    String::new()
+                }
+            };
+            flush_flight_log_disk(&sink_state, &sink_io, &serialized);
+        }),
+    );
+
+    let ctx = Arc::new(DaemonRuntimeCtx {
+        state: Arc::clone(&state),
+        io_lock: Arc::clone(&io_lock),
+        watcher_active: Arc::clone(&watcher_active),
+        dmesg_flag: Arc::clone(&dmesg_flag),
+        liblog,
+        autopsy,
+        started_at,
+    });
 
     {
         let st_watch = Arc::clone(&state);
@@ -631,14 +790,12 @@ pub fn run_daemon() {
             continue;
         }
 
-        let st = Arc::clone(&state);
-        let io = Arc::clone(&io_lock);
-        let wa = Arc::clone(&watcher_active);
+        let c = Arc::clone(&ctx);
         let workers = Arc::clone(&active_workers);
         workers.fetch_add(1, Ordering::AcqRel);
 
         thread::spawn(move || {
-            handle_client(stream, st, io, wa, started_at);
+            handle_client(stream, c);
             workers.fetch_sub(1, Ordering::AcqRel);
         });
     }

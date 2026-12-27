@@ -10,6 +10,7 @@
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
+#include <fcntl.h>
 #include <fstream>
 #include <mutex>
 #include <poll.h>
@@ -20,7 +21,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
+#include "core/blackbox.hpp"
 #include "core/companion_uds.hpp"
 #include "core/config.hpp"
 #include "core/logger.hpp"
@@ -31,7 +34,9 @@ namespace mirage {
 
 namespace {
 
-constexpr size_t kMaxLogSinkLineBytes = 8192;
+constexpr size_t kMaxLogSinkLineBytes    = 8192;
+constexpr size_t kMaxProbeFoldMapEntries = 2048;
+constexpr size_t kMaxUnmappedWarnPerSess = 512;
 
 std::mutex g_file_write_mtx;
 std::mutex g_companion_cache_mtx;
@@ -186,6 +191,7 @@ void record_launch_telemetry(
 
 struct LogSinkThreadCtx {
     int sock_fd = -1;
+    int bb_fd   = -1;
     int32_t app_pid = 0;
     int64_t start_mono_ms = 0;
     std::string sid;
@@ -193,13 +199,16 @@ struct LogSinkThreadCtx {
     std::string proc_name;
 };
 
-bool parse_probe_line_to_flight_json(
-    const std::string &line,
-    const LogSinkThreadCtx &ctx,
-    int64_t ts_ms,
-    uint32_t dt_ms,
-    std::string *out_json) {
-    if (line.rfind("[PROBE][", 0) != 0) return false;
+struct ParsedProbeLine {
+    std::string domain;
+    std::string target;
+    std::string val;
+    std::string stack;
+    bool is_unmapped = false;
+};
+
+bool parse_probe_line_fields(const std::string &line, ParsedProbeLine *out) {
+    if (!out || line.rfind("[PROBE][", 0) != 0) return false;
     size_t p1 = line.find(']', 8);
     if (p1 == std::string::npos || p1 + 2 >= line.size() || line[p1 + 1] != '[') return false;
     size_t p2 = line.find(']', p1 + 2);
@@ -217,24 +226,41 @@ bool parse_probe_line_to_flight_json(
         return s.substr(a, b - a + 1);
     };
 
-    std::string target = trim(body.substr(0, arrow));
+    out->domain = std::move(domain);
+    out->target = trim(body.substr(0, arrow));
     std::string after = body.substr(arrow + 2);
-    std::string val;
-    std::string stack;
     size_t at_pos = after.find("@@");
     if (at_pos != std::string::npos) {
-        val = trim(after.substr(0, at_pos));
-        stack = trim(after.substr(at_pos + 2));
+        out->val   = trim(after.substr(0, at_pos));
+        out->stack = trim(after.substr(at_pos + 2));
     } else {
-        val = trim(after);
+        out->val = trim(after);
+        out->stack.clear();
     }
+    out->is_unmapped = (out->domain.find("UNMAPPED") != std::string::npos);
+    return !out->domain.empty() && !out->target.empty();
+}
 
-    const char *level = (domain.find("UNMAPPED") != std::string::npos) ? "WARN" : "INFO";
-    const char *result = (domain.find("UNMAPPED") != std::string::npos) ? "UNMAPPED" : "HIT";
-    *out_json = build_flight_event_json(
-        ts_ms, dt_ms, ctx.sid, ctx.app_pid, ctx.pkg_name, ctx.proc_name,
-        "runtime", level, domain, "probe", target, result, 0, val, stack);
-    return true;
+bool parse_probe_fold_line(
+    const std::string &line,
+    std::string *out_domain,
+    std::string *out_key,
+    std::string *out_val,
+    uint32_t *out_delta) {
+    if (line.rfind("[PROBE_FOLD]|", 0) != 0) return false;
+    size_t p0 = 13;
+    size_t p1 = line.find('|', p0);
+    if (p1 == std::string::npos) return false;
+    size_t p2 = line.find('|', p1 + 1);
+    if (p2 == std::string::npos) return false;
+    size_t p3 = line.find('|', p2 + 1);
+    if (p3 == std::string::npos) return false;
+
+    *out_domain = line.substr(p0, p1 - p0);
+    *out_key    = line.substr(p1 + 1, p2 - (p1 + 1));
+    *out_val    = line.substr(p2 + 1, p3 - (p2 + 1));
+    *out_delta  = static_cast<uint32_t>(std::strtoul(line.c_str() + p3 + 1, nullptr, 10));
+    return !out_domain->empty() && !out_key->empty() && *out_delta > 0;
 }
 
 bool parse_flight_pipe_line_to_json(
@@ -263,6 +289,15 @@ bool parse_flight_pipe_line_to_json(
     return true;
 }
 
+struct FoldedProbeEntry {
+    std::string domain;
+    std::string target;
+    std::string val;
+    std::string stack;
+    uint32_t total_count   = 0;
+    uint32_t flushed_count = 0;
+};
+
 void *companion_log_sink_thread(void *arg) {
     auto *ctx = static_cast<LogSinkThreadCtx *>(arg);
     if (!ctx) return nullptr;
@@ -272,10 +307,11 @@ void *companion_log_sink_thread(void *arg) {
     pending.reserve(1024);
     bool discard_until_nl = false;
 
-    std::string pending_crash_line;
-    std::time_t pending_crash_ts = 0;
     std::vector<std::string> flight_batch;
     flight_batch.reserve(24);
+    std::unordered_map<std::string, FoldedProbeEntry> probe_folds;
+    std::unordered_set<std::string> unmapped_warned_keys;
+    int64_t last_fold_flush_ms = flight_monotonic_ms();
     char buf[1024];
 
     auto flush_batch = [&]() {
@@ -285,14 +321,43 @@ void *companion_log_sink_thread(void *arg) {
         }
     };
 
+    auto flush_probe_folds = [&](bool force) {
+        int64_t now_mono = flight_monotonic_ms();
+        if (!force && (now_mono - last_fold_flush_ms) < 2000) return;
+        last_fold_flush_ms = now_mono;
+
+        for (auto &kv : probe_folds) {
+            auto &e = kv.second;
+            if (e.total_count <= e.flushed_count) continue;
+            std::string folded_line =
+                "[PROBE][" + ctx->pkg_name + "][" + e.domain + "] " +
+                e.target + " => " + e.val + " [x" + std::to_string(e.total_count) + "]";
+            if (!e.stack.empty()) {
+                folded_line += " @@ " + e.stack;
+            }
+            append_line_as_root(PROBE_LOG_PATH, folded_line);
+            e.flushed_count = e.total_count;
+        }
+    };
+
     auto cur_dt_ms = [&]() -> uint32_t {
         int64_t d = flight_monotonic_ms() - ctx->start_mono_ms;
         return (d > 0 && d < 600000LL) ? static_cast<uint32_t>(d) : 0U;
     };
 
+    auto make_fold_key = [](const std::string &d, const std::string &k, const std::string &v) {
+        std::string fk;
+        fk.reserve(d.size() + k.size() + v.size() + 2);
+        fk.append(d);
+        fk.push_back('\x1f');
+        fk.append(k);
+        fk.push_back('\x1f');
+        fk.append(v);
+        return fk;
+    };
+
     auto process_line = [&](const std::string &line) {
         if (line.empty()) return;
-        std::time_t now = std::time(nullptr);
         int64_t ts_ms = flight_now_epoch_ms();
 
         if (line.rfind("[FLIGHT_EV]|", 0) == 0) {
@@ -300,13 +365,6 @@ void *companion_log_sink_thread(void *arg) {
             if (parse_flight_pipe_line_to_json(line, *ctx, ts_ms, &ev_json)) {
                 flight_batch.push_back(std::move(ev_json));
                 if (flight_batch.size() >= 24) flush_batch();
-            }
-            return;
-        }
-        if (line.rfind("[PENDING_CRASH]", 0) == 0) {
-            if (pending_crash_line.empty() || (now - pending_crash_ts) > 8) {
-                pending_crash_line = "[CRASH]" + line.substr(15);
-                pending_crash_ts = now;
             }
             return;
         }
@@ -318,26 +376,62 @@ void *companion_log_sink_thread(void *arg) {
             flush_batch();
             return;
         }
-        if (!pending_crash_line.empty() && (now - pending_crash_ts) >= 2) {
-            pending_crash_line.clear();
-            pending_crash_ts = 0;
+
+        // 频次折叠增量：仅更新内存计数，定期或退出时聚合写入 probe_events.log，绝不倒灌 flight_log
+        if (line.rfind("[PROBE_FOLD]|", 0) == 0) {
+            std::string dom, key, val;
+            uint32_t delta = 0;
+            if (parse_probe_fold_line(line, &dom, &key, &val, &delta)) {
+                auto it = probe_folds.find(make_fold_key(dom, key, val));
+                if (it != probe_folds.end()) {
+                    it->second.total_count += delta;
+                }
+            }
+            return;
+        }
+
+        // 探针分流：全部进入 probe_events.log（按 domain/target/val 折叠）；
+        // 彻底切断普通探针向 flight_log.jsonl 的倒灌，仅唯一 UNMAPPED 缺口报 1 条 WARN
+        ParsedProbeLine parsed{};
+        if (parse_probe_line_fields(line, &parsed)) {
+            std::string fk = make_fold_key(parsed.domain, parsed.target, parsed.val);
+            auto it = probe_folds.find(fk);
+            if (it == probe_folds.end()) {
+                if (probe_folds.size() < kMaxProbeFoldMapEntries) {
+                    probe_folds.emplace(
+                        std::move(fk),
+                        FoldedProbeEntry{parsed.domain, parsed.target, parsed.val, parsed.stack, 1u, 1u});
+                }
+                append_line_as_root(PROBE_LOG_PATH, line);
+
+                if (parsed.is_unmapped && unmapped_warned_keys.size() < kMaxUnmappedWarnPerSess) {
+                    std::string uk = parsed.domain + "\x1f" + parsed.target;
+                    if (unmapped_warned_keys.insert(std::move(uk)).second) {
+                        flight_batch.push_back(build_flight_event_json(
+                            ts_ms, cur_dt_ms(), ctx->sid, ctx->app_pid, ctx->pkg_name, ctx->proc_name,
+                            "runtime", "WARN", parsed.domain, "probe",
+                            parsed.target, "UNMAPPED", 0, parsed.val, parsed.stack));
+                        if (flight_batch.size() >= 24) flush_batch();
+                    }
+                }
+            } else {
+                ++it->second.total_count;
+            }
+            return;
         }
 
         append_line_as_root(PROBE_LOG_PATH, line);
-        std::string ev_json;
-        if (parse_probe_line_to_flight_json(line, *ctx, ts_ms, cur_dt_ms(), &ev_json)) {
-            flight_batch.push_back(std::move(ev_json));
-            if (flight_batch.size() >= 24) flush_batch();
-        }
     };
 
     while (true) {
         struct pollfd pfd{};
         pfd.fd = sock_fd;
         pfd.events = POLLIN;
-        int pr = poll(&pfd, 1, flight_batch.empty() ? -1 : 250);
+        int poll_ms = (!flight_batch.empty()) ? 250 : 2000;
+        int pr = poll(&pfd, 1, poll_ms);
         if (pr == 0) {
             flush_batch();
+            flush_probe_folds(false);
             continue;
         }
         if (pr < 0) {
@@ -379,7 +473,6 @@ void *companion_log_sink_thread(void *arg) {
             } else {
                 size_t rem = total - off;
                 if (pending.size() + rem > kMaxLogSinkLineBytes) {
-                    // 单行无换行符超过 8KB 硬上限：丢弃该行直至下个 '\n'，杜绝内存耗尽 OOM
                     pending.clear();
                     discard_until_nl = true;
                 } else {
@@ -395,15 +488,13 @@ void *companion_log_sink_thread(void *arg) {
         process_line(pending);
     }
 
-    if (!pending_crash_line.empty()) {
-        std::time_t now = std::time(nullptr);
-        if (now >= pending_crash_ts && (now - pending_crash_ts) <= 8) {
-            append_line_as_root(CRASH_LOG_PATH, pending_crash_line);
-            flight_batch.push_back(build_flight_event_json(
-                flight_now_epoch_ms(), cur_dt_ms(), ctx->sid, ctx->app_pid,
-                ctx->pkg_name, ctx->proc_name,
-                "runtime", "ERR", "CRASH", "signal", "native_fault", "CRASHED", 0, pending_crash_line));
-        }
+    flush_probe_folds(true);
+
+    // 进程退出或连接断开时对匿名黑匣子做最终解码落盘（捕获运行期记录或 in_flight_op 遗言）
+    if (ctx->bb_fd >= 0) {
+        companion_decode_and_flush_blackbox(ctx->bb_fd, /*app_crashed_or_eof=*/true, &flight_batch);
+        close(ctx->bb_fd);
+        ctx->bb_fd = -1;
     }
 
     flush_batch();
@@ -414,6 +505,7 @@ void *companion_log_sink_thread(void *arg) {
 
 struct PostNsThreadCtx {
     int ns_fd = -1;
+    int bb_fd = -1;
     std::string sid;
     std::string pkg_name;
     std::string proc_name;
@@ -433,6 +525,7 @@ void *companion_post_ns_thread(void *arg) {
     int ns_fd = ctx->ns_fd;
     MountNsExecSummary ns_sum = companion_handle_unified_mount_ns_sync(ns_fd, ctx->base_status.pid);
 
+    bool ack_ok = false;
     uint8_t has_post_ack = 0;
     if (read_full(ns_fd, &has_post_ack, sizeof(has_post_ack)) && has_post_ack == 1) {
         std::string final_prop_eff = read_str(ns_fd);
@@ -448,7 +541,7 @@ void *companion_post_ns_thread(void *arg) {
         uint8_t java_flags = 0;
         uint32_t total_ms = 0;
 
-        bool ack_ok =
+        ack_ok =
             read_full(ns_fd, &final_prop_verified, sizeof(final_prop_verified)) &&
             read_full(ns_fd, &final_prop_inserted, sizeof(final_prop_inserted)) &&
             read_full(ns_fd, &final_mounted, sizeof(final_mounted)) &&
@@ -482,18 +575,19 @@ void *companion_post_ns_thread(void *arg) {
 
             int64_t ts_ms = flight_now_epoch_ms();
             std::vector<std::string> post_events;
-            post_events.reserve(5);
+            post_events.reserve(10);
 
             if (ctx->prop_deferred) {
-                bool prop_degraded = (updated.prop_req != updated.prop_eff);
+                bool prop_failed   = (updated.prop_req != "off" && updated.prop_eff == "off");
+                bool prop_degraded = (!prop_failed && updated.prop_req != updated.prop_eff);
+                const char *lv = (updated.prop_req == "off") ? "INFO"
+                                 : (prop_failed ? "ERR" : (prop_degraded ? "WARN" : "OK"));
+                const char *rs = (updated.prop_req == "off") ? "DISABLED"
+                                 : (prop_failed ? "FAILED" : (prop_degraded ? "DEGRADED" : "ACTIVE"));
                 post_events.push_back(build_flight_event_json(
                     ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
-                    "2_prop_engine",
-                    (updated.prop_req == "off") ? "INFO" : (prop_degraded ? "WARN" : "OK"),
-                    "PROP_ENGINE", "post_mount_prop",
-                    updated.prop_req + "->" + updated.prop_eff,
-                    (updated.prop_req == "off") ? "DISABLED" : (prop_degraded ? "DEGRADED" : "ACTIVE"),
-                    0,
+                    "2_prop_engine", lv, "PROP_ENGINE", "post_mount_prop",
+                    updated.prop_req + "->" + updated.prop_eff, rs, 0,
                     "verified=" + std::to_string(updated.prop_verified) +
                         " inserted=" + std::to_string(updated.prop_inserted) +
                         " vmas=" + std::to_string(ns_sum.prop_vmas_ok) + "/" + std::to_string(ns_sum.prop_requested) +
@@ -505,7 +599,7 @@ void *companion_post_ns_thread(void *arg) {
                 post_events.push_back(build_flight_event_json(
                     ts_ms, total_ms, ctx->sid, updated.pid, ctx->pkg_name, ctx->proc_name,
                     "3_vfs_mountns",
-                    vfs_ok ? "OK" : "WARN",
+                    vfs_ok ? "OK" : "ERR",
                     "VFS_MOUNT_NS", "post_mount",
                     "/proc+/sys",
                     vfs_ok ? "MOUNTED" : "MOUNT_FAILED",
@@ -554,6 +648,11 @@ void *companion_post_ns_thread(void *arg) {
                 0,
                 "total_ms=" + std::to_string(total_ms) + " blockers=" + blockers));
 
+            // 解码匿名共享内存黑匣子：落盘 sessions/<sid>.alert.log + .trace.log 并同步高价值告警至 flight_log
+            if (ctx->bb_fd >= 0) {
+                companion_decode_and_flush_blackbox(ctx->bb_fd, /*app_crashed_or_eof=*/false, &post_events);
+            }
+
             push_flight_events_as_root(post_events);
 
             if (ctx->probe_on) {
@@ -566,6 +665,17 @@ void *companion_post_ns_thread(void *arg) {
         }
     }
 
+    if (!ack_ok && ctx->bb_fd >= 0) {
+        // App 在 pre/postAppSpecialize 期间异常崩溃断开：立刻提取黑匣子与 in_flight_op 遗言
+        std::vector<std::string> crash_events;
+        companion_decode_and_flush_blackbox(ctx->bb_fd, /*app_crashed_or_eof=*/true, &crash_events);
+        push_flight_events_as_root(crash_events);
+    }
+
+    if (ctx->bb_fd >= 0) {
+        close(ctx->bb_fd);
+        ctx->bb_fd = -1;
+    }
     close(ns_fd);
     delete ctx;
     return nullptr;
@@ -744,14 +854,48 @@ void companion_handler(int fd) {
         }
     }
 
-    // 1. 同步接收 preAppSpecialize 阶段状态（属性与 VFS MountNS 已统一延迟至 postAppSpecialize）
+    // 0. Phase 1 最开头创建 256KB 匿名共享内存黑匣子并通过 SCM_RIGHTS 移交 App 侧
+    int64_t now_ms     = flight_now_epoch_ms();
+    int64_t start_mono = flight_monotonic_ms();
+    std::string sid    = make_session_id(app_pid, now_ms);
+
+    int bb_fd = companion_create_blackbox_memfd(
+        sid, app_pid, app_uid, pkg_name, proc_name, version_snapshot, now_ms, start_mono);
+    uint8_t bb_mask = (bb_fd >= 0) ? kChanBitBlackbox : 0u;
+    if (!send_fds_over_unix(fd, bb_mask, &bb_fd, bb_fd >= 0 ? 1 : 0)) {
+        if (bb_fd >= 0) close(bb_fd);
+        return;
+    }
+
+    // 立即向 Rust Daemon 注册目标进程会话，启动 pidfd 退出监听与 liblog PID 过滤
+    if (uds_ok) {
+        uds_register_session(sid, app_pid, app_uid, pkg_name, proc_name);
+    }
+
+    auto flush_and_close_bb_on_abort = [&]() {
+        if (bb_fd >= 0) {
+            std::vector<std::string> crash_events;
+            companion_decode_and_flush_blackbox(bb_fd, /*app_crashed_or_eof=*/true, &crash_events);
+            push_flight_events_as_root(crash_events);
+            close(bb_fd);
+            bb_fd = -1;
+        }
+    };
+
+    // 1. 同步接收 preAppSpecialize 阶段状态
     uint8_t has_pre_status = 0;
-    if (!read_full(fd, &has_pre_status, sizeof(has_pre_status)) || has_pre_status == 0) {
+    if (!read_full(fd, &has_pre_status, sizeof(has_pre_status))) {
+        flush_and_close_bb_on_abort();
+        return;
+    }
+    if (has_pre_status == 0) {
+        if (bb_fd >= 0) close(bb_fd);
         return;
     }
 
     uint8_t req_chan_mask = 0;
     if (!read_full(fd, &req_chan_mask, sizeof(req_chan_mask))) {
+        flush_and_close_bb_on_abort();
         return;
     }
 
@@ -766,16 +910,17 @@ void companion_handler(int fd) {
         !read_full(fd, &st.prop_inserted, sizeof(st.prop_inserted)) ||
         !read_full(fd, &zero_res_u8, sizeof(zero_res_u8)) ||
         !read_full(fd, &pre_dt_ms, sizeof(pre_dt_ms))) {
+        flush_and_close_bb_on_abort();
         return;
     }
     st.zero_residence = (zero_res_u8 == 1);
     std::string pre_blockers = read_str(fd);
     st.diag = read_str(fd);
 
-    const bool want_ns       = (req_chan_mask & kChanBitVfs) != 0;
+    const bool want_phase2   = (req_chan_mask & kChanBitVfs) != 0;
     const bool prop_deferred = (st.prop_eff == "pending");
 
-    if (!want_ns || !prop_deferred) {
+    if (!want_phase2 || !prop_deferred) {
         record_runtime_status_as_root(pkg_name, st);
     }
 
@@ -809,12 +954,8 @@ void companion_handler(int fd) {
     int ram_gb    = entries.count("VFS:RAM_GB") ? std::atoi(entries.at("VFS:RAM_GB").c_str()) : 0;
     bool probe_on = flag_on("META:ENABLE_PROBE");
 
-    int64_t now_ms = flight_now_epoch_ms();
-    int64_t start_mono = flight_monotonic_ms();
-    std::string sid = make_session_id(app_pid, now_ms);
-
     std::vector<std::string> pre_events;
-    pre_events.reserve(6);
+    pre_events.reserve(8);
 
     pre_events.push_back(build_flight_event_json(
         now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
@@ -830,25 +971,27 @@ void companion_handler(int fd) {
             " vfs=" + vfs_mode +
             " cpu=" + cpu_mode +
             " scope=" + proc_scope + "(" + proc_verdict.reason + ")" +
-            " post_ns=" + std::string(want_ns ? "1" : "0") +
+            " post_sync=" + std::string(want_phase2 ? "1" : "0") +
+            " bb=" + std::string(bb_fd >= 0 ? "1" : "0") +
             " probe=" + std::string(probe_on ? "1" : "0")));
 
     if (!prop_deferred) {
-        bool prop_degraded = (st.prop_req != st.prop_eff);
+        bool prop_failed   = (st.prop_req != "off" && st.prop_eff == "off");
+        bool prop_degraded = (!prop_failed && st.prop_req != st.prop_eff);
+        const char *lv = (st.prop_req == "off") ? "INFO"
+                         : (prop_failed ? "ERR" : (prop_degraded ? "WARN" : "OK"));
+        const char *rs = (st.prop_req == "off") ? "DISABLED"
+                         : (prop_failed ? "FAILED" : (prop_degraded ? "DEGRADED" : "ACTIVE"));
         pre_events.push_back(build_flight_event_json(
             now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
-            "2_prop_engine",
-            (st.prop_req == "off") ? "INFO" : (prop_degraded ? "WARN" : "OK"),
-            "PROP_ENGINE", "apply_props",
-            st.prop_req + "->" + st.prop_eff,
-            (st.prop_req == "off") ? "DISABLED" : (prop_degraded ? "DEGRADED" : "ACTIVE"),
-            0,
+            "2_prop_engine", lv, "PROP_ENGINE", "apply_props",
+            st.prop_req + "->" + st.prop_eff, rs, 0,
             "verified=" + std::to_string(st.prop_verified) +
                 " inserted=" + std::to_string(st.prop_inserted) +
                 (st.diag.empty() ? "" : (" " + st.diag))));
     }
 
-    if (!want_ns) {
+    if (!want_phase2) {
         pre_events.push_back(build_flight_event_json(
             now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
             "3_vfs_mountns", "INFO", "VFS_MOUNT_NS", "mode_check",
@@ -872,11 +1015,8 @@ void companion_handler(int fd) {
             pre_events.push_back(build_flight_event_json(
                 now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
                 "5_java_binder", "OK", "JVM_ART", "java_hooks",
-                "Build/GLES/Binder", "SCHEDULED", 0,
-                "build=" + std::string(flag_on("META:ENABLE_BUILD") ? "1" : "0") +
-                    " cpu=" + std::string(cpu_on ? "1" : "0") +
-                    " gl=" + std::string(gl_on ? "1" : "0") +
-                    " mem=" + std::string(mem_on ? "1" : "0")));
+                "Build/GLES/Binder", "SKIPPED", 0,
+                "build_fields=0"));
 
             pre_events.push_back(build_flight_event_json(
                 now_ms, pre_dt_ms, sid, app_pid, pkg_name, proc_name,
@@ -887,6 +1027,13 @@ void companion_handler(int fd) {
                 st.zero_residence ? "ZERO_RESIDENCE" : "RESIDENT",
                 0,
                 "pre_ms=" + std::to_string(pre_dt_ms) + " blockers=" + pre_blockers));
+        }
+
+        // 无 postAppSpecialize 通道且无探针常驻：立即在此解码落盘黑匣子
+        if (!probe_on && bb_fd >= 0) {
+            companion_decode_and_flush_blackbox(bb_fd, /*app_crashed_or_eof=*/false, &pre_events);
+            close(bb_fd);
+            bb_fd = -1;
         }
     }
     push_flight_events_as_root(pre_events);
@@ -909,16 +1056,29 @@ void companion_handler(int fd) {
         );
     }
 
-    // 2. 按需创建完全独立的 socketpair，通过 SCM_RIGHTS 移交 App 后立刻结束 companion_handler
+    // 2. 按需创建独立的 Phase2 / LogSink socketpair，并安全移交黑匣子 FD 所有权
     uint8_t granted_mask = 0;
     int tx_fds[2] = {-1, -1};
     int tx_cnt = 0;
 
-    if (want_ns) {
+    int sink_bb_fd = -1;
+    if (probe_on && (req_chan_mask & kChanBitLog) && bb_fd >= 0) {
+        if (want_phase2) {
+            sink_bb_fd = dup(bb_fd);
+            if (sink_bb_fd >= 0) fcntl(sink_bb_fd, F_SETFD, FD_CLOEXEC);
+        } else {
+            sink_bb_fd = bb_fd;
+            bb_fd = -1;
+        }
+    }
+
+    if (want_phase2) {
         int ns_sp[2] = {-1, -1};
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, ns_sp) == 0) {
             auto *p2_ctx = new PostNsThreadCtx();
             p2_ctx->ns_fd = ns_sp[0];
+            p2_ctx->bb_fd = bb_fd;
+            bb_fd = -1;
             p2_ctx->sid = sid;
             p2_ctx->pkg_name = pkg_name;
             p2_ctx->proc_name = proc_name;
@@ -936,6 +1096,7 @@ void companion_handler(int fd) {
                 granted_mask |= kChanBitVfs;
                 tx_fds[tx_cnt++] = ns_sp[1];
             } else {
+                if (p2_ctx->bb_fd >= 0) close(p2_ctx->bb_fd);
                 close(ns_sp[0]);
                 close(ns_sp[1]);
                 delete p2_ctx;
@@ -948,6 +1109,8 @@ void companion_handler(int fd) {
         if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, log_sp) == 0) {
             auto *sink_ctx = new LogSinkThreadCtx();
             sink_ctx->sock_fd = log_sp[0];
+            sink_ctx->bb_fd   = sink_bb_fd;
+            sink_bb_fd = -1;
             sink_ctx->app_pid = app_pid;
             sink_ctx->start_mono_ms = start_mono;
             sink_ctx->sid = sid;
@@ -960,11 +1123,22 @@ void companion_handler(int fd) {
                 granted_mask |= kChanBitLog;
                 tx_fds[tx_cnt++] = log_sp[1];
             } else {
+                if (sink_ctx->bb_fd >= 0) close(sink_ctx->bb_fd);
                 close(log_sp[0]);
                 close(log_sp[1]);
                 delete sink_ctx;
             }
         }
+    }
+
+    if (bb_fd >= 0) {
+        std::vector<std::string> tail_events;
+        companion_decode_and_flush_blackbox(bb_fd, /*app_crashed_or_eof=*/false, &tail_events);
+        push_flight_events_as_root(tail_events);
+        close(bb_fd);
+    }
+    if (sink_bb_fd >= 0) {
+        close(sink_bb_fd);
     }
 
     send_fds_over_unix(fd, granted_mask, tx_fds, tx_cnt);

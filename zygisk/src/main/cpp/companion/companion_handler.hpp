@@ -9,8 +9,9 @@
 namespace mirage {
 
 // SCM_RIGHTS 通道位图标志
-constexpr uint8_t kChanBitVfs = 1u << 0;
-constexpr uint8_t kChanBitLog = 1u << 1;
+constexpr uint8_t kChanBitVfs      = 1u << 0;
+constexpr uint8_t kChanBitLog      = 1u << 1;
+constexpr uint8_t kChanBitBlackbox = 1u << 2;
 
 // Stage 5 Java/Binder 实效位图
 constexpr uint8_t kJavaBitGles    = 1u << 0;

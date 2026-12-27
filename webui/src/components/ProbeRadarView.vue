@@ -19,6 +19,8 @@ import {
   Layers,
   ShieldCheck,
   Clock,
+  FileText,
+  Terminal,
 } from 'lucide-vue-next';
 import { useI18n } from '../i18n';
 import {
@@ -78,6 +80,9 @@ interface FlightSession {
   blockers: string[];
   hasWarnings: boolean;
   hasErrors: boolean;
+  hasAlertLog?: boolean;
+  hasTraceLog?: boolean;
+  autopsyVerdict?: string;
   stages: FlightStageSummary[];
   warnings: FlightEventItem[];
   unmappedHigh: FlightEventItem[];
@@ -86,11 +91,48 @@ interface FlightSession {
   runtimeEvents: FlightEventItem[];
 }
 
-type MainTab = 'flight' | 'crash' | 'raw';
+interface BlackboxSessionSummary {
+  sid: string;
+  pkg: string;
+  proc: string;
+  pid: number;
+  hasAlert: boolean;
+  hasTrace: boolean;
+  alertBytes: number;
+  traceBytes: number;
+  mtimeSec: number;
+  autopsyVerdict?: string;
+  hasInFlightAbort: boolean;
+}
+
+interface SessionLogPayload {
+  sid: string;
+  kind: 'alert' | 'trace' | string;
+  exists: boolean;
+  lines: number;
+  content: string;
+}
+
+interface LiblogEntry {
+  seq: number;
+  tsSec: number;
+  tsNsec: number;
+  pid: number;
+  tid: number;
+  uid: number;
+  lid: number;
+  priority: number;
+  tag: string;
+  message: string;
+}
+
+type MainTab = 'alerts' | 'trace' | 'probe';
 type SessionInnerTab = 'warnings' | 'high' | 'other' | 'runtime';
+type TraceSourceTab = 'alert' | 'trace' | 'liblog';
+type TraceQuickFilter = 'all' | 'diff' | 'warn' | 'autopsy';
 
 const { t } = useI18n();
-const activeTab = ref<MainTab>('flight');
+const activeTab = ref<MainTab>('alerts');
 const filterQuery = ref('');
 const warnOnly = ref(false);
 const unmappedOnly = ref(false);
@@ -101,6 +143,22 @@ const expandedSessions = ref<Record<string, boolean>>({});
 const selectedStageIdx = ref<Record<string, number>>({});
 const sessionInnerTab = ref<Record<string, SessionInnerTab>>({});
 const batchSelected = ref<Record<string, boolean>>({});
+
+// 1C 黑匣子完整 Trace 与进程外 liblog / dmesg 状态
+const blackboxSessions = ref<BlackboxSessionSummary[]>([]);
+const selectedTraceSid = ref('');
+const traceSourceTab = ref<TraceSourceTab>('trace');
+const traceFilterText = ref('');
+const traceQuickFilter = ref<TraceQuickFilter>('all');
+const traceLogContent = ref('');
+const traceLogLineCount = ref(0);
+const loadingTrace = ref(false);
+const liblogEntries = ref<LiblogEntry[]>([]);
+
+const dmesgMirror = ref(false);
+const dmesgBusy = ref(false);
+const liblogActive = ref(false);
+const trackedPids = ref(0);
 
 const captureTarget = ref<{ pkg: string; key: string; val: string } | null>(null);
 const batchDialog = ref<{ pkg: string; items: Array<{ key: string; val: string }> } | null>(null);
@@ -113,17 +171,55 @@ function getStageLabel(st: FlightStageSummary): string {
   return translated !== key ? translated : st.label;
 }
 
+function verdictBadgeClass(verdict?: string): string {
+  if (!verdict) return '';
+  if (verdict.startsWith('BLAME_MIRAGE')) return 'crash';
+  if (verdict === 'SUSPECT_ANTICHEAT_KILL' || verdict === 'EXTERNAL_OR_APP_CRASH') return 'unmapped';
+  return 'tele';
+}
+
+function formatPriorityChar(p: number): string {
+  if (p === 2) return 'V';
+  if (p === 3) return 'D';
+  if (p === 4) return 'I';
+  if (p === 5) return 'W';
+  if (p === 6) return 'E';
+  if (p === 7) return 'F';
+  return '?';
+}
+
+function formatLidName(lid: number): string {
+  if (lid === 0) return 'main';
+  if (lid === 3) return 'sys';
+  if (lid === 4) return 'crash';
+  return 'log';
+}
+
+function formatBytesShort(bytes: number): string {
+  if (bytes < 1024) return `${bytes}B`;
+  return `${(bytes / 1024).toFixed(1)}KB`;
+}
+
+function splitFoldedValue(raw: string): { value: string; foldBadge: string } {
+  const m = raw.match(/^(.*?)\s+\[(x\d+)\]$/);
+  if (m) {
+    return { value: m[1], foldBadge: m[2] };
+  }
+  return { value: raw, foldBadge: '' };
+}
+
 const filteredSessions = computed(() => {
   const q = filterQuery.value.trim().toLowerCase();
   return flightSessions.value.filter((s) => {
-    if (warnOnly.value && !s.hasWarnings && !s.hasErrors) {
+    if (warnOnly.value && !s.hasWarnings && !s.hasErrors && !s.autopsyVerdict) {
       return false;
     }
     if (!q) return true;
     if (
       s.pkg.toLowerCase().includes(q) ||
       s.proc.toLowerCase().includes(q) ||
-      s.sid.toLowerCase().includes(q)
+      s.sid.toLowerCase().includes(q) ||
+      (s.autopsyVerdict && s.autopsyVerdict.toLowerCase().includes(q))
     ) {
       return true;
     }
@@ -146,6 +242,48 @@ const filteredSessions = computed(() => {
   });
 });
 
+const filteredTraceLines = computed(() => {
+  const q = traceFilterText.value.trim().toLowerCase();
+  const mode = traceQuickFilter.value;
+
+  if (traceSourceTab.value === 'liblog') {
+    return liblogEntries.value
+      .map(
+        (e) =>
+          `#${e.seq} ${formatLidName(e.lid)} ${formatPriorityChar(e.priority)}/${e.tag}(pid=${e.pid}): ${e.message}`
+      )
+      .filter((line) => {
+        const low = line.toLowerCase();
+        if (mode === 'warn' && !/\s[wef]\//.test(low)) return false;
+        if (mode === 'autopsy' && !low.includes('sig') && !low.includes('fatal') && !low.includes('crash')) {
+          return false;
+        }
+        return !q || low.includes(q);
+      });
+  }
+
+  if (!traceLogContent.value) return [];
+  return traceLogContent.value.split('\n').filter((line) => {
+    if (!line.trim()) return false;
+    const low = line.toLowerCase();
+    if (mode === 'diff' && !low.includes('[diff]') && !low.includes('diff_')) return false;
+    if (
+      mode === 'warn' &&
+      !low.includes('[warn]') &&
+      !low.includes('[err]') &&
+      !low.includes('[fatal]') &&
+      !low.includes('[fallback]') &&
+      !low.includes('mismatch')
+    ) {
+      return false;
+    }
+    if (mode === 'autopsy' && !low.includes('autopsy') && !low.includes('in_flight') && !low.includes('verdict=')) {
+      return false;
+    }
+    return !q || low.includes(q);
+  });
+});
+
 function buildMockSessions(): FlightSession[] {
   const now = Date.now();
   return [
@@ -161,45 +299,116 @@ function buildMockSessions(): FlightSession[] {
       blockers: ['GL_HOOK', 'BINDER_MEM', 'PROBE'],
       hasWarnings: false,
       hasErrors: false,
+      hasAlertLog: true,
+      hasTraceLog: true,
+      autopsyVerdict: '',
       stages: [
-        { phase: '1_config', label: t('probeRadar.stage_1_config'), status: 'ok', result: 'UDS_HIT', errno: 0, dtMs: 2, target: 'NX789J', detail: 'ver=1.5.0 gpu=Adreno (TM) 830(safe) ram=24GB prop=mount_ns vfs_ns=1 probe=1' },
-        { phase: '2_prop_engine', label: t('probeRadar.stage_2_prop_engine'), status: 'ok', result: 'ACTIVE', errno: 0, dtMs: 5, target: 'mount_ns->mount_ns', detail: 'verified=114 inserted=32 prop_mode=tmpfs-xattr prop_vmas=13/13' },
-        { phase: '3_vfs_mountns', label: t('probeRadar.stage_3_vfs_mountns'), status: 'ok', result: 'MOUNTED', errno: 0, dtMs: 11, target: '/proc+/sys', detail: 'mounted=4/4 cpu_dir=8c/2p+bus live=3 post_vfs_mode=tmpfs-xattr verified=4/4' },
+        { phase: '1_config', label: t('probeRadar.stage_1_config'), status: 'ok', result: 'UDS_HIT', errno: 0, dtMs: 2, target: 'NX789J', detail: 'ver=1.5.0 gpu=Adreno (TM) 830(safe) ram=24GB prop=mount_ns vfs=mount_ns bb=1 probe=1' },
+        { phase: '2_prop_engine', label: t('probeRadar.stage_2_prop_engine'), status: 'ok', result: 'ACTIVE', errno: 0, dtMs: 5, target: 'mount_ns->mount_ns', detail: 'verified=114 inserted=32 vmas=13/13' },
+        { phase: '3_vfs_mountns', label: t('probeRadar.stage_3_vfs_mountns'), status: 'ok', result: 'MOUNTED', errno: 0, dtMs: 11, target: '/proc+/sys', detail: 'mounted=4/4 cpu_dir=8c/2p+bus live=3 unified_ns=t1-anon-xattr' },
         { phase: '4_got_plt', label: t('probeRadar.stage_4_got_plt'), status: 'ok', result: 'ACTIVE', errno: 0, dtMs: 13, target: 'elf_boundary', detail: 'plt_segs=18 got_libs=2 file_io_plt=0 gpu_mode=safe' },
         { phase: '5_java_binder', label: t('probeRadar.stage_5_java_binder'), status: 'ok', result: 'APPLIED', errno: 0, dtMs: 14, target: 'Build/GLES/Binder', detail: 'build_fields=24 gles_jni=1 binder_mem=1 display=1' },
         { phase: '6_verdict', label: t('probeRadar.stage_6_verdict'), status: 'info', result: 'RESIDENT', errno: 0, dtMs: 14, target: 'flar2.devcheck', detail: 'total_ms=14 blockers=GL_HOOK,BINDER_MEM,PROBE' },
       ],
       warnings: [],
       unmappedHigh: [
-        { ts: now - 11000, dtMs: 800, phase: 'runtime', level: 'WARN', domain: 'PROP_UNMAPPED', action: 'probe', target: 'ro.product.vendor.marketname', result: 'UNMAPPED', errno: 0, detail: '<find>', stack: 'libandroid_runtime.so+0x1b8dd4', count: 3, noise: false, highValue: true },
-        { ts: now - 10500, dtMs: 920, phase: 'runtime', level: 'WARN', domain: 'PROP_UNMAPPED', action: 'probe', target: 'ro.hardware.vulkan', result: 'UNMAPPED', errno: 0, detail: '<find>', stack: 'libandroid_runtime.so+0x1b8dd4', count: 2, noise: false, highValue: true },
+        { ts: now - 11000, dtMs: 800, phase: 'runtime', level: 'WARN', domain: 'PROP_UNMAPPED', action: 'probe', target: 'ro.product.vendor.marketname', result: 'UNMAPPED', errno: 0, detail: '<find>', stack: 'android.os.SystemProperties', count: 3, noise: false, highValue: true },
+        { ts: now - 10500, dtMs: 920, phase: 'runtime', level: 'WARN', domain: 'PROP_UNMAPPED', action: 'probe', target: 'ro.hardware.vulkan', result: 'UNMAPPED', errno: 0, detail: '<find>', stack: 'android.os.SystemProperties', count: 2, noise: false, highValue: true },
       ],
       unmappedOther: [
-        { ts: now - 10200, dtMs: 980, phase: 'runtime', level: 'WARN', domain: 'PROP_UNMAPPED', action: 'probe', target: 'gsm.sim.operator.alpha', result: 'UNMAPPED', errno: 0, detail: '<find>', stack: 'libandroid_runtime.so+0x1b8dd4', count: 1, noise: false, highValue: false },
+        { ts: now - 10200, dtMs: 980, phase: 'runtime', level: 'WARN', domain: 'PROP_UNMAPPED', action: 'probe', target: 'gsm.sim.operator.alpha', result: 'UNMAPPED', errno: 0, detail: '<find>', stack: 'android.os.SystemProperties', count: 1, noise: false, highValue: false },
       ],
       noiseCount: 28,
-      runtimeEvents: [
-        { ts: now - 10900, dtMs: 840, phase: 'runtime', level: 'INFO', domain: 'VULKAN', action: 'probe', target: 'VkPhysicalDeviceProperties.deviceName', result: 'HIT', errno: 0, detail: 'Adreno (TM) 830 [safe]', stack: 'libvulkan_info.so+0x4a10', count: 2, noise: false, highValue: false },
-      ],
+      runtimeEvents: [],
     },
   ];
+}
+
+function buildMockBlackboxSessions(): BlackboxSessionSummary[] {
+  return [
+    {
+      sid: '24658-a9c1',
+      pkg: 'flar2.devcheck',
+      proc: 'flar2.devcheck',
+      pid: 24658,
+      hasAlert: true,
+      hasTrace: true,
+      alertBytes: 420,
+      traceBytes: 18420,
+      mtimeSec: Math.floor(Date.now() / 1000) - 10,
+      autopsyVerdict: '',
+      hasInFlightAbort: false,
+    },
+  ];
+}
+
+async function fetchDaemonTelemetryMeta() {
+  if (detectRuntimeEnv() === 'BrowserMock') {
+    liblogActive.value = true;
+    trackedPids.value = 1;
+    return;
+  }
+  try {
+    const res = await execRootShell(`${shellQuote(CLI_BIN)} daemon status --json`);
+    if (res.errno === 0 && res.stdout.trim().startsWith('{')) {
+      const parsed = JSON.parse(res.stdout);
+      dmesgMirror.value = Boolean(parsed.dmesgMirror);
+      liblogActive.value = Boolean(parsed.liblogActive);
+      trackedPids.value = Number(parsed.trackedPids || 0);
+    }
+  } catch (_) {}
+}
+
+async function toggleDmesgMirror() {
+  if (dmesgBusy.value) return;
+  triggerHaptic('medium');
+  const next = !dmesgMirror.value;
+
+  if (detectRuntimeEnv() === 'BrowserMock') {
+    dmesgMirror.value = next;
+    showToast(t(next ? 'probeRadar.dmesgEnabledToast' : 'probeRadar.dmesgDisabledToast'));
+    return;
+  }
+
+  dmesgBusy.value = true;
+  try {
+    const arg = next ? 'on' : 'off';
+    const res = await execRootShell(`${shellQuote(CLI_BIN)} daemon dmesg ${arg} --json`);
+    if (res.errno === 0 && res.stdout.trim().startsWith('{')) {
+      const parsed = JSON.parse(res.stdout);
+      dmesgMirror.value = Boolean(parsed.dmesgMirror);
+      showToast(t(dmesgMirror.value ? 'probeRadar.dmesgEnabledToast' : 'probeRadar.dmesgDisabledToast'));
+    }
+  } catch (_) {
+  } finally {
+    dmesgBusy.value = false;
+  }
 }
 
 async function fetchFlightSessions() {
   loadingSessions.value = true;
   if (detectRuntimeEnv() === 'BrowserMock') {
     flightSessions.value = buildMockSessions();
+    blackboxSessions.value = buildMockBlackboxSessions();
     if (flightSessions.value.length > 0) {
       initSessionDefaults(flightSessions.value[0], true);
+    }
+    if (!selectedTraceSid.value && blackboxSessions.value.length > 0) {
+      selectedTraceSid.value = blackboxSessions.value[0].sid;
     }
     loadingSessions.value = false;
     return;
   }
 
   try {
-    const res = await execRootShell(`${shellQuote(CLI_BIN)} probe sessions --limit 30 --json`);
-    if (res.errno === 0 && res.stdout.trim()) {
-      const parsed = JSON.parse(res.stdout);
+    const qBin = shellQuote(CLI_BIN);
+    const [sessRes, bbRes] = await Promise.all([
+      execRootShell(`${qBin} probe sessions --limit 30 --json`),
+      execRootShell(`${qBin} probe blackbox-list --limit 30 --json`),
+    ]);
+
+    if (sessRes.errno === 0 && sessRes.stdout.trim()) {
+      const parsed = JSON.parse(sessRes.stdout);
       if (Array.isArray(parsed)) {
         flightSessions.value = parsed;
         parsed.forEach((s: FlightSession, idx: number) => {
@@ -207,9 +416,120 @@ async function fetchFlightSessions() {
         });
       }
     }
+
+    if (bbRes.errno === 0 && bbRes.stdout.trim()) {
+      const parsedBb = JSON.parse(bbRes.stdout);
+      if (Array.isArray(parsedBb)) {
+        blackboxSessions.value = parsedBb;
+        if (
+          parsedBb.length > 0 &&
+          (!selectedTraceSid.value || !parsedBb.some((x: BlackboxSessionSummary) => x.sid === selectedTraceSid.value))
+        ) {
+          selectedTraceSid.value = parsedBb[0].sid;
+        }
+      }
+    }
   } catch (_) {}
 
   loadingSessions.value = false;
+}
+
+async function loadSelectedTraceContent() {
+  loadingTrace.value = true;
+
+  if (detectRuntimeEnv() === 'BrowserMock') {
+    if (traceSourceTab.value === 'liblog') {
+      liblogEntries.value = [
+        { seq: 101, tsSec: Math.floor(Date.now() / 1000) - 5, tsNsec: 0, pid: 24658, tid: 24658, uid: 10300, lid: 0, priority: 4, tag: 'DevCheck', message: 'Loaded hardware info cleanly' },
+      ];
+    } else if (traceSourceTab.value === 'alert') {
+      traceLogContent.value =
+        '=== MirageForge Blackbox Session #24658-a9c1 ===\npkg=flar2.devcheck pid=24658 finished=1 zero_res=0\n(no warnings, fallbacks, or errors)\n';
+      traceLogLineCount.value = 3;
+    } else {
+      traceLogContent.value = [
+        '=== MirageForge Blackbox Session #24658-a9c1 ===',
+        'pkg=flar2.devcheck pid=24658 records=42 dropped=0 ranges=4 finished=1 zero_res=0',
+        '--- Memory Ranges (2) ---',
+        '  [0] PROP_NS_VMA 0x7a100000-0x7a120000 flags=0x0 default_prop',
+        '  [1] GOT_SLOT_PAGE 0x7b200000-0x7b204000 flags=0x1 libdevcheck.so',
+        '--- Trace Stream ---',
+        '[+1.204ms][INFO][DIFF][DIFF_VMA] prop_ns_smaps /__properties__/* | vma(s:13->13 p:0->0) dirty=0->0KB remapped=13/13',
+        '[+2.018ms][DEBUG][DIFF][DIFF_PROP] prop_ns ro.product.model | Pixel -> NX789J [OK]',
+        '[+4.890ms][INFO][DIFF][DIFF_MOUNT] mountinfo_diff /proc/self/mountinfo | added=17(prop=13,proc=2,sys=2) deleted_warn=0',
+        '[+6.102ms][DEBUG][DIFF][DIFF_GOT] got_slot_patch libdevcheck.so!glGetString | slot=0x7b200120 0x7c001000 -> 0x7d102000',
+      ].join('\n');
+      traceLogLineCount.value = 10;
+    }
+    loadingTrace.value = false;
+    return;
+  }
+
+  try {
+    const qBin = shellQuote(CLI_BIN);
+    if (traceSourceTab.value === 'liblog') {
+      const res = await execRootShell(`${qBin} daemon liblog --limit 200 --json`);
+      if (res.errno === 0 && res.stdout.trim()) {
+        const parsed = JSON.parse(res.stdout);
+        liblogEntries.value = Array.isArray(parsed) ? parsed : [];
+      } else {
+        liblogEntries.value = [];
+      }
+    } else if (selectedTraceSid.value) {
+      const kind = traceSourceTab.value === 'alert' ? 'alert' : 'trace';
+      const res = await execRootShell(
+        `${qBin} probe session-log ${shellQuote(selectedTraceSid.value)} --kind ${shellQuote(kind)} --tail 600 --json`
+      );
+      if (res.errno === 0 && res.stdout.trim()) {
+        const payload = JSON.parse(res.stdout) as SessionLogPayload;
+        traceLogContent.value = payload.exists ? payload.content : '';
+        traceLogLineCount.value = payload.lines || 0;
+      } else {
+        traceLogContent.value = '';
+        traceLogLineCount.value = 0;
+      }
+    } else {
+      traceLogContent.value = '';
+      traceLogLineCount.value = 0;
+    }
+  } catch (_) {
+    traceLogContent.value = '';
+    traceLogLineCount.value = 0;
+  } finally {
+    loadingTrace.value = false;
+  }
+}
+
+async function openSessionInTraceView(sid: string, kind: 'alert' | 'trace') {
+  triggerHaptic('light');
+  selectedTraceSid.value = sid;
+  traceSourceTab.value = kind;
+  traceQuickFilter.value = 'all';
+  activeTab.value = 'trace';
+  await loadSelectedTraceContent();
+}
+
+async function switchMainTab(tab: MainTab) {
+  triggerHaptic('light');
+  activeTab.value = tab;
+  if (tab === 'trace') {
+    await loadSelectedTraceContent();
+  }
+}
+
+async function switchTraceSource(src: TraceSourceTab) {
+  triggerHaptic('light');
+  traceSourceTab.value = src;
+  await loadSelectedTraceContent();
+}
+
+async function selectTraceSession(sid: string) {
+  triggerHaptic('light');
+  selectedTraceSid.value = sid;
+  if (traceSourceTab.value === 'liblog') {
+    traceSourceTab.value = 'trace';
+  }
+  await loadSelectedTraceContent();
 }
 
 function initSessionDefaults(s: FlightSession, autoExpand: boolean) {
@@ -217,7 +537,6 @@ function initSessionDefaults(s: FlightSession, autoExpand: boolean) {
     expandedSessions.value[s.sid] = true;
   }
   if (selectedStageIdx.value[s.sid] === undefined) {
-    // 默认自动聚焦到第一个出错/告警阶段，全绿时聚焦第 6 阶段（驻留裁决）
     const badIdx = s.stages.findIndex((st) => st.status === 'err' || st.status === 'warn');
     selectedStageIdx.value[s.sid] = badIdx >= 0 ? badIdx : Math.max(0, s.stages.length - 1);
   }
@@ -341,15 +660,21 @@ function onRawFilterInput() {
 async function handleRefresh() {
   triggerHaptic('light');
   await Promise.all([
+    fetchDaemonTelemetryMeta(),
     fetchFlightSessions(),
     refreshAllProbeData(filterQuery.value, unmappedOnly.value),
   ]);
+  if (activeTab.value === 'trace') {
+    await loadSelectedTraceContent();
+  }
 }
 
 async function handleClearFlightOnly() {
   triggerHaptic('medium');
   await execRootShell(`${shellQuote(CLI_BIN)} daemon clear-logs`);
   batchSelected.value = {};
+  selectedTraceSid.value = '';
+  traceLogContent.value = '';
   await fetchFlightSessions();
   showToast(t('probeRadar.toastClearedFlight'));
 }
@@ -378,10 +703,11 @@ async function handleClearTelemetry() {
 
 function openCaptureDialog(pkg: string, key: string, currentVal: string) {
   triggerHaptic('light');
+  const cleanVal = splitFoldedValue(currentVal).value;
   captureTarget.value = {
     pkg,
     key,
-    val: currentVal && !currentVal.startsWith('<') ? currentVal : '1',
+    val: cleanVal && !cleanVal.startsWith('<') ? cleanVal : '1',
   };
 }
 
@@ -407,11 +733,28 @@ onUnmounted(() => {
 
 <template>
   <section class="probe-stage">
-    <!-- 顶部一键导出排障诊断包条 -->
+    <!-- 顶部一键导出排障包 + dmesg 镜像可选开关 -->
     <div class="diag-banner liquid-glass" v-touch-glass>
       <div class="diag-copy">
         <div class="diag-title">{{ t('probeRadar.diagTitle') }}</div>
         <div class="diag-sub">{{ t('probeRadar.diagSub') }}</div>
+        <div class="daemon-meta-chips">
+          <span class="meta-chip" :class="liblogActive ? 'chip-ok' : 'chip-muted'">
+            liblog: {{ liblogActive ? 'ON' : 'OFF' }}
+          </span>
+          <span class="meta-chip chip-info">
+            pidfd: {{ trackedPids }}
+          </span>
+          <button
+            class="dmesg-toggle-pill tactile-press"
+            :class="{ active: dmesgMirror }"
+            :disabled="dmesgBusy"
+            @click="toggleDmesgMirror"
+          >
+            <Terminal :size="11" />
+            <span>{{ t('probeRadar.dmesgToggleLabel') }}: {{ dmesgMirror ? 'ON' : 'OFF' }}</span>
+          </button>
+        </div>
       </div>
       <button class="btn-liquid tactile-press" @click="exportDiagnosticBundleViaCli()">
         <FileArchive :size="14" />
@@ -419,327 +762,351 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <!-- 顶部分区切换胶囊 -->
+    <!-- 顶部分区三视图：高价值默认视图 / 完整 Trace 视图 / 去重探针视图 -->
     <div class="mode-tabs liquid-glass">
       <button
         class="mode-tab tactile-press"
-        :class="{ active: activeTab === 'flight' }"
-        @click="activeTab = 'flight'; triggerHaptic('light')"
+        :class="{ active: activeTab === 'alerts' }"
+        @click="switchMainTab('alerts')"
       >
         <Layers :size="14" />
-        <span>{{ t('probeRadar.tabFlight') }}</span>
-        <span class="tab-pill">{{ flightSessions.length }}</span>
-      </button>
-      <button
-        class="mode-tab tactile-press"
-        :class="{ active: activeTab === 'crash' }"
-        @click="activeTab = 'crash'; triggerHaptic('light')"
-      >
-        <AlertTriangle :size="14" :class="{ 'text-danger': mirageStore.crashEvents.length > 0 }" />
-        <span>{{ t('probeRadar.tabCrash') }}</span>
-        <span v-if="mirageStore.crashEvents.length > 0" class="tab-pill danger">
-          {{ mirageStore.crashEvents.length }}
+        <span>{{ t('probeRadar.tabAlerts') }}</span>
+        <span class="tab-pill" :class="{ danger: mirageStore.crashEvents.length > 0 }">
+          {{ flightSessions.length }}
         </span>
       </button>
       <button
         class="mode-tab tactile-press"
-        :class="{ active: activeTab === 'raw' }"
-        @click="activeTab = 'raw'; triggerHaptic('light')"
+        :class="{ active: activeTab === 'trace' }"
+        @click="switchMainTab('trace')"
+      >
+        <FileText :size="14" />
+        <span>{{ t('probeRadar.tabTrace') }}</span>
+        <span class="tab-pill">{{ blackboxSessions.length }}</span>
+      </button>
+      <button
+        class="mode-tab tactile-press"
+        :class="{ active: activeTab === 'probe' }"
+        @click="switchMainTab('probe')"
       >
         <Activity :size="14" />
-        <span>{{ t('probeRadar.tabRaw') }}</span>
+        <span>{{ t('probeRadar.tabProbe') }}</span>
+        <span class="tab-pill">{{ mirageStore.probeEvents.length }}</span>
       </button>
     </div>
 
     <!-- ================================================================== -->
-    <!-- Tab 1: 飞行记录仪 6 阶段诊断管线                                    -->
+    <!-- 视图 1: 高价值默认视图（6 阶段结果账本 + 降级/失败告警 + 进程外尸检）  -->
     <!-- ================================================================== -->
-    <div v-if="activeTab === 'flight'" class="probe-card liquid-glass" v-touch-glass>
-      <div class="card-head">
-        <div>
-          <h2>{{ t('probeRadar.flightTitle') }}</h2>
-          <p class="radar-desc">{{ t('probeRadar.flightDesc') }}</p>
-        </div>
-      </div>
-
-      <div class="radar-toolbar">
-        <input
-          v-model="filterQuery"
-          type="text"
-          class="liquid-input"
-          :placeholder="t('probeRadar.flightSearchPh')"
-        />
-        <div class="toolbar-btns">
-          <button
-            class="btn-liquid-ghost tactile-press"
-            :class="{ 'active-unmapped': warnOnly }"
-            @click="warnOnly = !warnOnly; triggerHaptic('light')"
-          >
-            {{ t('probeRadar.warnOnlyBtn') }}
-          </button>
-          <button
-            class="btn-liquid-danger tactile-press"
-            :title="t('probeRadar.clearFlightTitle')"
-            @click="handleClearFlightOnly"
-          >
-            <Trash2 :size="14" />
-          </button>
-          <button
-            class="btn-liquid tactile-press"
-            :title="t('apps.refreshBtn')"
-            @click="handleRefresh"
-          >
-            <RefreshCw :size="14" :class="{ spinning: loadingSessions }" />
-          </button>
-        </div>
-      </div>
-
-      <div v-if="filteredSessions.length === 0" class="empty-box">
-        {{ t('probeRadar.flightEmpty') }}
-      </div>
-
-      <div v-else class="session-list">
-        <div
-          v-for="s in filteredSessions"
-          :key="s.sid"
-          class="session-card"
-          :class="{ 'has-err': s.hasErrors, 'has-warn': !s.hasErrors && s.hasWarnings }"
-        >
-          <!-- 会话头部 -->
-          <div class="session-head" @click="toggleSessionExpand(s.sid)">
-            <div class="session-id-col">
-              <div class="session-title-row">
-                <b class="pkg-highlight no-ml">{{ s.pkg }}</b>
-                <span v-if="s.proc && s.proc !== s.pkg" class="subproc-badge">
-                  {{ s.proc.slice(s.pkg.length) }}
-                </span>
-                <span class="sid-tag">#{{ s.sid }}</span>
-              </div>
-              <div class="session-meta-row">
-                <span class="meta-chip"><Clock :size="11" /> +{{ s.totalMs }}ms</span>
-                <span class="meta-chip" :class="s.zeroResidence ? 'chip-ok' : 'chip-info'">
-                  <ShieldCheck :size="11" />
-                  {{ s.zeroResidence ? t('apps.runtimeZeroRes') : t('probeRadar.residentRunning') }}
-                </span>
-                <span v-if="s.noiseCount > 0" class="meta-chip chip-muted">
-                  {{ t('probeRadar.noiseFolded', { count: s.noiseCount }) }}
-                </span>
-                <span class="time-stamp">{{ formatTimeShort(s.startedAt) }}</span>
-              </div>
-            </div>
-            <div class="expand-chevron">
-              <ChevronUp v-if="expandedSessions[s.sid]" :size="16" />
-              <ChevronDown v-else :size="16" />
-            </div>
+    <template v-if="activeTab === 'alerts'">
+      <div class="probe-card liquid-glass" v-touch-glass>
+        <div class="card-head">
+          <div>
+            <h2>{{ t('probeRadar.flightTitle') }}</h2>
+            <p class="radar-desc">{{ t('probeRadar.flightDesc') }}</p>
           </div>
+        </div>
 
-          <!-- 6 格红/黄/绿管线状态条 -->
-          <div class="pipeline-grid">
+        <div class="radar-toolbar">
+          <input
+            v-model="filterQuery"
+            type="text"
+            class="liquid-input"
+            :placeholder="t('probeRadar.flightSearchPh')"
+          />
+          <div class="toolbar-btns">
             <button
-              v-for="(st, stIdx) in s.stages"
-              :key="st.phase"
-              class="stage-pill tactile-press"
-              :class="[
-                `st-${st.status}`,
-                { selected: (selectedStageIdx[s.sid] ?? 0) === stIdx && expandedSessions[s.sid] },
-              ]"
-              @click="selectStage(s.sid, stIdx)"
+              class="btn-liquid-ghost tactile-press"
+              :class="{ 'active-unmapped': warnOnly }"
+              @click="warnOnly = !warnOnly; triggerHaptic('light')"
             >
-              <span class="stage-dot" />
-              <span class="stage-name">{{ getStageLabel(st) }}</span>
-              <span class="stage-res">{{ st.result }}</span>
+              {{ t('probeRadar.warnOnlyBtn') }}
+            </button>
+            <button
+              class="btn-liquid-danger tactile-press"
+              :title="t('probeRadar.clearFlightTitle')"
+              @click="handleClearFlightOnly"
+            >
+              <Trash2 :size="14" />
+            </button>
+            <button
+              class="btn-liquid tactile-press"
+              :title="t('apps.refreshBtn')"
+              @click="handleRefresh"
+            >
+              <RefreshCw :size="14" :class="{ spinning: loadingSessions }" />
             </button>
           </div>
+        </div>
 
-          <!-- 展开的会话诊断明细 -->
-          <div v-if="expandedSessions[s.sid]" class="session-body">
-            <!-- 当前选中的阶段详情盒 -->
-            <div v-if="getActiveStage(s)" class="stage-detail-box" :class="`st-box-${getActiveStage(s)!.status}`">
-              <div class="stage-detail-top">
-                <span class="stage-detail-title">
-                  {{ getActiveStage(s)!.phase }} · {{ getStageLabel(getActiveStage(s)!) }}
-                </span>
-                <div class="stage-detail-badges">
-                  <span class="badge-tag">{{ getActiveStage(s)!.result }}</span>
-                  <span v-if="getActiveStage(s)!.errno !== 0" class="badge-tag crash">
-                    errno={{ getActiveStage(s)!.errno }}
+        <div v-if="filteredSessions.length === 0" class="empty-box">
+          {{ t('probeRadar.flightEmpty') }}
+        </div>
+
+        <div v-else class="session-list">
+          <div
+            v-for="s in filteredSessions"
+            :key="s.sid"
+            class="session-card"
+            :class="{ 'has-err': s.hasErrors, 'has-warn': !s.hasErrors && s.hasWarnings }"
+          >
+            <div class="session-head" @click="toggleSessionExpand(s.sid)">
+              <div class="session-id-col">
+                <div class="session-title-row">
+                  <b class="pkg-highlight no-ml">{{ s.pkg }}</b>
+                  <span v-if="s.proc && s.proc !== s.pkg" class="subproc-badge">
+                    {{ s.proc.slice(s.pkg.length) }}
                   </span>
-                  <span class="time-stamp">+{{ getActiveStage(s)!.dtMs }}ms</span>
+                  <span class="sid-tag">#{{ s.sid }}</span>
+                  <span
+                    v-if="s.autopsyVerdict"
+                    class="badge-tag"
+                    :class="verdictBadgeClass(s.autopsyVerdict)"
+                  >
+                    {{ s.autopsyVerdict }}
+                  </span>
+                </div>
+                <div class="session-meta-row">
+                  <span class="meta-chip"><Clock :size="11" /> +{{ s.totalMs }}ms</span>
+                  <span class="meta-chip" :class="s.zeroResidence ? 'chip-ok' : 'chip-info'">
+                    <ShieldCheck :size="11" />
+                    {{ s.zeroResidence ? t('apps.runtimeZeroRes') : t('probeRadar.residentRunning') }}
+                  </span>
+                  <span v-if="s.noiseCount > 0" class="meta-chip chip-muted">
+                    {{ t('probeRadar.noiseFolded', { count: s.noiseCount }) }}
+                  </span>
+                  <span class="time-stamp">{{ formatTimeShort(s.startedAt) }}</span>
                 </div>
               </div>
-              <div class="stage-detail-line">
-                <span class="detail-target">{{ getActiveStage(s)!.target }}</span>
-                <span class="detail-text">{{ getActiveStage(s)!.detail || t('probeRadar.noExtraDetail') }}</span>
-              </div>
-              <div v-if="s.blockers.length > 0 && getActiveStage(s)!.phase === '6_verdict'" class="blockers-row">
-                <span class="blocker-label">{{ t('probeRadar.blockersLabel') }}</span>
-                <span v-for="blk in s.blockers" :key="blk" class="blocker-chip">{{ blk }}</span>
+              <div class="expand-chevron">
+                <ChevronUp v-if="expandedSessions[s.sid]" :size="16" />
+                <ChevronDown v-else :size="16" />
               </div>
             </div>
 
-            <!-- 会话内部 4 标签：告警 / 高价值未映射 / 其他未映射 / 运行时明细 -->
-            <div class="inner-tabs">
+            <!-- 6 格诊断状态条 -->
+            <div class="pipeline-grid">
               <button
-                class="inner-tab"
-                :class="{ active: getInnerTab(s.sid) === 'warnings' }"
-                @click="setInnerTab(s.sid, 'warnings')"
+                v-for="(st, stIdx) in s.stages"
+                :key="st.phase"
+                class="stage-pill tactile-press"
+                :class="[
+                  `st-${st.status}`,
+                  { selected: (selectedStageIdx[s.sid] ?? 0) === stIdx && expandedSessions[s.sid] },
+                ]"
+                @click="selectStage(s.sid, stIdx)"
               >
-                {{ t('probeRadar.innerTabWarnings', { count: s.warnings.length }) }}
-              </button>
-              <button
-                class="inner-tab"
-                :class="{ active: getInnerTab(s.sid) === 'high' }"
-                @click="setInnerTab(s.sid, 'high')"
-              >
-                {{ t('probeRadar.innerTabHigh', { count: s.unmappedHigh.length }) }}
-              </button>
-              <button
-                class="inner-tab"
-                :class="{ active: getInnerTab(s.sid) === 'other' }"
-                @click="setInnerTab(s.sid, 'other')"
-              >
-                {{ t('probeRadar.innerTabOther', { count: s.unmappedOther.length }) }}
-              </button>
-              <button
-                class="inner-tab"
-                :class="{ active: getInnerTab(s.sid) === 'runtime' }"
-                @click="setInnerTab(s.sid, 'runtime')"
-              >
-                {{ t('probeRadar.innerTabRuntime', { count: s.runtimeEvents.length }) }}
+                <span class="stage-dot" />
+                <span class="stage-name">{{ getStageLabel(st) }}</span>
+                <span class="stage-res">{{ st.result }}</span>
               </button>
             </div>
 
-            <!-- 1) 告警与降级 -->
-            <div v-if="getInnerTab(s.sid) === 'warnings'" class="inner-list">
-              <div v-if="s.warnings.length === 0" class="mini-empty">
-                {{ t('probeRadar.warningsEmpty') }}
-              </div>
-              <div v-for="(ev, i) in s.warnings" :key="i" class="event-item warn-item">
-                <div class="event-top">
-                  <div class="event-line">
-                    <span class="badge-tag" :class="ev.level === 'ERR' ? 'crash' : 'unmapped'">
-                      {{ ev.domain }}
-                    </span>
-                    <span class="key-text">{{ ev.target }}</span>
-                    <span class="val-text">➔ {{ ev.result }}</span>
-                    <span v-if="ev.errno !== 0" class="badge-tag crash ml-4">errno={{ ev.errno }}</span>
-                    <span v-if="ev.count > 1" class="count-pill">×{{ ev.count }}</span>
-                  </div>
-                </div>
-                <div v-if="ev.detail" class="val-text no-ml">{{ ev.detail }}</div>
-                <div v-if="ev.stack" class="stack-box">↳ {{ ev.stack }}</div>
-              </div>
-            </div>
-
-            <!-- 2) 高价值硬件未映射属性（支持多选批量入库） -->
-            <div v-else-if="getInnerTab(s.sid) === 'high'" class="inner-list">
-              <div v-if="s.unmappedHigh.length > 0" class="batch-bar">
-                <button class="btn-liquid-ghost mini-btn tactile-press" @click="selectAllHighForSession(s)">
-                  {{ t('probeRadar.toggleAllHighBtn') }}
+            <div v-if="expandedSessions[s.sid]" class="session-body">
+              <!-- 黑匣子快捷跳转条 -->
+              <div v-if="s.hasAlertLog || s.hasTraceLog" class="bb-quick-row">
+                <button
+                  v-if="s.hasAlertLog"
+                  class="btn-liquid-ghost mini-btn tactile-press"
+                  @click="openSessionInTraceView(s.sid, 'alert')"
+                >
+                  <AlertTriangle :size="11" />
+                  <span>{{ t('probeRadar.openAlertLogBtn') }}</span>
                 </button>
                 <button
-                  class="btn-liquid mini-btn tactile-press"
-                  :disabled="getSelectedItemsForSession(s).length === 0"
-                  @click="openBatchCaptureDialog(s)"
+                  v-if="s.hasTraceLog"
+                  class="btn-liquid-ghost mini-btn tactile-press"
+                  @click="openSessionInTraceView(s.sid, 'trace')"
                 >
-                  <PlusCircle :size="12" />
-                  <span>{{ t('probeRadar.batchCaptureCount', { count: getSelectedItemsForSession(s).length }) }}</span>
+                  <FileText :size="11" />
+                  <span>{{ t('probeRadar.openTraceLogBtn') }}</span>
                 </button>
               </div>
-              <div v-if="s.unmappedHigh.length === 0" class="mini-empty">
-                {{ t('probeRadar.highEmpty') }}
-              </div>
-              <div v-for="(ev, i) in s.unmappedHigh" :key="i" class="event-item high-item">
-                <div class="event-top">
-                  <div class="check-row" @click="toggleBatchItem(s.sid, ev.target)">
-                    <span class="check-box" :class="{ checked: !!batchSelected[makeBatchKey(s.sid, ev.target)] }">
-                      <Check v-if="batchSelected[makeBatchKey(s.sid, ev.target)]" :size="11" />
+
+              <!-- 选中阶段明细 -->
+              <div v-if="getActiveStage(s)" class="stage-detail-box" :class="`st-box-${getActiveStage(s)!.status}`">
+                <div class="stage-detail-top">
+                  <span class="stage-detail-title">
+                    {{ getActiveStage(s)!.phase }} · {{ getStageLabel(getActiveStage(s)!) }}
+                  </span>
+                  <div class="stage-detail-badges">
+                    <span class="badge-tag">{{ getActiveStage(s)!.result }}</span>
+                    <span v-if="getActiveStage(s)!.errno !== 0" class="badge-tag crash">
+                      errno={{ getActiveStage(s)!.errno }}
                     </span>
+                    <span class="time-stamp">+{{ getActiveStage(s)!.dtMs }}ms</span>
+                  </div>
+                </div>
+                <div class="stage-detail-line">
+                  <span class="detail-target">{{ getActiveStage(s)!.target }}</span>
+                  <span class="detail-text">{{ getActiveStage(s)!.detail || t('probeRadar.noExtraDetail') }}</span>
+                </div>
+                <div v-if="s.blockers.length > 0 && getActiveStage(s)!.phase === '6_verdict'" class="blockers-row">
+                  <span class="blocker-label">{{ t('probeRadar.blockersLabel') }}</span>
+                  <span v-for="blk in s.blockers" :key="blk" class="blocker-chip">{{ blk }}</span>
+                </div>
+              </div>
+
+              <!-- 会话内部 4 标签 -->
+              <div class="inner-tabs">
+                <button
+                  class="inner-tab"
+                  :class="{ active: getInnerTab(s.sid) === 'warnings' }"
+                  @click="setInnerTab(s.sid, 'warnings')"
+                >
+                  {{ t('probeRadar.innerTabWarnings', { count: s.warnings.length }) }}
+                </button>
+                <button
+                  class="inner-tab"
+                  :class="{ active: getInnerTab(s.sid) === 'high' }"
+                  @click="setInnerTab(s.sid, 'high')"
+                >
+                  {{ t('probeRadar.innerTabHigh', { count: s.unmappedHigh.length }) }}
+                </button>
+                <button
+                  class="inner-tab"
+                  :class="{ active: getInnerTab(s.sid) === 'other' }"
+                  @click="setInnerTab(s.sid, 'other')"
+                >
+                  {{ t('probeRadar.innerTabOther', { count: s.unmappedOther.length }) }}
+                </button>
+                <button
+                  class="inner-tab"
+                  :class="{ active: getInnerTab(s.sid) === 'runtime' }"
+                  @click="setInnerTab(s.sid, 'runtime')"
+                >
+                  {{ t('probeRadar.innerTabRuntime', { count: s.runtimeEvents.length }) }}
+                </button>
+              </div>
+
+              <!-- 1) 告警与降级 -->
+              <div v-if="getInnerTab(s.sid) === 'warnings'" class="inner-list">
+                <div v-if="s.warnings.length === 0" class="mini-empty">
+                  {{ t('probeRadar.warningsEmpty') }}
+                </div>
+                <div v-for="(ev, i) in s.warnings" :key="i" class="event-item warn-item">
+                  <div class="event-top">
                     <div class="event-line">
-                      <span class="badge-tag unmapped">HW_KEY</span>
+                      <span class="badge-tag" :class="ev.level === 'ERR' ? 'crash' : 'unmapped'">
+                        {{ ev.domain }}
+                      </span>
+                      <span class="key-text">{{ ev.target }}</span>
+                      <span class="val-text">➔ {{ ev.result }}</span>
+                      <span v-if="ev.errno !== 0" class="badge-tag crash ml-4">errno={{ ev.errno }}</span>
+                      <span v-if="ev.count > 1" class="count-pill">×{{ ev.count }}</span>
+                    </div>
+                  </div>
+                  <div v-if="ev.detail" class="val-text no-ml">{{ ev.detail }}</div>
+                  <div v-if="ev.stack" class="stack-box">↳ {{ ev.stack }}</div>
+                </div>
+              </div>
+
+              <!-- 2) 高价值硬件未映射属性 -->
+              <div v-else-if="getInnerTab(s.sid) === 'high'" class="inner-list">
+                <div v-if="s.unmappedHigh.length > 0" class="batch-bar">
+                  <button class="btn-liquid-ghost mini-btn tactile-press" @click="selectAllHighForSession(s)">
+                    {{ t('probeRadar.toggleAllHighBtn') }}
+                  </button>
+                  <button
+                    class="btn-liquid mini-btn tactile-press"
+                    :disabled="getSelectedItemsForSession(s).length === 0"
+                    @click="openBatchCaptureDialog(s)"
+                  >
+                    <PlusCircle :size="12" />
+                    <span>{{ t('probeRadar.batchCaptureCount', { count: getSelectedItemsForSession(s).length }) }}</span>
+                  </button>
+                </div>
+                <div v-if="s.unmappedHigh.length === 0" class="mini-empty">
+                  {{ t('probeRadar.highEmpty') }}
+                </div>
+                <div v-for="(ev, i) in s.unmappedHigh" :key="i" class="event-item high-item">
+                  <div class="event-top">
+                    <div class="check-row" @click="toggleBatchItem(s.sid, ev.target)">
+                      <span class="check-box" :class="{ checked: !!batchSelected[makeBatchKey(s.sid, ev.target)] }">
+                        <Check v-if="batchSelected[makeBatchKey(s.sid, ev.target)]" :size="11" />
+                      </span>
+                      <div class="event-line">
+                        <span class="badge-tag unmapped">HW_KEY</span>
+                        <span class="key-text">{{ ev.target }}</span>
+                        <span class="val-text">➔ {{ ev.detail }}</span>
+                        <span v-if="ev.count > 1" class="count-pill">×{{ ev.count }}</span>
+                      </div>
+                    </div>
+                    <button
+                      class="capture-btn tactile-press"
+                      @click="openCaptureDialog(s.pkg, ev.target, ev.detail)"
+                    >
+                      <PlusCircle :size="12" />
+                      <span>{{ t('probeRadar.captureShortBtn') }}</span>
+                    </button>
+                  </div>
+                  <div v-if="ev.stack" class="stack-box">↳ {{ ev.stack }}</div>
+                </div>
+              </div>
+
+              <!-- 3) 其他未映射属性 -->
+              <div v-else-if="getInnerTab(s.sid) === 'other'" class="inner-list">
+                <div v-if="s.unmappedOther.length > 0 && getSelectedItemsForSession(s).length > 0" class="batch-bar">
+                  <span class="val-text no-ml">
+                    {{ t('probeRadar.selectedCount', { count: getSelectedItemsForSession(s).length }) }}
+                  </span>
+                  <button class="btn-liquid mini-btn tactile-press" @click="openBatchCaptureDialog(s)">
+                    <PlusCircle :size="12" />
+                    <span>{{ t('probeRadar.batchCaptureShort') }}</span>
+                  </button>
+                </div>
+                <div v-if="s.unmappedOther.length === 0" class="mini-empty">
+                  {{ t('probeRadar.otherEmpty', { count: s.noiseCount }) }}
+                </div>
+                <div v-for="(ev, i) in s.unmappedOther" :key="i" class="event-item">
+                  <div class="event-top">
+                    <div class="check-row" @click="toggleBatchItem(s.sid, ev.target)">
+                      <span class="check-box" :class="{ checked: !!batchSelected[makeBatchKey(s.sid, ev.target)] }">
+                        <Check v-if="batchSelected[makeBatchKey(s.sid, ev.target)]" :size="11" />
+                      </span>
+                      <div class="event-line">
+                        <span class="badge-tag">{{ ev.domain }}</span>
+                        <span class="key-text">{{ ev.target }}</span>
+                        <span class="val-text">➔ {{ ev.detail }}</span>
+                        <span v-if="ev.count > 1" class="count-pill">×{{ ev.count }}</span>
+                      </div>
+                    </div>
+                    <button
+                      class="capture-btn tactile-press"
+                      @click="openCaptureDialog(s.pkg, ev.target, ev.detail)"
+                    >
+                      <PlusCircle :size="12" />
+                      <span>{{ t('probeRadar.captureShortBtn') }}</span>
+                    </button>
+                  </div>
+                  <div v-if="ev.stack" class="stack-box">↳ {{ ev.stack }}</div>
+                </div>
+              </div>
+
+              <!-- 4) 运行时事件 -->
+              <div v-else class="inner-list">
+                <div v-if="s.runtimeEvents.length === 0" class="mini-empty">
+                  {{ t('probeRadar.runtimeEmpty') }}
+                </div>
+                <div v-for="(ev, i) in s.runtimeEvents" :key="i" class="event-item">
+                  <div class="event-top">
+                    <div class="event-line">
+                      <span class="badge-tag tele">{{ ev.domain }}</span>
                       <span class="key-text">{{ ev.target }}</span>
                       <span class="val-text">➔ {{ ev.detail }}</span>
                       <span v-if="ev.count > 1" class="count-pill">×{{ ev.count }}</span>
                     </div>
+                    <span class="time-stamp">+{{ ev.dtMs }}ms</span>
                   </div>
-                  <button
-                    class="capture-btn tactile-press"
-                    @click="openCaptureDialog(s.pkg, ev.target, ev.detail)"
-                  >
-                    <PlusCircle :size="12" />
-                    <span>{{ t('probeRadar.captureShortBtn') }}</span>
-                  </button>
+                  <div v-if="ev.stack" class="stack-box">↳ {{ ev.stack }}</div>
                 </div>
-                <div v-if="ev.stack" class="stack-box">↳ {{ ev.stack }}</div>
-              </div>
-            </div>
-
-            <!-- 3) 其他未映射属性 -->
-            <div v-else-if="getInnerTab(s.sid) === 'other'" class="inner-list">
-              <div v-if="s.unmappedOther.length > 0 && getSelectedItemsForSession(s).length > 0" class="batch-bar">
-                <span class="val-text no-ml">
-                  {{ t('probeRadar.selectedCount', { count: getSelectedItemsForSession(s).length }) }}
-                </span>
-                <button class="btn-liquid mini-btn tactile-press" @click="openBatchCaptureDialog(s)">
-                  <PlusCircle :size="12" />
-                  <span>{{ t('probeRadar.batchCaptureShort') }}</span>
-                </button>
-              </div>
-              <div v-if="s.unmappedOther.length === 0" class="mini-empty">
-                {{ t('probeRadar.otherEmpty', { count: s.noiseCount }) }}
-              </div>
-              <div v-for="(ev, i) in s.unmappedOther" :key="i" class="event-item">
-                <div class="event-top">
-                  <div class="check-row" @click="toggleBatchItem(s.sid, ev.target)">
-                    <span class="check-box" :class="{ checked: !!batchSelected[makeBatchKey(s.sid, ev.target)] }">
-                      <Check v-if="batchSelected[makeBatchKey(s.sid, ev.target)]" :size="11" />
-                    </span>
-                    <div class="event-line">
-                      <span class="badge-tag">{{ ev.domain }}</span>
-                      <span class="key-text">{{ ev.target }}</span>
-                      <span class="val-text">➔ {{ ev.detail }}</span>
-                      <span v-if="ev.count > 1" class="count-pill">×{{ ev.count }}</span>
-                    </div>
-                  </div>
-                  <button
-                    class="capture-btn tactile-press"
-                    @click="openCaptureDialog(s.pkg, ev.target, ev.detail)"
-                  >
-                    <PlusCircle :size="12" />
-                    <span>{{ t('probeRadar.captureShortBtn') }}</span>
-                  </button>
-                </div>
-                <div v-if="ev.stack" class="stack-box">↳ {{ ev.stack }}</div>
-              </div>
-            </div>
-
-            <!-- 4) 运行时命中明细 -->
-            <div v-else class="inner-list">
-              <div v-if="s.runtimeEvents.length === 0" class="mini-empty">
-                {{ t('probeRadar.runtimeEmpty') }}
-              </div>
-              <div v-for="(ev, i) in s.runtimeEvents" :key="i" class="event-item">
-                <div class="event-top">
-                  <div class="event-line">
-                    <span class="badge-tag tele">{{ ev.domain }}</span>
-                    <span class="key-text">{{ ev.target }}</span>
-                    <span class="val-text">➔ {{ ev.detail }}</span>
-                    <span v-if="ev.count > 1" class="count-pill">×{{ ev.count }}</span>
-                  </div>
-                  <span class="time-stamp">+{{ ev.dtMs }}ms</span>
-                </div>
-                <div v-if="ev.stack" class="stack-box">↳ {{ ev.stack }}</div>
               </div>
             </div>
           </div>
         </div>
       </div>
-    </div>
 
-    <!-- ================================================================== -->
-    <!-- Tab 2: Native 崩溃现场诊断 + Zygisk 实时注入遥测                    -->
-    <!-- ================================================================== -->
-    <template v-else-if="activeTab === 'crash'">
+      <!-- 进程外尸检与崩溃归因卡片 -->
       <div class="probe-card crash-border liquid-glass" v-touch-glass>
         <div class="card-head">
           <div class="head-title">
@@ -763,12 +1130,13 @@ onUnmounted(() => {
               <span class="val-text">{{ c.detail }}</span>
             </div>
             <div v-if="c.stack" class="stack-box crash-stack">
-              💥 {{ c.stack }}
+              {{ c.stack }}
             </div>
           </div>
         </div>
       </div>
 
+      <!-- 注入启动记录 -->
       <div class="probe-card liquid-glass" v-touch-glass>
         <div class="card-head">
           <div class="head-title">
@@ -788,7 +1156,7 @@ onUnmounted(() => {
           <div v-for="(tm, idx) in mirageStore.telemetryEvents" :key="idx" class="event-item">
             <div class="event-top">
               <div>
-                <span class="badge-tag tele">INJECTED</span>
+                <span class="badge-tag tele">ATTACHED</span>
                 <b class="pkg-highlight">{{ tm.pkg }}</b>
                 <span class="pid-tag">(PID: {{ tm.pid }})</span>
                 <span class="tele-summary">➔ {{ tm.model }} · {{ tm.gpu }} · {{ tm.ram }}</span>
@@ -803,7 +1171,125 @@ onUnmounted(() => {
     </template>
 
     <!-- ================================================================== -->
-    <!-- Tab 3: 经典原始探针与调用栈回溯流（向下兼容）                         -->
+    <!-- 视图 2: 完整 Trace 视图（.alert.log / .trace.log / 进程外 liblog）   -->
+    <!-- ================================================================== -->
+    <div v-else-if="activeTab === 'trace'" class="probe-card liquid-glass" v-touch-glass>
+      <div class="card-head">
+        <div>
+          <h2>{{ t('probeRadar.traceTitle') }}</h2>
+          <p class="radar-desc">{{ t('probeRadar.traceDesc') }}</p>
+        </div>
+        <button class="btn-liquid tactile-press" @click="handleRefresh">
+          <RefreshCw :size="14" :class="{ spinning: loadingTrace }" />
+        </button>
+      </div>
+
+      <!-- 会话选择器 -->
+      <div v-if="blackboxSessions.length > 0" class="bb-session-strip">
+        <button
+          v-for="bs in blackboxSessions"
+          :key="bs.sid"
+          class="bb-session-chip tactile-press"
+          :class="{
+            active: selectedTraceSid === bs.sid && traceSourceTab !== 'liblog',
+            'has-err': bs.hasInFlightAbort || (bs.autopsyVerdict && bs.autopsyVerdict.startsWith('BLAME_MIRAGE')),
+          }"
+          @click="selectTraceSession(bs.sid)"
+        >
+          <span class="bb-chip-pkg">{{ bs.pkg || bs.sid }}</span>
+          <span class="bb-chip-meta">#{{ bs.sid }} · {{ formatBytesShort(bs.traceBytes) }}</span>
+          <span v-if="bs.autopsyVerdict" class="badge-tag" :class="verdictBadgeClass(bs.autopsyVerdict)">
+            {{ bs.autopsyVerdict }}
+          </span>
+        </button>
+      </div>
+
+      <!-- 日志源切换：.alert.log / .trace.log / liblog -->
+      <div class="inner-tabs">
+        <button
+          class="inner-tab"
+          :class="{ active: traceSourceTab === 'trace' }"
+          @click="switchTraceSource('trace')"
+        >
+          .trace.log ({{ traceSourceTab === 'trace' ? traceLogLineCount : '-' }})
+        </button>
+        <button
+          class="inner-tab"
+          :class="{ active: traceSourceTab === 'alert' }"
+          @click="switchTraceSource('alert')"
+        >
+          .alert.log
+        </button>
+        <button
+          class="inner-tab"
+          :class="{ active: traceSourceTab === 'liblog' }"
+          @click="switchTraceSource('liblog')"
+        >
+          liblog ({{ liblogEntries.length }})
+        </button>
+      </div>
+
+      <!-- 关键字与快捷类别过滤 -->
+      <div class="radar-toolbar trace-toolbar">
+        <input
+          v-model="traceFilterText"
+          type="text"
+          class="liquid-input"
+          :placeholder="t('probeRadar.traceSearchPh')"
+        />
+        <div class="toolbar-btns">
+          <button
+            class="btn-liquid-ghost mini-btn"
+            :class="{ 'active-unmapped': traceQuickFilter === 'all' }"
+            @click="traceQuickFilter = 'all'"
+          >
+            ALL
+          </button>
+          <button
+            class="btn-liquid-ghost mini-btn"
+            :class="{ 'active-unmapped': traceQuickFilter === 'diff' }"
+            @click="traceQuickFilter = 'diff'"
+          >
+            DIFF
+          </button>
+          <button
+            class="btn-liquid-ghost mini-btn"
+            :class="{ 'active-unmapped': traceQuickFilter === 'warn' }"
+            @click="traceQuickFilter = 'warn'"
+          >
+            ERR/WARN
+          </button>
+          <button
+            class="btn-liquid-ghost mini-btn"
+            :class="{ 'active-unmapped': traceQuickFilter === 'autopsy' }"
+            @click="traceQuickFilter = 'autopsy'"
+          >
+            AUTOPSY
+          </button>
+        </div>
+      </div>
+
+      <div v-if="filteredTraceLines.length === 0" class="empty-box">
+        {{ t('probeRadar.traceEmpty') }}
+      </div>
+      <div v-else class="trace-terminal">
+        <div
+          v-for="(line, idx) in filteredTraceLines"
+          :key="idx"
+          class="trace-line"
+          :class="{
+            'tl-err': line.includes('[ERR]') || line.includes('[FATAL]') || line.includes('BLAME_MIRAGE'),
+            'tl-warn': line.includes('[WARN]') || line.includes('[FALLBACK]') || line.includes('MISMATCH'),
+            'tl-diff': line.includes('[DIFF]') || line.includes('DIFF_'),
+          }"
+        >
+          {{ line }}
+        </div>
+      </div>
+    </div>
+
+    <!-- ================================================================== -->
+    <!-- 视图 3: 去重探针视图（频次折叠 ×N + 一键捕获未映射属性）             -->
     <!-- ================================================================== -->
     <div v-else class="probe-card liquid-glass" v-touch-glass>
       <div class="card-head">
@@ -848,7 +1334,10 @@ onUnmounted(() => {
               <span class="badge-tag" :class="{ unmapped: ev.unmapped }">{{ ev.domain }}</span>
               <b class="pkg-highlight">{{ ev.pkg }}</b>
               <span class="key-text">{{ ev.key }}</span>
-              <span class="val-text">➔ {{ ev.value }}</span>
+              <span class="val-text">➔ {{ splitFoldedValue(ev.value).value }}</span>
+              <span v-if="splitFoldedValue(ev.value).foldBadge" class="count-pill">
+                {{ splitFoldedValue(ev.value).foldBadge }}
+              </span>
             </div>
 
             <button
@@ -937,6 +1426,15 @@ onUnmounted(() => {
   justify-content: space-between;
   align-items: center;
   gap: 12px;
+  flex-wrap: wrap;
+}
+
+.diag-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
 }
 
 .diag-title {
@@ -947,7 +1445,33 @@ onUnmounted(() => {
 .diag-sub {
   font-size: 11px;
   color: var(--text-secondary);
-  margin-top: 2px;
+}
+
+.daemon-meta-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 3px;
+}
+
+.dmesg-toggle-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--glass-border);
+}
+
+.dmesg-toggle-pill.active {
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.45);
 }
 
 .mode-tabs {
@@ -1035,6 +1559,10 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 
+.trace-toolbar {
+  margin-top: 10px;
+}
+
 .radar-toolbar .liquid-input {
   flex: 1;
   min-width: 180px;
@@ -1043,6 +1571,7 @@ onUnmounted(() => {
 .toolbar-btns {
   display: flex;
   gap: 6px;
+  flex-wrap: wrap;
 }
 
 .spinning {
@@ -1058,6 +1587,89 @@ onUnmounted(() => {
   background: rgba(245, 158, 11, 0.22);
   color: #f59e0b;
   border-color: rgba(245, 158, 11, 0.5);
+}
+
+.bb-quick-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bb-session-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 8px;
+  margin-bottom: 6px;
+}
+
+.bb-session-chip {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 7px 10px;
+  border-radius: 12px;
+  background: var(--subcard-bg);
+  border: 1px solid var(--glass-border);
+  white-space: nowrap;
+  flex-shrink: 0;
+  text-align: left;
+}
+
+.bb-session-chip.active {
+  border-color: rgba(var(--accent-primary-rgb), 0.65);
+  background: rgba(var(--accent-primary-rgb), 0.14);
+}
+
+.bb-session-chip.has-err {
+  border-color: rgba(244, 63, 94, 0.55);
+}
+
+.bb-chip-pkg {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.bb-chip-meta {
+  font-size: 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--text-muted);
+}
+
+.trace-terminal {
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--glass-border);
+  border-radius: 14px;
+  padding: 10px;
+  max-height: 460px;
+  overflow: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.trace-line {
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text-secondary);
+}
+
+.trace-line.tl-diff {
+  color: var(--accent-secondary);
+}
+
+.trace-line.tl-warn {
+  color: #f59e0b;
+}
+
+.trace-line.tl-err {
+  color: #f43f5e;
+  font-weight: 600;
 }
 
 /* 飞行记录仪会话卡片 */
@@ -1371,6 +1983,9 @@ onUnmounted(() => {
   padding: 5px 10px;
   font-size: 11px;
   border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .check-row {

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.18.1)
+cmake_minimum_required(VERSION 3.24)
 project("mirage_forge" LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(MIRAGE_SOURCES
     mirage_forge.cpp
 
+    core/blackbox.cpp
     core/config.cpp
     core/logger.cpp
     core/process_scope.cpp

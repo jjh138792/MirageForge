@@ -6,7 +6,9 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <string>
@@ -17,6 +19,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include "core/blackbox.hpp"
 #include "core/config.hpp"
 #include "prop/bionic_prop.hpp"
 #include "prop/cow_prop.hpp"
@@ -26,6 +29,62 @@
 namespace mirage {
 
 namespace {
+
+struct PropNsSmapsStat {
+    uint32_t shared_vmas   = 0;
+    uint32_t private_vmas  = 0;
+    uint64_t priv_dirty_kb = 0;
+};
+
+PropNsSmapsStat inspect_prop_ns_smaps() {
+    PropNsSmapsStat out{};
+    if (!blackbox_is_attached()) return out;
+
+    FILE *fp = orig_fopen ? orig_fopen("/proc/self/smaps", "r") : std::fopen("/proc/self/smaps", "r");
+    if (!fp) return out;
+
+    bool in_priv = false;
+    char line[512];
+    while (std::fgets(line, sizeof(line), fp)) {
+        char c0 = line[0];
+        bool is_hdr = ((c0 >= '0' && c0 <= '9') || (c0 >= 'a' && c0 <= 'f')) &&
+                      (std::strchr(line, '-') != nullptr);
+        if (is_hdr) {
+            in_priv = false;
+            if (std::strstr(line, "/__properties__/") != nullptr) {
+                const char *sp = std::strchr(line, ' ');
+                if (sp && sp[1] && sp[2] && sp[3] && sp[4]) {
+                    if (sp[4] == 's') ++out.shared_vmas;
+                    else if (sp[4] == 'p') {
+                        ++out.private_vmas;
+                        in_priv = true;
+                    }
+                }
+            }
+        } else if (in_priv && std::strncmp(line, "Private_Dirty:", 14) == 0) {
+            out.priv_dirty_kb += static_cast<uint64_t>(std::strtoull(line + 14, nullptr, 10));
+        }
+    }
+    if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
+    return out;
+}
+
+std::string read_prop_val_bionic(const std::string &key) {
+    if (!orig_system_property_find) return "<absent>";
+    const prop_info *pi = orig_system_property_find(key.c_str());
+    if (!pi) return "<absent>";
+    std::string val;
+    if (orig_system_property_read_callback) {
+        auto reader = [](void *c, const char *, const char *v, uint32_t) {
+            if (v) *static_cast<std::string *>(c) = v;
+        };
+        orig_system_property_read_callback(pi, reader, &val);
+    } else if (orig_system_property_get) {
+        char buf[PROP_VALUE_MAX] = {0};
+        if (orig_system_property_get(key.c_str(), buf) >= 0) val = buf;
+    }
+    return val;
+}
 
 // 复制目标属性区到 src_path、执行「只修不插 + 显式尾插」两段式补丁并打好原 SELinux 上下文
 bool stage_single_prop_job(
@@ -459,7 +518,7 @@ void execute_prop_mounts_in_worker(
 }
 
 // ============================================================================
-// App 侧（postAppSpecialize）：将新挂载的属性区以只读 MAP_SHARED | MAP_FIXED 钉回原 VMA
+// App 侧（postAppSpecialize）：只读 MAP_SHARED | MAP_FIXED 重映射 + VMA/属性 Diff
 // ============================================================================
 uint32_t remap_and_verify_mounted_prop_vmas(
     const std::vector<PropMountAppJob> &jobs,
@@ -469,55 +528,155 @@ uint32_t remap_and_verify_mounted_prop_vmas(
     if (out_verified) *out_verified = 0;
     if (out_last_errno) *out_last_errno = 0;
 
-    uint32_t vmas_ok = 0;
+    TraceSpan remap_span(TraceDomain::MOUNT_NS, "remap_prop_vmas", "/__properties__/*", true);
     const size_t limit = jobs.size() < results.size() ? jobs.size() : results.size();
+
+    // 重映射前采集宿主机属性原值与 smaps 快照，用于物理 Before -> After Diff
+    PropNsSmapsStat pre_smaps = inspect_prop_ns_smaps();
+    std::unordered_map<std::string, std::string> old_vals;
+    if (blackbox_is_attached()) {
+        old_vals.reserve(g_cfg.build.prop_map.size());
+        for (size_t i = 0; i < limit; ++i) {
+            if (results[i] != 1) continue;
+            for (const auto &kv : jobs[i].patch_only_kvs) {
+                old_vals[kv.first] = read_prop_val_bionic(kv.first);
+            }
+            for (const auto &kv : jobs[i].insertable_kvs) {
+                old_vals[kv.first] = read_prop_val_bionic(kv.first);
+            }
+        }
+    }
+
+    uint32_t vmas_ok = 0;
+    int last_err = 0;
     for (size_t i = 0; i < limit; ++i) {
         if (results[i] != 1) continue;
         const auto &pj = jobs[i];
         size_t vma_len = static_cast<size_t>(pj.vma.end - pj.vma.start);
 
-        int pfd = open(pj.mount_target.c_str(), O_RDONLY | O_CLOEXEC);
+        int pfd = mf_open(pj.mount_target.c_str(), O_RDONLY | O_CLOEXEC, 0, "open_prop_ns");
         if (pfd < 0) {
-            if (out_last_errno) *out_last_errno = errno;
+            last_err = errno;
             continue;
         }
 
         struct stat st{};
         bool ok_map = false;
         if (fstat(pfd, &st) == 0 && st.st_size >= static_cast<off_t>(vma_len)) {
-            void *m = mmap(
+            void *m = mf_mmap(
                 reinterpret_cast<void *>(pj.vma.start),
                 vma_len,
                 PROT_READ,
                 MAP_SHARED | MAP_FIXED,
                 pfd,
-                static_cast<off_t>(pj.vma.offset)
+                static_cast<off_t>(pj.vma.offset),
+                pj.vma.ctx_name.c_str()
             );
             if (m != MAP_FAILED && reinterpret_cast<uintptr_t>(m) == pj.vma.start) {
                 ok_map = true;
-            } else if (out_last_errno) {
-                *out_last_errno = errno;
+            } else {
+                last_err = errno;
             }
-        } else if (out_last_errno) {
-            *out_last_errno = errno;
+        } else {
+            last_err = errno;
         }
         close(pfd);
 
         if (ok_map) {
             g_ns_mounted_prop_paths.insert(pj.mount_target);
             ++vmas_ok;
+            blackbox_register_mem_range(
+                static_cast<uint64_t>(pj.vma.start),
+                static_cast<uint64_t>(pj.vma.end),
+                MemRangeKind::PROP_NS_VMA,
+                pj.vma.ctx_name.c_str());
+
+            char vbuf[112];
+            std::snprintf(vbuf, sizeof(vbuf), "0x%" PRIxPTR "-0x%" PRIxPTR " %s -> r--s (MAP_SHARED)",
+                          pj.vma.start, pj.vma.end, pj.vma.is_shared ? "r--s" : "r--p");
+            blackbox_write_record(
+                TraceLevel::DEBUG, TraceDomain::DIFF, TraceKind::DIFF_VMA,
+                "prop_ns_vma", pj.vma.ctx_name.c_str(), vbuf, 0, static_cast<int64_t>(vma_len));
         }
     }
 
+    if (out_last_errno) *out_last_errno = last_err;
+
+    uint32_t verified = 0;
     if (vmas_ok > 0) {
         g_prop_ns_mounted.store(true, std::memory_order_release);
-        uint32_t verified = verify_native_prop_spoof(
+        verified = verify_native_prop_spoof(
             orig_system_property_find,
             orig_system_property_read_callback,
             orig_system_property_get
         );
         if (out_verified) *out_verified = verified;
+
+        if (blackbox_is_attached()) {
+            PropNsSmapsStat post_smaps = inspect_prop_ns_smaps();
+            char sbuf[112];
+            std::snprintf(sbuf, sizeof(sbuf),
+                          "vma(s:%u->%u p:%u->%u) dirty=%llu->%lluKB remapped=%u/%zu",
+                          pre_smaps.shared_vmas, post_smaps.shared_vmas,
+                          pre_smaps.private_vmas, post_smaps.private_vmas,
+                          static_cast<unsigned long long>(pre_smaps.priv_dirty_kb),
+                          static_cast<unsigned long long>(post_smaps.priv_dirty_kb),
+                          vmas_ok, limit);
+            blackbox_write_record(
+                post_smaps.priv_dirty_kb > pre_smaps.priv_dirty_kb ? TraceLevel::WARN : TraceLevel::INFO,
+                TraceDomain::DIFF, TraceKind::DIFF_VMA,
+                "prop_ns_smaps", "/__properties__/*", sbuf, 0,
+                static_cast<int64_t>(post_smaps.priv_dirty_kb));
+
+            uint32_t logged_ok = 0;
+            uint32_t mismatch_cnt = 0;
+            constexpr uint32_t kMaxOkLines = 180;
+            auto check_kv_list = [&](const std::vector<std::pair<std::string, std::string>> &kvs) {
+                for (const auto &kv : kvs) {
+                    std::string actual = read_prop_val_bionic(kv.first);
+                    auto oit = old_vals.find(kv.first);
+                    const char *old_s = (oit != old_vals.end()) ? oit->second.c_str() : "<absent>";
+                    if (actual == kv.second) {
+                        if (logged_ok < kMaxOkLines) {
+                            ++logged_ok;
+                            char d[112];
+                            std::snprintf(d, sizeof(d), "%s -> %s [OK]", old_s, actual.c_str());
+                            blackbox_write_record(
+                                TraceLevel::DEBUG, TraceDomain::DIFF, TraceKind::DIFF_PROP,
+                                "prop_ns", kv.first.c_str(), d, 0, 1);
+                        }
+                    } else {
+                        ++mismatch_cnt;
+                        char d[112];
+                        std::snprintf(d, sizeof(d), "%s -> %s (want=%s) [MISMATCH]",
+                                      old_s, actual.c_str(), kv.second.c_str());
+                        blackbox_write_record(
+                            TraceLevel::WARN, TraceDomain::DIFF, TraceKind::DIFF_PROP,
+                            "prop_ns", kv.first.c_str(), d, 0, -1);
+                    }
+                }
+            };
+            for (size_t i = 0; i < limit; ++i) {
+                if (results[i] != 1) continue;
+                check_kv_list(jobs[i].patch_only_kvs);
+                check_kv_list(jobs[i].insertable_kvs);
+            }
+            char sum[112];
+            std::snprintf(sum, sizeof(sum), "verified=%u mismatch=%u logged_ok=%u",
+                          verified, mismatch_cnt, logged_ok);
+            blackbox_write_record(
+                mismatch_cnt > 0 ? TraceLevel::WARN : TraceLevel::INFO,
+                TraceDomain::DIFF, TraceKind::DIFF_PROP,
+                "prop_ns", "prop_diff_summary", sum, 0, verified);
+        }
+
+        char cbuf[96];
+        std::snprintf(cbuf, sizeof(cbuf), "vmas=%u/%zu verified=%u", vmas_ok, limit, verified);
+        remap_span.commit(cbuf, static_cast<int64_t>(verified));
+    } else {
+        remap_span.fail(last_err, "no_prop_vmas_remapped");
     }
+
     return vmas_ok;
 }
 

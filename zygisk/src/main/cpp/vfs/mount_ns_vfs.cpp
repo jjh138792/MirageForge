@@ -20,6 +20,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
+#include "core/blackbox.hpp"
 #include "core/config.hpp"
 #include "vfs/cpu_topology.hpp"
 #include "vfs/io_hooks.hpp"
@@ -82,6 +83,160 @@ struct UnifiedMountWorkerArgs {
     MountNsUnifiedChildReport rep{};
     std::vector<LiveVfsItem> live_items;
 };
+
+struct MountInfoEntry {
+    int mount_id = 0;
+    std::string root;
+    std::string mount_point;
+    std::string opts;
+    std::string fstype;
+};
+
+struct CpuTopoSnapshot {
+    int cpuinfo_cores = 0;
+    std::string present;
+    std::string online;
+    std::string pol0_max;
+};
+
+std::string read_small_text_trimmed(const char *path) {
+    FILE *fp = orig_fopen ? orig_fopen(path, "r") : std::fopen(path, "r");
+    if (!fp) return "-";
+    char buf[128] = {0};
+    std::string out = "-";
+    if (std::fgets(buf, sizeof(buf), fp)) {
+        out = buf;
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+            out.pop_back();
+        }
+        if (out.empty()) out = "-";
+    }
+    if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
+    return out;
+}
+
+CpuTopoSnapshot capture_cpu_topo_snapshot() {
+    CpuTopoSnapshot snap{};
+    if (!blackbox_is_attached()) return snap;
+
+    FILE *fp = orig_fopen ? orig_fopen("/proc/cpuinfo", "r") : std::fopen("/proc/cpuinfo", "r");
+    if (fp) {
+        char line[256];
+        while (std::fgets(line, sizeof(line), fp)) {
+            if (std::strncmp(line, "processor", 9) == 0 &&
+                (line[9] == ':' || line[9] == ' ' || line[9] == '\t')) {
+                ++snap.cpuinfo_cores;
+            }
+        }
+        if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
+    }
+    snap.present  = read_small_text_trimmed("/sys/devices/system/cpu/present");
+    snap.online   = read_small_text_trimmed("/sys/devices/system/cpu/online");
+    snap.pol0_max = read_small_text_trimmed("/sys/devices/system/cpu/cpufreq/policy0/cpuinfo_max_freq");
+    return snap;
+}
+
+std::unordered_map<int, MountInfoEntry> capture_self_mountinfo() {
+    std::unordered_map<int, MountInfoEntry> out;
+    if (!blackbox_is_attached()) return out;
+
+    FILE *fp = orig_fopen ? orig_fopen("/proc/self/mountinfo", "r") : std::fopen("/proc/self/mountinfo", "r");
+    if (!fp) return out;
+
+    out.reserve(128);
+    char line[1024];
+    while (std::fgets(line, sizeof(line), fp)) {
+        int mid = 0, pid = 0;
+        char dev_s[32] = {0};
+        char root_s[256] = {0};
+        char mp_s[256] = {0};
+        char opts_s[128] = {0};
+        if (std::sscanf(line, "%d %d %31s %255s %255s %127s",
+                        &mid, &pid, dev_s, root_s, mp_s, opts_s) < 6) {
+            continue;
+        }
+        std::string fstype;
+        const char *sep = std::strstr(line, " - ");
+        if (sep) {
+            char fs_s[64] = {0};
+            if (std::sscanf(sep + 3, "%63s", fs_s) == 1) {
+                fstype = fs_s;
+            }
+        }
+        out[mid] = {mid, root_s, mp_s, opts_s, std::move(fstype)};
+    }
+    if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
+    return out;
+}
+
+void emit_mountinfo_and_topo_diff(
+    const std::unordered_map<int, MountInfoEntry> &pre_mounts,
+    bool has_cpu_snap,
+    const CpuTopoSnapshot &pre_cpu) {
+    if (!blackbox_is_attached()) return;
+
+    auto post_mounts = capture_self_mountinfo();
+    uint32_t added_total = 0;
+    uint32_t added_prop  = 0;
+    uint32_t added_proc  = 0;
+    uint32_t added_sys   = 0;
+    uint32_t deleted_warn = 0;
+    uint32_t logged_lines = 0;
+    constexpr uint32_t kMaxLoggedMounts = 64;
+
+    for (const auto &kv : post_mounts) {
+        const auto &m = kv.second;
+        auto pit = pre_mounts.find(kv.first);
+        if (pit != pre_mounts.end() &&
+            pit->second.mount_point == m.mount_point &&
+            pit->second.root == m.root) {
+            continue;
+        }
+
+        ++added_total;
+        if (m.mount_point.find("/__properties__/") != std::string::npos) ++added_prop;
+        else if (m.mount_point.rfind("/proc/", 0) == 0) ++added_proc;
+        else if (m.mount_point.rfind("/sys/", 0) == 0) ++added_sys;
+
+        bool has_deleted = (m.root.find("(deleted)") != std::string::npos) ||
+                           (m.mount_point.find("(deleted)") != std::string::npos);
+        if (has_deleted) ++deleted_warn;
+
+        if (has_deleted || logged_lines < kMaxLoggedMounts) {
+            ++logged_lines;
+            char dbuf[112];
+            std::snprintf(dbuf, sizeof(dbuf), "fs=%s root=%s opts=%s%s",
+                          m.fstype.c_str(), m.root.c_str(), m.opts.c_str(),
+                          has_deleted ? " [DELETED_EXPOSED]" : "");
+            blackbox_write_record(
+                has_deleted ? TraceLevel::WARN : TraceLevel::DEBUG,
+                TraceDomain::DIFF, TraceKind::DIFF_MOUNT,
+                "mountinfo_add", m.mount_point.c_str(), dbuf, 0, m.mount_id);
+        }
+    }
+
+    char sum_buf[112];
+    std::snprintf(sum_buf, sizeof(sum_buf),
+                  "added=%u(prop=%u,proc=%u,sys=%u) deleted_warn=%u",
+                  added_total, added_prop, added_proc, added_sys, deleted_warn);
+    blackbox_write_record(
+        deleted_warn > 0 ? TraceLevel::WARN : TraceLevel::INFO,
+        TraceDomain::DIFF, TraceKind::DIFF_MOUNT,
+        "mountinfo_diff", "/proc/self/mountinfo", sum_buf, 0, added_total);
+
+    if (has_cpu_snap) {
+        CpuTopoSnapshot post_cpu = capture_cpu_topo_snapshot();
+        char tbuf[112];
+        std::snprintf(tbuf, sizeof(tbuf),
+                      "cores:%d->%d present:%s->%s pol0_max:%s->%s",
+                      pre_cpu.cpuinfo_cores, post_cpu.cpuinfo_cores,
+                      pre_cpu.present.c_str(), post_cpu.present.c_str(),
+                      pre_cpu.pol0_max.c_str(), post_cpu.pol0_max.c_str());
+        blackbox_write_record(
+            TraceLevel::INFO, TraceDomain::DIFF, TraceKind::DIFF_MOUNT,
+            "cpu_topo_diff", "/sys/devices/system/cpu", tbuf, 0, post_cpu.cpuinfo_cores);
+    }
+}
 
 void close_detached_vfs_mounts(std::vector<DetachedVfsMount> &list) noexcept {
     for (auto &dv : list) {
@@ -471,6 +626,7 @@ bool verify_vfs_sentinel_as_app(
 // ============================================================================
 // 统一 MountNS（App 侧，postAppSpecialize）：
 // 单次 IPC 合并提交属性区补丁任务 + CPU/内存正交 VFS 任务 + CPU 拓扑挂载计划（GPU 域不触碰文件系统）
+// 并落盘 /proc/self/mountinfo 增量 Diff 与宿主 vs 伪装 CPU 拓扑对照
 // ============================================================================
 MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
     MountNsExecSummary summary{};
@@ -602,6 +758,11 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
         return send_skip("ns_no_jobs(po=" + std::to_string(summary.prop_patch_only_skipped) + ")");
     }
 
+    // 挂载前采集 /proc/self/mountinfo 与宿主机 CPU 拓扑快照（供物理真相表 #3 Diff）
+    auto pre_mounts = capture_self_mountinfo();
+    const bool track_cpu_snap = want_vfs_ns && g_cfg.vfs.enable_cpu;
+    CpuTopoSnapshot pre_cpu = track_cpu_snap ? capture_cpu_topo_snapshot() : CpuTopoSnapshot{};
+
     // 3. 单次 IPC 打包下发
     uint8_t want_flag = 1;
     int32_t ppid_i32 = static_cast<int32_t>(ppid);
@@ -651,6 +812,13 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
     }
     std::string comp_diag = read_str(ns_fd);
 
+    // 若 MountNS 内部发生了 Tier 1 -> Tier 2/3 降级，显式记入黑匣子告警流
+    if (comp_diag.find("t1_fb=") != std::string::npos) {
+        blackbox_write_record(
+            TraceLevel::FALLBACK, TraceDomain::MOUNT_NS, TraceKind::SPAN_FALLBACK,
+            "mount_ns_tier", "tier1", comp_diag.c_str(), 0, 0);
+    }
+
     std::string app_notes;
 
     // 5A. 属性区 VMA 只读 MAP_SHARED | MAP_FIXED 重映射与读回核验
@@ -691,6 +859,9 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
             proc_ok = verify_vfs_sentinel_as_app(vfs_jobs[proc_sentinel].path, vfs_jobs[proc_sentinel].content.size(), &err, &sz);
             if (!proc_ok) {
                 sentinel_note += " proc_fail(err=" + std::to_string(err) + ",sz=" + std::to_string(sz) + ")";
+                blackbox_write_record(
+                    TraceLevel::WARN, TraceDomain::VFS, TraceKind::EVENT,
+                    "sentinel_fail", vfs_jobs[proc_sentinel].path.c_str(), sentinel_note.c_str(), err, sz);
             }
         }
         if (sys_sentinel < vfs_jobs.size()) {
@@ -699,6 +870,9 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
             sys_ok = verify_vfs_sentinel_as_app(vfs_jobs[sys_sentinel].path, vfs_jobs[sys_sentinel].content.size(), &err, &sz);
             if (!sys_ok) {
                 sentinel_note += " sys_fail(err=" + std::to_string(err) + ",sz=" + std::to_string(sz) + ")";
+                blackbox_write_record(
+                    TraceLevel::WARN, TraceDomain::VFS, TraceKind::EVENT,
+                    "sentinel_fail", vfs_jobs[sys_sentinel].path.c_str(), sentinel_note.c_str(), err, sz);
             }
         }
 
@@ -711,6 +885,9 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
             cpu_dir_ok = verify_vfs_sentinel_as_app("/sys/devices/system/cpu/present", exp_present.size(), &err, &sz);
             if (!cpu_dir_ok) {
                 sentinel_note += " cpu_dir_fail(err=" + std::to_string(err) + ",sz=" + std::to_string(sz) + ")";
+                blackbox_write_record(
+                    TraceLevel::WARN, TraceDomain::TOPO, TraceKind::EVENT,
+                    "sentinel_fail", "/sys/devices/system/cpu/present", sentinel_note.c_str(), err, sz);
             } else if (topo_plan.has_policies()) {
                 const auto &last_core = topo_plan.cores.back();
                 if (last_core.policy_id >= 0) {
@@ -723,6 +900,9 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
                         cpu_dir_ok = false;
                         sentinel_note += " last_core_freq_fail(c=" + std::to_string(last_core.core_id) +
                                          ",err=" + std::to_string(ferr) + ",sz=" + std::to_string(fsz) + ")";
+                        blackbox_write_record(
+                            TraceLevel::WARN, TraceDomain::TOPO, TraceKind::EVENT,
+                            "sentinel_fail", last_freq_path.c_str(), sentinel_note.c_str(), ferr, fsz);
                     }
                 }
             }
@@ -734,6 +914,9 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
             cpu_dir_ok = verify_vfs_sentinel_as_app(pol_path, 8, &err, &sz);
             if (!cpu_dir_ok) {
                 sentinel_note += " cpufreq_fb_fail(err=" + std::to_string(err) + ",sz=" + std::to_string(sz) + ")";
+                blackbox_write_record(
+                    TraceLevel::WARN, TraceDomain::TOPO, TraceKind::EVENT,
+                    "sentinel_fail", pol_path.c_str(), sentinel_note.c_str(), err, sz);
             }
         }
 
@@ -766,6 +949,9 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
                      std::to_string(summary.vfs_requested) +
                      " aliases=" + std::to_string(alias_total) + sentinel_note;
     }
+
+    // 落盘物理真相表 #3：/proc/self/mountinfo 增量 Diff + 宿主 vs 伪装 CPU 拓扑对照
+    emit_mountinfo_and_topo_diff(pre_mounts, track_cpu_snap, pre_cpu);
 
     summary.diag = comp_diag + app_notes;
     return summary;

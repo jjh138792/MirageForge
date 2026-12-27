@@ -17,6 +17,7 @@
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
+#include "core/blackbox.hpp"
 #include "core/config.hpp"
 
 namespace mirage {
@@ -27,6 +28,7 @@ std::mutex g_direct_got_mtx;
 std::mutex g_got_mprotect_mtx;
 std::atomic<bool> g_direct_got_pending{false};
 std::unordered_set<uintptr_t> g_direct_got_bases;
+std::unordered_set<uintptr_t> g_registered_got_pages;
 
 struct VmaProtEntry {
     uintptr_t start = 0;
@@ -35,9 +37,10 @@ struct VmaProtEntry {
 };
 
 struct PendingSlotPatch {
-    void **slot       = nullptr;
-    void *replacement = nullptr;
-    void **orig_out   = nullptr;
+    const char *symbol = nullptr;
+    void **slot        = nullptr;
+    void *replacement  = nullptr;
+    void **orig_out    = nullptr;
 };
 
 struct DirectGotIterateCtx {
@@ -50,6 +53,12 @@ struct DirectGotIterateCtx {
     uint64_t char_mask[2]; // 128-bit ASCII 首字符快筛位图
     uint32_t patched_slots;
 };
+
+const char *elf_basename_safe(const char *path) noexcept {
+    if (!path || path[0] == '\0') return "app.so";
+    const char *slash = std::strrchr(path, '/');
+    return slash ? (slash + 1) : path;
+}
 
 std::vector<VmaProtEntry> capture_vma_prot_snapshot() {
     std::vector<VmaProtEntry> out;
@@ -135,6 +144,7 @@ int resolve_page_orig_prot(
 
 uint32_t commit_page_got_patches(
     const struct dl_phdr_info *info,
+    const char *lib_name,
     const std::vector<VmaProtEntry> *vmas,
     uintptr_t page_start,
     const std::vector<PendingSlotPatch> &patches,
@@ -147,8 +157,8 @@ uint32_t commit_page_got_patches(
 
     std::lock_guard<std::mutex> mp_lock(g_got_mprotect_mtx);
     if (need_mprotect) {
-        if (mprotect(reinterpret_cast<void *>(page_start), static_cast<size_t>(page_sz),
-                     PROT_READ | PROT_WRITE) != 0) {
+        if (mf_mprotect(reinterpret_cast<void *>(page_start), static_cast<size_t>(page_sz),
+                        PROT_READ | PROT_WRITE, lib_name) != 0) {
             return 0;
         }
     }
@@ -165,11 +175,35 @@ uint32_t commit_page_got_patches(
         }
         __atomic_store_n(p.slot, p.replacement, __ATOMIC_RELEASE);
         ++applied;
+
+        // 物理真相表 #4：记录 GOT 槽位函数指针跃迁 orig_fn -> hook_fn
+        char tgt_buf[80];
+        char det_buf[112];
+        std::snprintf(tgt_buf, sizeof(tgt_buf), "%s!%s", lib_name, p.symbol ? p.symbol : "?");
+        std::snprintf(det_buf, sizeof(det_buf), "slot=0x%" PRIxPTR " 0x%" PRIxPTR " -> 0x%" PRIxPTR,
+                      reinterpret_cast<uintptr_t>(p.slot),
+                      reinterpret_cast<uintptr_t>(cur),
+                      reinterpret_cast<uintptr_t>(p.replacement));
+        blackbox_write_record(
+            TraceLevel::DEBUG, TraceDomain::DIFF, TraceKind::DIFF_GOT,
+            "got_slot_patch", tgt_buf, det_buf, 0,
+            static_cast<int64_t>(reinterpret_cast<uintptr_t>(p.slot)));
     }
 
     if (need_mprotect) {
-        mprotect(reinterpret_cast<void *>(page_start), static_cast<size_t>(page_sz), orig_prot);
+        mf_mprotect(reinterpret_cast<void *>(page_start), static_cast<size_t>(page_sz),
+                    orig_prot, lib_name);
     }
+
+    if (applied > 0 && g_registered_got_pages.insert(page_start).second) {
+        blackbox_register_mem_range(
+            static_cast<uint64_t>(page_start),
+            static_cast<uint64_t>(page_start + page_sz),
+            MemRangeKind::GOT_SLOT_PAGE,
+            lib_name,
+            static_cast<uint16_t>(orig_prot));
+    }
+
     return applied;
 }
 
@@ -194,7 +228,11 @@ bool elf_hits_app_exec_whitelist(
     const struct dl_phdr_info *info,
     const ElfAddrRange *ranges,
     size_t range_count,
-    uintptr_t page_sz) noexcept {
+    uintptr_t page_sz,
+    uintptr_t *out_exec_start,
+    uintptr_t *out_exec_end) noexcept {
+    if (out_exec_start) *out_exec_start = 0;
+    if (out_exec_end) *out_exec_end = 0;
     if (!info || !ranges || range_count == 0 || info->dlpi_addr == 0 || !info->dlpi_phdr) {
         return false;
     }
@@ -208,6 +246,8 @@ bool elf_hits_app_exec_whitelist(
         uintptr_t seg_end   = base + ph.p_vaddr + ph.p_memsz;
         for (size_t j = 0; j < range_count; ++j) {
             if (seg_start < ranges[j].end && seg_end > ranges[j].start) {
+                if (out_exec_start) *out_exec_start = seg_start;
+                if (out_exec_end) *out_exec_end = seg_end;
                 return true;
             }
         }
@@ -224,7 +264,9 @@ int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
     auto *ctx = static_cast<DirectGotIterateCtx *>(data);
     if (!info || !ctx || info->dlpi_addr == 0 || !info->dlpi_phdr) return 0;
 
-    if (!elf_hits_app_exec_whitelist(info, ctx->app_ranges, ctx->app_range_count, ctx->page_sz)) {
+    uintptr_t exec_start = 0, exec_end = 0;
+    if (!elf_hits_app_exec_whitelist(
+            info, ctx->app_ranges, ctx->app_range_count, ctx->page_sz, &exec_start, &exec_end)) {
         return 0;
     }
     if (is_embedded_protected_app_engine(info->dlpi_name)) {
@@ -235,6 +277,8 @@ int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
     if (!g_direct_got_bases.insert(base).second) {
         return 0;
     }
+
+    const char *lib_name = elf_basename_safe(info->dlpi_name);
 
     const ElfW(Dyn) *dyn = nullptr;
     for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
@@ -293,6 +337,7 @@ int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
                 uintptr_t slot_addr = base + r_offset;
                 uintptr_t page_start = slot_addr & ~(ctx->page_sz - 1);
                 page_batches[page_start].push_back({
+                    ctx->specs[k].symbol,
                     reinterpret_cast<void **>(slot_addr),
                     ctx->specs[k].replacement,
                     ctx->specs[k].orig_out,
@@ -355,10 +400,21 @@ int direct_got_phdr_cb(struct dl_phdr_info *info, size_t, void *data) {
     if (rela_tbl && rela_sz > 0) scan_rela(rela_tbl, rela_sz);
     if (rel_tbl && rel_sz > 0) scan_rel(rel_tbl, rel_sz);
 
-    // 按页合批提交：每个 RELRO 页仅执行一次 mprotect(RW -> RO)
+    uint32_t elf_patched = 0;
     for (const auto &kv : page_batches) {
-        ctx->patched_slots += commit_page_got_patches(
-            info, ctx->vma_prots, kv.first, kv.second, ctx->page_sz);
+        elf_patched += commit_page_got_patches(
+            info, lib_name, ctx->vma_prots, kv.first, kv.second, ctx->page_sz);
+    }
+    if (elf_patched > 0) {
+        ctx->patched_slots += elf_patched;
+        if (exec_end > exec_start) {
+            blackbox_register_mem_range(
+                static_cast<uint64_t>(exec_start),
+                static_cast<uint64_t>(exec_end),
+                MemRangeKind::HOOKED_ELF,
+                lib_name,
+                static_cast<uint16_t>(elf_patched));
+        }
     }
 
     return 0;
@@ -387,6 +443,8 @@ uint32_t apply_direct_got_patches_all(
     if (!g_direct_got_mtx.try_lock()) {
         return 0;
     }
+
+    TraceSpan got_span(TraceDomain::GOT, "direct_got_patch", "app_whitelist", true);
 
     long psz = sysconf(_SC_PAGESIZE);
     if (psz <= 0) psz = 4096;
@@ -419,14 +477,23 @@ uint32_t apply_direct_got_patches_all(
         total_patched += ctx.patched_slots;
 
         if (!g_direct_got_pending.load(std::memory_order_seq_cst)) {
+            char d[64];
+            std::snprintf(d, sizeof(d), "patched_slots=%u libs=%zu",
+                          total_patched, g_direct_got_bases.size());
+            got_span.commit(d, static_cast<int64_t>(total_patched));
             g_direct_got_mtx.unlock();
             if (g_direct_got_pending.load(std::memory_order_seq_cst) && g_direct_got_mtx.try_lock()) {
+                // 极少见的边界并发复扫直接再执行一次
                 continue;
             }
             return total_patched;
         }
     }
 
+    char d[64];
+    std::snprintf(d, sizeof(d), "patched_slots=%u libs=%zu (max_passes)",
+                  total_patched, g_direct_got_bases.size());
+    got_span.commit(d, static_cast<int64_t>(total_patched));
     g_direct_got_mtx.unlock();
     return total_patched;
 }

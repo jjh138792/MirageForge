@@ -5,6 +5,7 @@
 #include "prop/bionic_prop.hpp"
 
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <dlfcn.h>
 #include <string>
@@ -12,6 +13,7 @@
 #include <sys/prctl.h>
 #include <unordered_map>
 #include <unordered_set>
+#include "core/blackbox.hpp"
 #include "core/config.hpp"
 #include "core/logger.hpp"
 #include "prop/cow_prop.hpp"
@@ -30,7 +32,21 @@ int (*orig_system_property_get)(const char *name, char *value) = nullptr;
 int (*orig_system_property_foreach)(T_ForeachCallback propfn, void *cookie) = nullptr;
 const prop_info *(*orig_system_property_find_nth)(unsigned n) = nullptr;
 
+std::atomic<bool> g_java_prop_probe_hooked{false};
+
 namespace {
+
+using PFN_sp_native_get_1    = jstring (*)(JNIEnv *env, jclass clazz, jstring keyJ);
+using PFN_sp_native_get_2    = jstring (*)(JNIEnv *env, jclass clazz, jstring keyJ, jstring defJ);
+using PFN_sp_native_get_int  = jint (*)(JNIEnv *env, jclass clazz, jstring keyJ, jint defJ);
+using PFN_sp_native_get_long = jlong (*)(JNIEnv *env, jclass clazz, jstring keyJ, jlong defJ);
+using PFN_sp_native_get_bool = jboolean (*)(JNIEnv *env, jclass clazz, jstring keyJ, jboolean defJ);
+
+PFN_sp_native_get_1    orig_sp_native_get_1    = nullptr;
+PFN_sp_native_get_2    orig_sp_native_get_2    = nullptr;
+PFN_sp_native_get_int  orig_sp_native_get_int  = nullptr;
+PFN_sp_native_get_long orig_sp_native_get_long = nullptr;
+PFN_sp_native_get_bool orig_sp_native_get_bool = nullptr;
 
 struct alignas(4) BionicPropInfoCompat {
     uint32_t serial;              // 偏移 0..3
@@ -44,12 +60,21 @@ public:
 
     void ensure_mapped() {
         if (arena_base_) return;
-        void *mem = mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE,
-                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *mem = mf_mmap(nullptr, kArenaSize, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, "hook_prop_arena");
         if (mem != MAP_FAILED) {
             arena_base_ = static_cast<uint8_t *>(mem);
             arena_offset_ = 0;
-            prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME, arena_base_, kArenaSize, "SystemProperties");
+            mf_prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+                     reinterpret_cast<unsigned long>(arena_base_),
+                     static_cast<unsigned long>(kArenaSize),
+                     reinterpret_cast<unsigned long>("SystemProperties"),
+                     "hook_prop_arena_name");
+            blackbox_register_mem_range(
+                reinterpret_cast<uint64_t>(arena_base_),
+                reinterpret_cast<uint64_t>(arena_base_ + kArenaSize),
+                MemRangeKind::COW_SYNTH,
+                "hook_prop_arena");
         }
     }
 
@@ -75,7 +100,7 @@ public:
 
     void seal_readonly() {
         if (arena_base_) {
-            mprotect(arena_base_, kArenaSize, PROT_READ);
+            mf_mprotect(arena_base_, kArenaSize, PROT_READ, "hook_prop_arena_ro");
         }
     }
 
@@ -130,6 +155,81 @@ bool is_interesting_unmapped_prop(const char *name) noexcept {
 
 bool is_hook_override_mode() noexcept {
     return g_cfg.build.any_prop_enabled() && (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK);
+}
+
+void record_java_prop_probe(JNIEnv *env, jstring keyJ, const std::string &val_str) {
+    if (!g_cfg.probe.enabled || !env || !keyJ) return;
+    ScopedHookGuard guard;
+    if (!guard || env->ExceptionCheck()) return;
+
+    const char *key_c = env->GetStringUTFChars(keyJ, nullptr);
+    if (!key_c) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return;
+    }
+    std::string key(key_c);
+    env->ReleaseStringUTFChars(keyJ, key_c);
+    if (key.empty()) return;
+
+    if (is_native_prop_patched(key.c_str())) {
+        emit_probe(active_native_prop_probe_domain(), key, val_str);
+    } else if (g_cfg.build.prop_map.find(key) != g_cfg.build.prop_map.end()) {
+        emit_probe("JAVA_PROP", key, val_str);
+    } else if (is_interesting_unmapped_prop(key.c_str())) {
+        emit_probe("PROP_UNMAPPED", key, val_str);
+    }
+}
+
+std::string jstring_to_std_safe(JNIEnv *env, jstring s) {
+    if (!env || !s || env->ExceptionCheck()) return "<empty>";
+    const char *c = env->GetStringUTFChars(s, nullptr);
+    if (!c) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return "<empty>";
+    }
+    std::string out(c);
+    env->ReleaseStringUTFChars(s, c);
+    return out.empty() ? "<empty>" : out;
+}
+
+jstring hook_sp_native_get_1(JNIEnv *env, jclass clazz, jstring keyJ) {
+    jstring ret = orig_sp_native_get_1 ? orig_sp_native_get_1(env, clazz, keyJ) : nullptr;
+    if (__builtin_expect(g_cfg.probe.enabled && env && keyJ && !env->ExceptionCheck(), 0)) {
+        record_java_prop_probe(env, keyJ, jstring_to_std_safe(env, ret));
+    }
+    return ret;
+}
+
+jstring hook_sp_native_get_2(JNIEnv *env, jclass clazz, jstring keyJ, jstring defJ) {
+    jstring ret = orig_sp_native_get_2 ? orig_sp_native_get_2(env, clazz, keyJ, defJ) : defJ;
+    if (__builtin_expect(g_cfg.probe.enabled && env && keyJ && !env->ExceptionCheck(), 0)) {
+        record_java_prop_probe(env, keyJ, jstring_to_std_safe(env, ret));
+    }
+    return ret;
+}
+
+jint hook_sp_native_get_int(JNIEnv *env, jclass clazz, jstring keyJ, jint defJ) {
+    jint ret = orig_sp_native_get_int ? orig_sp_native_get_int(env, clazz, keyJ, defJ) : defJ;
+    if (__builtin_expect(g_cfg.probe.enabled && env && keyJ && !env->ExceptionCheck(), 0)) {
+        record_java_prop_probe(env, keyJ, std::to_string(ret));
+    }
+    return ret;
+}
+
+jlong hook_sp_native_get_long(JNIEnv *env, jclass clazz, jstring keyJ, jlong defJ) {
+    jlong ret = orig_sp_native_get_long ? orig_sp_native_get_long(env, clazz, keyJ, defJ) : defJ;
+    if (__builtin_expect(g_cfg.probe.enabled && env && keyJ && !env->ExceptionCheck(), 0)) {
+        record_java_prop_probe(env, keyJ, std::to_string(static_cast<long long>(ret)));
+    }
+    return ret;
+}
+
+jboolean hook_sp_native_get_bool(JNIEnv *env, jclass clazz, jstring keyJ, jboolean defJ) {
+    jboolean ret = orig_sp_native_get_bool ? orig_sp_native_get_bool(env, clazz, keyJ, defJ) : defJ;
+    if (__builtin_expect(g_cfg.probe.enabled && env && keyJ && !env->ExceptionCheck(), 0)) {
+        record_java_prop_probe(env, keyJ, ret ? "true" : "false");
+    }
+    return ret;
 }
 
 struct ReadCbCtx {
@@ -213,11 +313,18 @@ void init_bionic_prop_symbols() {
     orig_system_property_find_nth = reinterpret_cast<decltype(orig_system_property_find_nth)>(dlsym(RTLD_DEFAULT, "__system_property_find_nth"));
 }
 
-bool needs_prop_plt_hooks() noexcept {
-    if (g_cfg.probe.enabled) return true;
+bool needs_prop_override_plt_hooks() noexcept {
     return g_cfg.build.any_prop_enabled() &&
            (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK) &&
            !g_cfg.build.prop_map.empty();
+}
+
+bool needs_native_prop_probe_plt_hooks() noexcept {
+    return g_cfg.probe.enabled;
+}
+
+bool needs_prop_plt_hooks() noexcept {
+    return needs_prop_override_plt_hooks() || needs_native_prop_probe_plt_hooks();
 }
 
 void prepare_bionic_prop_map_defaults() {
@@ -263,6 +370,7 @@ void freeze_bionic_prop_arena() {
     if (!orig_system_property_find) {
         init_bionic_prop_symbols();
     }
+    uint32_t inserted = 0;
     for (const auto &kv : g_cfg.build.prop_map) {
         if (is_native_prop_patched(kv.first.c_str())) continue;
         // 只修不插（patch-only）键：宿主不存在时绝不注入合成属性区，避免 find/foreach 暴露幽灵分区键
@@ -272,8 +380,62 @@ void freeze_bionic_prop_arena() {
             }
         }
         g_prop_arena.insert_before_freeze(kv.first, kv.second);
+        ++inserted;
     }
     g_prop_arena.seal_readonly();
+    char d[64];
+    std::snprintf(d, sizeof(d), "hook_arena_entries=%u", inserted);
+    blackbox_write_record(
+        TraceLevel::INFO, TraceDomain::PROP, TraceKind::EVENT,
+        "freeze_prop_arena", "SystemProperties", d, 0, inserted);
+}
+
+bool install_java_prop_probe(zygisk::Api *api, JNIEnv *env) {
+    if (!api || !env || !g_cfg.probe.enabled) return false;
+    if (g_java_prop_probe_hooked.load(std::memory_order_acquire)) return true;
+
+    TraceSpan span(TraceDomain::PROBE, "install_java_prop_probe", "android.os.SystemProperties", true);
+    uint32_t hooked_cnt = 0;
+
+    auto hook_one = [&](const char *name, const char *sig, void *fn, void **orig_out) {
+        JNINativeMethod m = {name, sig, fn};
+        api->hookJniNativeMethods(env, "android/os/SystemProperties", &m, 1);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return;
+        }
+        if (m.fnPtr != nullptr && m.fnPtr != fn) {
+            *orig_out = m.fnPtr;
+            ++hooked_cnt;
+        }
+    };
+
+    hook_one("native_get", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
+             reinterpret_cast<void *>(&hook_sp_native_get_2),
+             reinterpret_cast<void **>(&orig_sp_native_get_2));
+    hook_one("native_get", "(Ljava/lang/String;)Ljava/lang/String;",
+             reinterpret_cast<void *>(&hook_sp_native_get_1),
+             reinterpret_cast<void **>(&orig_sp_native_get_1));
+    hook_one("native_get_int", "(Ljava/lang/String;I)I",
+             reinterpret_cast<void *>(&hook_sp_native_get_int),
+             reinterpret_cast<void **>(&orig_sp_native_get_int));
+    hook_one("native_get_long", "(Ljava/lang/String;J)J",
+             reinterpret_cast<void *>(&hook_sp_native_get_long),
+             reinterpret_cast<void **>(&orig_sp_native_get_long));
+    hook_one("native_get_boolean", "(Ljava/lang/String;Z)Z",
+             reinterpret_cast<void *>(&hook_sp_native_get_bool),
+             reinterpret_cast<void **>(&orig_sp_native_get_bool));
+
+    if (hooked_cnt > 0) {
+        g_java_prop_probe_hooked.store(true, std::memory_order_release);
+        char d[64];
+        std::snprintf(d, sizeof(d), "zero_got_jni_methods=%u", hooked_cnt);
+        span.commit(d, hooked_cnt);
+        return true;
+    }
+
+    span.fail(0, "no_systemproperties_native_methods_hooked");
+    return false;
 }
 
 const prop_info *hook_system_property_find(const char *name) {

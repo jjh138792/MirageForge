@@ -4,8 +4,11 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <jni.h>
 #include <sys/system_properties.h>
+#include "zygisk.hpp"
 
 namespace mirage {
 
@@ -19,10 +22,17 @@ extern int (*orig_system_property_get)(const char *name, char *value);
 extern int (*orig_system_property_foreach)(T_ForeachCallback propfn, void *cookie);
 extern const prop_info *(*orig_system_property_find_nth)(unsigned n);
 
+extern std::atomic<bool> g_java_prop_probe_hooked;
+
 void init_bionic_prop_symbols();
+bool needs_prop_override_plt_hooks() noexcept;
+bool needs_native_prop_probe_plt_hooks() noexcept;
 bool needs_prop_plt_hooks() noexcept;
 void prepare_bionic_prop_map_defaults();
 void freeze_bionic_prop_arena();
+
+// Java 层零 GOT 属性探针（通过标准 JNI RegisterNatives 接管 android.os.SystemProperties.native_get*）
+bool install_java_prop_probe(zygisk::Api *api, JNIEnv *env);
 
 const prop_info *hook_system_property_find(const char *name);
 void hook_system_property_read_callback(const prop_info *pi, T_PropCallback callback, void *cookie);

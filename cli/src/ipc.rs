@@ -2,7 +2,9 @@
 // Copyright (c) 2025-2026 jjh138792
 // MirageForge: https://github.com/jjh138792/MirageForge
 
-use crate::models::{DaemonPingInfo, RpcRequest, RpcResponse, IPC_SOCK_PATH};
+use crate::models::{
+    DaemonPingInfo, DaemonSettings, LiblogEntry, RpcRequest, RpcResponse, IPC_SOCK_PATH,
+};
 use std::io::{self, Read, Write};
 use std::os::raw::{c_int, c_void};
 use std::os::unix::io::AsRawFd;
@@ -119,4 +121,44 @@ pub fn clear_daemon_runtime_status() -> bool {
     call_daemon("status.clear", serde_json::json!({}), 150)
         .map(|r| r.ok)
         .unwrap_or(false)
+}
+
+pub fn get_daemon_settings() -> Option<DaemonSettings> {
+    let resp = call_daemon("daemon.get_settings", serde_json::json!({}), 120)?;
+    if !resp.ok {
+        return None;
+    }
+    serde_json::from_value::<DaemonSettings>(resp.data?).ok()
+}
+
+pub fn set_daemon_dmesg_mirror(enabled: bool) -> Option<DaemonSettings> {
+    let resp = call_daemon(
+        "daemon.set_settings",
+        serde_json::json!({ "dmesgMirror": enabled }),
+        150,
+    )?;
+    if !resp.ok {
+        return None;
+    }
+    serde_json::from_value::<DaemonSettings>(resp.data?).ok()
+}
+
+pub fn query_daemon_liblog(
+    after_seq: u64,
+    pid: Option<i32>,
+    limit: usize,
+) -> Option<Vec<LiblogEntry>> {
+    let resp = call_daemon(
+        "liblog.query",
+        serde_json::json!({
+            "afterSeq": after_seq,
+            "pid": pid.unwrap_or(0),
+            "limit": limit,
+        }),
+        200,
+    )?;
+    if !resp.ok {
+        return None;
+    }
+    serde_json::from_value::<Vec<LiblogEntry>>(resp.data?).ok()
 }

@@ -437,6 +437,26 @@ bool uds_fetch_app_config(
     return true;
 }
 
+bool uds_register_session(
+    const std::string &sid,
+    int32_t pid,
+    int32_t uid,
+    const std::string &pkg,
+    const std::string &proc) {
+    if (sid.empty() || pkg.empty() || pid <= 1) return false;
+    std::ostringstream ss;
+    ss << "{\"v\":1,\"id\":5,\"op\":\"session.register\",\"params\":{"
+       << "\"sid\":\"" << json_escape_str(sid) << "\""
+       << ",\"pid\":" << pid
+       << ",\"uid\":" << uid
+       << ",\"pkg\":\"" << json_escape_str(pkg) << "\""
+       << ",\"proc\":\"" << json_escape_str(proc) << "\""
+       << "}}";
+
+    std::string resp;
+    return uds_rpc_exchange(ss.str(), &resp, /*timeout_ms=*/25) && parse_rpc_ok_flag(resp);
+}
+
 bool uds_report_runtime_status(const std::string &pkg, const RuntimeStatusRecord &r) {
     std::ostringstream ss;
     ss << "{\"v\":1,\"id\":2,\"op\":\"status.report\",\"params\":{\"pkg\":\""

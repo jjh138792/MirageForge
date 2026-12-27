@@ -4,6 +4,7 @@
 
 mod alchemy;
 mod audit;
+mod autopsy;
 mod backup;
 mod compiler;
 mod daemon;
@@ -11,6 +12,7 @@ mod db;
 mod device_info;
 mod fs_atomic;
 mod ipc;
+mod liblog_reader;
 mod models;
 mod probe;
 mod store;
@@ -19,6 +21,7 @@ mod watcher;
 use alchemy::parse_build_prop;
 use device_info::{clone_host_as_template, collect_host_device_info};
 use fs_atomic::{is_safe_token, read_file_str, write_file_atomic};
+use liblog_reader::{log_id_name, priority_char};
 use models::*;
 use probe::{CapturePropInput, ProbeDoctor};
 use std::collections::{BTreeMap, HashSet};
@@ -47,7 +50,7 @@ fn get_opt<'a>(args: &'a [String], opt: &str, def: &'a str) -> &'a str {
 }
 
 fn parse_bool_val(s: &str) -> bool {
-    s == "1" || s.eq_ignore_ascii_case("true")
+    s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
 }
 
 fn read_stdin_all() -> String {
@@ -173,10 +176,7 @@ fn run_follow_logs(pkg: &str, sid: &str, initial_tail: usize, json_mode: bool) {
 
 fn print_audit_pretty(report: &audit::AuditReport) {
     println!("==========================================");
-    println!(
-        "  红队内核体检: {} [{}]",
-        report.pkg, report.overall
-    );
+    println!("  内核环境核验: {} [{}]", report.pkg, report.overall);
     println!("==========================================");
     println!(
         "- 配置态: {} | Prop:{} | VFS:{} | CPU:{} | GPU:{} | Scope:{} | Probe:{}",
@@ -193,7 +193,7 @@ fn print_audit_pretty(report: &audit::AuditReport) {
         report.probe as u8
     );
     println!(
-        "- 宿主机: PID1泄漏={} | .st_ns残留={}",
+        "- 宿主机: PID1泄漏={} | 暂存目录残留={}",
         report.host_leaked_mounts, report.stage_dir_residue
     );
     for c in &report.checks {
@@ -232,7 +232,7 @@ fn main() {
 
     if args.len() < 2 {
         println!(
-            "蜃楼工坊 · MirageForge Rust CLI Engine v{} (code {}) [from module.prop]",
+            "MirageForge Rust CLI Engine v{} (code {}) [from module.prop]",
             meta.version, meta.version_code
         );
         return;
@@ -251,38 +251,114 @@ fn main() {
                 if let Some(info) = ipc::ping_daemon() {
                     if json_mode {
                         println!(
-                            "{{\"ok\":true,\"running\":true,\"ipcReady\":true,\"pid\":{},\"uptimeSec\":{},\"version\":\"{}\",\"cachedApps\":{},\"runtimeStatuses\":{},\"bufferedLogs\":{},\"watcherActive\":{}}}",
+                            "{{\"ok\":true,\"running\":true,\"ipcReady\":true,\"pid\":{},\"uptimeSec\":{},\"version\":\"{}\",\"cachedApps\":{},\"runtimeStatuses\":{},\"bufferedLogs\":{},\"watcherActive\":{},\"dmesgMirror\":{},\"liblogActive\":{},\"trackedPids\":{}}}",
                             info.pid,
                             info.uptime_sec,
                             info.version,
                             info.cached_apps,
                             info.runtime_statuses,
                             info.buffered_logs,
-                            info.watcher_active
+                            info.watcher_active,
+                            info.dmesg_mirror,
+                            info.liblog_active,
+                            info.tracked_pids
                         );
                     } else {
                         println!(
-                            "[MirageForge Daemon] 运行中 PID={} | Uptime={}s | 缓存应用={} | 内存日志={} | 监听={}",
+                            "[MirageForge Daemon] 运行中 PID={} | Uptime={}s | 缓存应用={} | 内存日志={} | 监听={} | liblog={} | 尸检跟踪={} | dmesg镜像={}",
                             info.pid,
                             info.uptime_sec,
                             info.cached_apps,
                             info.buffered_logs,
-                            if info.watcher_active { "开启" } else { "关闭" }
+                            if info.watcher_active { "开启" } else { "关闭" },
+                            if info.liblog_active { "直读中" } else { "未就绪" },
+                            info.tracked_pids,
+                            if info.dmesg_mirror { "开启" } else { "关闭" }
                         );
                     }
                 } else {
                     let fallback_pid = daemon::get_running_daemon_pid().unwrap_or(0);
+                    let settings = daemon::load_daemon_settings();
                     if json_mode {
                         println!(
-                            "{{\"ok\":true,\"running\":{},\"ipcReady\":false,\"pid\":{}}}",
+                            "{{\"ok\":true,\"running\":{},\"ipcReady\":false,\"pid\":{},\"dmesgMirror\":{},\"liblogActive\":false,\"trackedPids\":0}}",
                             fallback_pid > 0,
-                            fallback_pid
+                            fallback_pid,
+                            settings.dmesg_mirror
                         );
                     } else {
-                        println!("[MirageForge Daemon] 未就绪 (PID={})", fallback_pid);
+                        println!(
+                            "[MirageForge Daemon] 未就绪 (PID={} | dmesg镜像={})",
+                            fallback_pid,
+                            if settings.dmesg_mirror { "开启" } else { "关闭" }
+                        );
                     }
                     if sub == "ping" {
                         process::exit(1);
+                    }
+                }
+            }
+            "dmesg" => {
+                let action = args
+                    .get(3)
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.starts_with("--"))
+                    .unwrap_or("status");
+                let settings = match action {
+                    "on" | "1" | "true" | "off" | "0" | "false" => {
+                        let enable = parse_bool_val(action);
+                        if let Some(updated) = ipc::set_daemon_dmesg_mirror(enable) {
+                            updated
+                        } else {
+                            let next = DaemonSettings {
+                                dmesg_mirror: enable,
+                            };
+                            let _ = daemon::save_daemon_settings(&next);
+                            next
+                        }
+                    }
+                    _ => ipc::get_daemon_settings().unwrap_or_else(daemon::load_daemon_settings),
+                };
+                if json_mode {
+                    println!(
+                        "{{\"ok\":true,\"dmesgMirror\":{}}}",
+                        settings.dmesg_mirror
+                    );
+                } else {
+                    println!(
+                        "dmesgMirror={}",
+                        if settings.dmesg_mirror { "on" } else { "off" }
+                    );
+                }
+            }
+            "liblog" => {
+                let after_seq = get_opt(&args, "--after", "0").parse::<u64>().unwrap_or(0);
+                let pid_opt = find_opt(&args, "--pid")
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .filter(|&p| p > 0);
+                let limit = get_opt(&args, "--limit", "120")
+                    .parse::<usize>()
+                    .unwrap_or(120)
+                    .clamp(1, 500);
+                let entries = ipc::query_daemon_liblog(after_seq, pid_opt, limit).unwrap_or_default();
+                if json_mode {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&entries).unwrap_or_else(|_| "[]".into())
+                    );
+                } else if entries.is_empty() {
+                    println!("  (暂无 liblog 捕获记录)");
+                } else {
+                    for e in &entries {
+                        println!(
+                            "#{} {} {}/{} pid={}: {}",
+                            e.seq,
+                            log_id_name(e.lid),
+                            priority_char(e.priority),
+                            e.tag,
+                            e.pid,
+                            e.message
+                        );
                     }
                 }
             }
@@ -313,7 +389,7 @@ fn main() {
                         serde_json::to_string(&events).unwrap_or_else(|_| "[]".into())
                     );
                 } else if events.is_empty() {
-                    println!("  (暂无飞行记录仪日志)");
+                    println!("  (暂无运行日志)");
                 } else {
                     for ev in &events {
                         print_flight_event_pretty(ev);
@@ -321,6 +397,7 @@ fn main() {
                 }
             }
             "clear-logs" => {
+                ProbeDoctor::clear_sessions();
                 if !ipc::call_daemon("log.clear", serde_json::json!({}), 200)
                     .map(|r| r.ok)
                     .unwrap_or(false)
@@ -351,11 +428,17 @@ fn main() {
             )
             .and_then(|r| if r.ok { r.data } else { None })
             {
-                println!("{}", serde_json::to_string(&data).unwrap_or_else(|_| "{}".into()));
+                println!(
+                    "{}",
+                    serde_json::to_string(&data).unwrap_or_else(|_| "{}".into())
+                );
                 return;
             }
             let report = audit::audit_package(pkg);
-            println!("{}", serde_json::to_string(&report).unwrap_or_else(|_| "{}".into()));
+            println!(
+                "{}",
+                serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+            );
         } else {
             let report = audit::audit_package(pkg);
             print_audit_pretty(&report);
@@ -400,12 +483,18 @@ fn main() {
     if cmd == "device-info" {
         let info = collect_host_device_info();
         if json_mode {
-            println!("{}", serde_json::to_string(&info).unwrap_or_else(|_| "{}".into()));
+            println!(
+                "{}",
+                serde_json::to_string(&info).unwrap_or_else(|_| "{}".into())
+            );
         } else {
             println!("Device  : {} {} ({})", info.brand, info.model, info.device);
             println!("Android : {} (SDK {})", info.android_release, info.sdk_int);
             println!("Kernel  : {} ({})", info.kernel_release, info.arch);
-            println!("CPU     : {} ({} cores | {})", info.cpu_hardware, info.cpu_cores, info.cpu_clusters);
+            println!(
+                "CPU     : {} ({} cores | {})",
+                info.cpu_hardware, info.cpu_cores, info.cpu_clusters
+            );
             println!("GPU     : {}", info.gpu_renderer);
             println!("RAM     : {} GB", info.ram_gb);
             println!("Root    : {} {}", info.root_manager, info.root_version);
@@ -444,6 +533,11 @@ fn main() {
                 .or_else(daemon::get_running_daemon_pid);
             let ipc_ready = ping.is_some();
             let buffered_logs = ping.as_ref().map(|p| p.buffered_logs).unwrap_or(0);
+            let dmesg_mirror = ping
+                .as_ref()
+                .map(|p| p.dmesg_mirror)
+                .unwrap_or_else(|| daemon::load_daemon_settings().dmesg_mirror);
+            let liblog_active = ping.as_ref().map(|p| p.liblog_active).unwrap_or(false);
             let runtime_map = StoreEngine::load_runtime_status();
             let (db_ver, db_size) = db::db_schema_and_size();
             let installed_pkgs = collect_all_installed_packages();
@@ -458,7 +552,7 @@ fn main() {
             };
             if json_mode {
                 println!(
-                    "{{\"ok\":true,\"version\":\"{}\",\"versionCode\":{},\"activeApps\":{},\"uninstalledApps\":{},\"templateCount\":{},\"autoSpoofEnabled\":{},\"watcherRunning\":{},\"watcherPid\":{},\"daemonRunning\":{},\"daemonPid\":{},\"ipcReady\":{},\"bufferedLogs\":{},\"runtimeStatusCount\":{},\"dbSchemaVersion\":{},\"dbSizeBytes\":{}}}",
+                    "{{\"ok\":true,\"version\":\"{}\",\"versionCode\":{},\"activeApps\":{},\"uninstalledApps\":{},\"templateCount\":{},\"autoSpoofEnabled\":{},\"watcherRunning\":{},\"watcherPid\":{},\"daemonRunning\":{},\"daemonPid\":{},\"ipcReady\":{},\"bufferedLogs\":{},\"dmesgMirror\":{},\"liblogActive\":{},\"runtimeStatusCount\":{},\"dbSchemaVersion\":{},\"dbSizeBytes\":{}}}",
                     store.meta.version,
                     store.meta.version_code,
                     store.routes.len(),
@@ -471,20 +565,22 @@ fn main() {
                     daemon_pid.unwrap_or(0),
                     ipc_ready,
                     buffered_logs,
+                    dmesg_mirror,
+                    liblog_active,
                     runtime_map.len(),
                     db_ver,
                     db_size
                 );
             } else {
                 println!("==========================================");
-                println!("  蜃楼工坊 · MirageForge v{} (Rust Core)", store.meta.version);
+                println!("  MirageForge v{} (Rust Core)", store.meta.version);
                 println!("==========================================");
                 println!(
                     "- SQLite 存储引擎: mirage.db (schema v{}, {} KB)",
                     db_ver,
                     (db_size + 1023) / 1024
                 );
-                println!("- 已储备全息模板数: {} 套", store.templates.len());
+                println!("- 已储备设备模板数: {} 套", store.templates.len());
                 if uninstalled_apps > 0 {
                     println!(
                         "- 当前生效分流应用: {} 款（含 {} 款已配置未安装）",
@@ -495,12 +591,14 @@ fn main() {
                     println!("- 当前生效分流应用: {} 款", store.routes.len());
                 }
                 println!(
-                    "- 统一守护中枢: {} (UDS IPC: {} | 内存日志: {} 条)",
+                    "- 守护进程: {} (UDS IPC: {} | 内存日志: {} 条 | liblog: {} | dmesg镜像: {})",
                     daemon_pid
                         .map(|p| format!("运行中 PID {}", p))
                         .unwrap_or_else(|| "未运行".into()),
                     if ipc_ready { "就绪" } else { "文件回退" },
-                    buffered_logs
+                    buffered_logs,
+                    if liblog_active { "运行中" } else { "关闭" },
+                    if dmesg_mirror { "开启" } else { "关闭" }
                 );
                 println!(
                     "- 新应用自动托管: {}",
@@ -591,7 +689,10 @@ fn main() {
                         read_file_str(src)
                     };
                     let rep = backup::import_backup_from_json(&mut store, &raw, replace_mode);
-                    println!("{}", serde_json::to_string(&rep).unwrap_or_else(|_| "{\"ok\":false}".into()));
+                    println!(
+                        "{}",
+                        serde_json::to_string(&rep).unwrap_or_else(|_| "{\"ok\":false}".into())
+                    );
                     if !rep.ok {
                         process::exit(1);
                     }
@@ -616,7 +717,10 @@ fn main() {
                         })
                         .unwrap_or_else(StoreEngine::load_runtime_status);
                     if json_mode {
-                        println!("{}", serde_json::to_string(&map).unwrap_or_else(|_| "{}".into()));
+                        println!(
+                            "{}",
+                            serde_json::to_string(&map).unwrap_or_else(|_| "{}".into())
+                        );
                     } else if map.is_empty() {
                         println!("  (暂无已记录的应用运行态状态)");
                     } else {
@@ -645,7 +749,8 @@ fn main() {
                 "get" => {
                     println!(
                         "{}",
-                        serde_json::to_string_pretty(&store.auto_spoof).unwrap_or_else(|_| "{}".into())
+                        serde_json::to_string_pretty(&store.auto_spoof)
+                            .unwrap_or_else(|_| "{}".into())
                     );
                 }
                 "status" => {
@@ -690,7 +795,11 @@ fn main() {
         }
         "clone-device" => {
             let custom_id = get_opt(&args, "--id", "");
-            let cid_opt = if custom_id.is_empty() { None } else { Some(custom_id) };
+            let cid_opt = if custom_id.is_empty() {
+                None
+            } else {
+                Some(custom_id)
+            };
             if let Some(tpl) = clone_host_as_template(cid_opt) {
                 if has_flag(&args, "--save") {
                     store.upsert_template(tpl.clone());
@@ -768,7 +877,10 @@ fn main() {
                     }
                 }
                 "delete" => {
-                    let ok = args.get(3).map(|id| store.delete_template(id)).unwrap_or(false);
+                    let ok = args
+                        .get(3)
+                        .map(|id| store.delete_template(id))
+                        .unwrap_or(false);
                     println!("{{\"ok\":{}}}", ok);
                     if !ok {
                         process::exit(1);
@@ -788,7 +900,11 @@ fn main() {
                 read_file_str(src)
             };
             let custom_id = get_opt(&args, "--id", "");
-            let cid_opt = if custom_id.is_empty() { None } else { Some(custom_id) };
+            let cid_opt = if custom_id.is_empty() {
+                None
+            } else {
+                Some(custom_id)
+            };
 
             if let Some(parsed) = parse_build_prop(&raw, cid_opt) {
                 if has_flag(&args, "--save") {
@@ -810,7 +926,6 @@ fn main() {
                     .or_else(|| find_opt(&args, "--seccomp"))
                     .map(parse_bool_val);
 
-                // 极简安全默认：仅开启 build，其余高风险硬件域（CPU/GPU/内存）默认关闭
                 let build = find_opt(&args, "--build").map(parse_bool_val).unwrap_or(true);
                 let gl = find_opt(&args, "--gl").map(parse_bool_val).unwrap_or(false);
                 let cpu = find_opt(&args, "--cpu")
@@ -922,7 +1037,10 @@ fn main() {
         }
         "probe" => {
             let sub = args.get(2).map(|s| s.as_str()).unwrap_or("list");
-            let limit = get_opt(&args, "--limit", "150").parse::<usize>().unwrap_or(150).max(1);
+            let limit = get_opt(&args, "--limit", "150")
+                .parse::<usize>()
+                .unwrap_or(150)
+                .max(1);
             match sub {
                 "sessions" => {
                     let filter_q = get_opt(&args, "--pkg", get_opt(&args, "--q", ""));
@@ -937,17 +1055,21 @@ fn main() {
                             serde_json::to_string(&sessions).unwrap_or_else(|_| "[]".into())
                         );
                     } else if sessions.is_empty() {
-                        println!("  (暂无飞行记录仪冷启动会话)");
+                        println!("  (暂无冷启动诊断会话)");
                     } else {
                         for s in sessions {
                             println!(
-                                "=== {} [{}] PID={} (+{}ms | 零驻留:{} | 噪音折叠:{}) ===",
+                                "=== {} [{}] PID={} (+{}ms | 零驻留:{} | 尸检:{}) ===",
                                 s.pkg,
                                 s.sid,
                                 s.pid,
                                 s.total_ms,
                                 if s.zero_residence { "是" } else { "否" },
-                                s.noise_count
+                                if s.autopsy_verdict.is_empty() {
+                                    "-"
+                                } else {
+                                    &s.autopsy_verdict
+                                }
                             );
                             for st in &s.stages {
                                 println!(
@@ -960,9 +1082,59 @@ fn main() {
                                 );
                             }
                             if !s.blockers.is_empty() {
-                                println!("  阻断项: {}", s.blockers.join(", "));
+                                println!("  常驻原因: {}", s.blockers.join(", "));
                             }
                         }
+                    }
+                }
+                "blackbox-list" => {
+                    let bb_limit = get_opt(&args, "--limit", "30")
+                        .parse::<usize>()
+                        .unwrap_or(30)
+                        .clamp(1, 60);
+                    let list = ProbeDoctor::list_blackbox_sessions(bb_limit);
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())
+                        );
+                    } else if list.is_empty() {
+                        println!("  (暂无黑匣子会话记录)");
+                    } else {
+                        for item in &list {
+                            println!(
+                                "#{} {} (PID:{}) alert={}B trace={}B verdict={}",
+                                item.sid,
+                                item.pkg,
+                                item.pid,
+                                item.alert_bytes,
+                                item.trace_bytes,
+                                if item.autopsy_verdict.is_empty() {
+                                    "-"
+                                } else {
+                                    &item.autopsy_verdict
+                                }
+                            );
+                        }
+                    }
+                }
+                "session-log" if args.len() >= 4 => {
+                    let sid = args[3].as_str();
+                    let kind = get_opt(&args, "--kind", "trace");
+                    let tail_lines = get_opt(&args, "--tail", "400")
+                        .parse::<usize>()
+                        .unwrap_or(400)
+                        .clamp(50, 2000);
+                    let payload = ProbeDoctor::read_session_log(sid, kind, tail_lines);
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into())
+                        );
+                    } else if payload.exists {
+                        print!("{}", payload.content);
+                    } else {
+                        println!("(not found: {} {})", sid, kind);
                     }
                 }
                 "list" => {
@@ -970,7 +1142,10 @@ fn main() {
                     let unmapped = has_flag(&args, "--unmapped");
                     let events = ProbeDoctor::query_probe_logs(filter_pkg, unmapped, limit);
                     if json_mode {
-                        println!("{}", serde_json::to_string(&events).unwrap_or_else(|_| "[]".into()));
+                        println!(
+                            "{}",
+                            serde_json::to_string(&events).unwrap_or_else(|_| "[]".into())
+                        );
                     } else {
                         for e in events {
                             print!("[{}] {} : {} => {}", e.domain, e.pkg, e.key, e.value);
@@ -984,7 +1159,10 @@ fn main() {
                 "crashes" => {
                     let crashes = ProbeDoctor::query_crash_logs(limit);
                     if json_mode {
-                        println!("{}", serde_json::to_string(&crashes).unwrap_or_else(|_| "[]".into()));
+                        println!(
+                            "{}",
+                            serde_json::to_string(&crashes).unwrap_or_else(|_| "[]".into())
+                        );
                     } else {
                         for c in crashes {
                             println!(
@@ -997,7 +1175,10 @@ fn main() {
                 "telemetry" => {
                     let tele = ProbeDoctor::query_telemetry(limit);
                     if json_mode {
-                        println!("{}", serde_json::to_string(&tele).unwrap_or_else(|_| "[]".into()));
+                        println!(
+                            "{}",
+                            serde_json::to_string(&tele).unwrap_or_else(|_| "[]".into())
+                        );
                     } else {
                         for t in tele {
                             println!(
@@ -1018,7 +1199,8 @@ fn main() {
                     let raw = read_stdin_all();
                     match serde_json::from_str::<Vec<CapturePropInput>>(&raw) {
                         Ok(items) => {
-                            let cnt = ProbeDoctor::capture_properties_batch(&mut store, &args[3], &items);
+                            let cnt =
+                                ProbeDoctor::capture_properties_batch(&mut store, &args[3], &items);
                             println!("{{\"ok\":{},\"captured\":{}}}", cnt > 0, cnt);
                             if cnt == 0 {
                                 process::exit(1);

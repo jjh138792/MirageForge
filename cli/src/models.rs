@@ -8,6 +8,7 @@ use std::fs;
 
 pub const MODULE_PROP_PATH: &str = "/data/adb/modules/mirage_forge/module.prop";
 pub const DATA_ROOT_DIR: &str = "/data/adb/mirage_forge";
+pub const SESSIONS_DIR: &str = "/data/adb/mirage_forge/sessions";
 pub const MIRAGE_DB: &str = "/data/adb/mirage_forge/mirage.db";
 pub const TPL_DIR: &str = "/data/adb/mirage_forge/templates";
 pub const APPS_DIR: &str = "/data/adb/mirage_forge/apps";
@@ -15,6 +16,7 @@ pub const APPS_SYNC_STAMP: &str = "/data/adb/mirage_forge/apps/.sync_stamp";
 pub const ROUTES_DB: &str = "/data/adb/mirage_forge/routes.db";
 pub const CONFIG_JSON: &str = "/data/adb/mirage_forge/config.json";
 pub const AUTO_SPOOF_JSON: &str = "/data/adb/mirage_forge/auto_spoof.json";
+pub const DAEMON_SETTINGS_FILE: &str = "/data/adb/mirage_forge/daemon_settings.json";
 pub const KNOWN_PKGS_DB: &str = "/data/adb/mirage_forge/known_pkgs.db";
 pub const WATCHER_PID_FILE: &str = "/data/adb/mirage_forge/watch_installs.pid";
 pub const DAEMON_PID_FILE: &str = "/data/adb/mirage_forge/daemon.pid";
@@ -185,9 +187,6 @@ fn default_cpu_mode_minimal() -> String { "minimal".into() }
 fn default_process_scope_smart() -> String { "smart".into() }
 fn default_one_u32() -> u32 { 1 }
 
-// ============================================================================
-// 设备硬件模板：所有结构化字段默认为空 / 0，绝不静默脑补任何默认假值
-// ============================================================================
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeviceTemplate {
     #[serde(default)]
@@ -239,7 +238,6 @@ pub struct DeviceTemplate {
     #[serde(rename = "FINGERPRINT", default)]
     pub fingerprint: String,
 
-    // OpenGL ES 独立渲染层参数
     #[serde(rename = "GL_VENDOR", default)]
     pub gl_vendor: String,
     #[serde(rename = "GL_RENDERER", default)]
@@ -247,7 +245,6 @@ pub struct DeviceTemplate {
     #[serde(rename = "GL_VERSION", default)]
     pub gl_version: String,
 
-    // Vulkan 独立渲染层参数（绝不从 GLES 借值）
     #[serde(rename = "VK_DEVICE_NAME", default)]
     pub vk_device_name: String,
     #[serde(rename = "VK_VENDOR_ID", default)]
@@ -263,7 +260,6 @@ pub struct DeviceTemplate {
     #[serde(rename = "VK_DRIVER_INFO", default)]
     pub vk_driver_info: String,
 
-    // OpenCL 独立计算层参数（全部可选，留空 / 0 即透传宿主机原值且不挂钩）
     #[serde(rename = "OCL_DEVICE_NAME", default)]
     pub ocl_device_name: String,
     #[serde(rename = "OCL_VENDOR", default)]
@@ -307,7 +303,6 @@ pub struct DeviceTemplate {
     #[serde(rename = "KERNEL_VERSION", default)]
     pub kernel_version: String,
 
-    // 自定义属性池：编译时 100% 原样保留用户写入的所有 key=value（含 =0）
     #[serde(rename = "CUSTOM_PROPS", default)]
     pub custom_props: String,
 }
@@ -398,13 +393,11 @@ pub struct AppRoute {
     pub build: bool,
     #[serde(rename = "propMode")]
     pub prop_mode: String,
-    /// 兼容衍生位：any_prop_domain && prop_mode == "cow"
     #[serde(rename = "cowProp")]
     pub cow_prop: bool,
     pub gl: bool,
     #[serde(rename = "gpuMode")]
     pub gpu_mode: String,
-    /// 兼容衍生位：any_file_domain && vfs_mode != "off"
     pub vfs: bool,
     #[serde(rename = "vfsMode")]
     pub vfs_mode: String,
@@ -412,7 +405,6 @@ pub struct AppRoute {
     #[serde(rename = "cpuMode")]
     pub cpu_mode: String,
     pub mem: bool,
-    /// 兼容衍生位：与 vfs 等价
     #[serde(rename = "vfsNodes")]
     pub vfs_nodes: bool,
     pub probe: bool,
@@ -422,7 +414,6 @@ pub struct AppRoute {
     pub hdr_spoof: bool,
     #[serde(rename = "refreshRate")]
     pub refresh_rate: i32,
-    /// 兼容衍生位：vfs && vfs_mode == "mount_ns"
     #[serde(rename = "mountNs")]
     pub mount_ns: bool,
     #[serde(rename = "processScope")]
@@ -696,7 +687,6 @@ impl From<AutoSpoofConfigDe> for AutoSpoofConfig {
 
 impl Default for AutoSpoofConfig {
     fn default() -> Self {
-        // 极简安全默认：仅开启「系统属性与 Build」+ 纯 COW；高风险域（CPU/GPU/内存）默认关闭
         Self {
             enabled: false,
             tpl_id: String::new(),
@@ -780,6 +770,12 @@ impl AutoSpoofConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DaemonSettings {
+    #[serde(rename = "dmesgMirror", default)]
+    pub dmesg_mirror: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RuntimeStatusEntry {
     #[serde(default)]
     pub timestamp: i64,
@@ -806,7 +802,7 @@ pub struct RuntimeStatusEntry {
 }
 
 // ============================================================================
-// 私有 UDS JSON-RPC 协议与飞行记录仪基础数据模型
+// 私有 UDS JSON-RPC 协议、飞行记录仪、liblog 直读与尸检模型
 // ============================================================================
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
@@ -866,6 +862,12 @@ pub struct DaemonPingInfo {
     pub buffered_logs: usize,
     #[serde(rename = "watcherActive")]
     pub watcher_active: bool,
+    #[serde(rename = "dmesgMirror", default)]
+    pub dmesg_mirror: bool,
+    #[serde(rename = "liblogActive", default)]
+    pub liblog_active: bool,
+    #[serde(rename = "trackedPids", default)]
+    pub tracked_pids: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -902,6 +904,22 @@ pub struct FlightLogEvent {
     pub stack: String,
     #[serde(default = "default_one_u32")]
     pub count: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LiblogEntry {
+    pub seq: u64,
+    #[serde(rename = "tsSec")]
+    pub ts_sec: u32,
+    #[serde(rename = "tsNsec")]
+    pub ts_nsec: u32,
+    pub pid: i32,
+    pub tid: u32,
+    pub uid: u32,
+    pub lid: u8,
+    pub priority: u8,
+    pub tag: String,
+    pub message: String,
 }
 
 // ============================================================================

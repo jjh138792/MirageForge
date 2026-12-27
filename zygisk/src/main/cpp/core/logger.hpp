@@ -24,8 +24,8 @@ uint32_t flight_elapsed_ms() noexcept;
 std::string sanitize_flight_field(const std::string &in);
 std::string capture_caller_chain(size_t skip_frames = 2, size_t max_frames = 4);
 
-void write_direct_log_raw(int prio, const char *buf, size_t len, bool mirror_logcat = true) noexcept;
-void write_direct_log_line(int prio, const std::string &line);
+void write_direct_log_raw(int prio, const char *buf, size_t len, bool mirror_logcat = false) noexcept;
+void write_direct_log_line(int prio, const std::string &line, bool mirror_logcat = false);
 
 void emit_flight_event_pipe(
     const char *phase,
@@ -39,6 +39,5 @@ void emit_flight_event_pipe(
     const std::string &stack = "");
 
 void emit_probe(const char *domain, const std::string &key, const std::string &val);
-void install_crash_signal_logger(const std::string &pkg);
 
 } // namespace mirage

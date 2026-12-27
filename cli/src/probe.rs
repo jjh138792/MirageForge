@@ -2,17 +2,19 @@
 // Copyright (c) 2025-2026 jjh138792
 // MirageForge: https://github.com/jjh138792/MirageForge
 
+use crate::daemon;
 use crate::db;
 use crate::device_info::collect_host_device_info;
 use crate::fs_atomic::{is_safe_token, read_file_str, truncate_file, write_file_atomic};
 use crate::ipc;
+use crate::liblog_reader::{log_id_name, priority_char};
 use crate::models::*;
 use crate::store::StoreEngine;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::process::Command;
+use std::fs;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 const STAGE_DEFS: &[(&str, &str)] = &[
     ("1_config", "配置装载"),
@@ -121,6 +123,12 @@ pub struct FlightSession {
     pub has_warnings: bool,
     #[serde(rename = "hasErrors")]
     pub has_errors: bool,
+    #[serde(rename = "hasAlertLog")]
+    pub has_alert_log: bool,
+    #[serde(rename = "hasTraceLog")]
+    pub has_trace_log: bool,
+    #[serde(rename = "autopsyVerdict", skip_serializing_if = "String::is_empty")]
+    pub autopsy_verdict: String,
     pub stages: Vec<FlightStageSummary>,
     pub warnings: Vec<FlightEventItem>,
     #[serde(rename = "unmappedHigh")]
@@ -131,6 +139,37 @@ pub struct FlightSession {
     pub noise_count: u32,
     #[serde(rename = "runtimeEvents")]
     pub runtime_events: Vec<FlightEventItem>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BlackboxSessionSummary {
+    pub sid: String,
+    pub pkg: String,
+    pub proc: String,
+    pub pid: i32,
+    #[serde(rename = "hasAlert")]
+    pub has_alert: bool,
+    #[serde(rename = "hasTrace")]
+    pub has_trace: bool,
+    #[serde(rename = "alertBytes")]
+    pub alert_bytes: u64,
+    #[serde(rename = "traceBytes")]
+    pub trace_bytes: u64,
+    #[serde(rename = "mtimeSec")]
+    pub mtime_sec: u64,
+    #[serde(rename = "autopsyVerdict", skip_serializing_if = "String::is_empty")]
+    pub autopsy_verdict: String,
+    #[serde(rename = "hasInFlightAbort")]
+    pub has_in_flight_abort: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionLogPayload {
+    pub sid: String,
+    pub kind: String,
+    pub exists: bool,
+    pub lines: usize,
+    pub content: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,8 +196,8 @@ impl ProbeDoctor {
 
     fn map_level_to_status(level: &str) -> &'static str {
         match level.to_ascii_uppercase().as_str() {
-            "ERR" | "ERROR" => "err",
-            "WARN" | "WARNING" => "warn",
+            "ERR" | "ERROR" | "FATAL" => "err",
+            "WARN" | "WARNING" | "FALLBACK" => "warn",
             "OK" => "ok",
             "INFO" => "info",
             _ => "info",
@@ -175,6 +214,152 @@ impl ProbeDoctor {
             }
         }
         None
+    }
+
+    fn extract_autopsy_verdict_from_alert(alert_text: &str) -> String {
+        for line in alert_text.lines().rev() {
+            if let Some(v) = Self::extract_kv_token(line, "verdict") {
+                return v.to_string();
+            }
+        }
+        String::new()
+    }
+
+    pub fn read_session_log(sid: &str, kind: &str, max_lines: usize) -> SessionLogPayload {
+        let clean_kind = if kind.eq_ignore_ascii_case("alert") {
+            "alert"
+        } else {
+            "trace"
+        };
+        if !is_safe_token(sid) {
+            return SessionLogPayload {
+                sid: sid.to_string(),
+                kind: clean_kind.to_string(),
+                exists: false,
+                lines: 0,
+                content: String::new(),
+            };
+        }
+
+        let path = format!("{}/{}.{}.log", SESSIONS_DIR, sid, clean_kind);
+        if !Path::new(&path).is_file() {
+            return SessionLogPayload {
+                sid: sid.to_string(),
+                kind: clean_kind.to_string(),
+                exists: false,
+                lines: 0,
+                content: String::new(),
+            };
+        }
+
+        let raw = read_file_str(&path);
+        let cap = max_lines.clamp(50, 2000);
+        let all_lines: Vec<&str> = raw.lines().collect();
+        let total = all_lines.len();
+        let content = if total > cap {
+            all_lines[total - cap..].join("\n")
+        } else {
+            raw
+        };
+
+        SessionLogPayload {
+            sid: sid.to_string(),
+            kind: clean_kind.to_string(),
+            exists: true,
+            lines: total,
+            content,
+        }
+    }
+
+    pub fn list_blackbox_sessions(limit: usize) -> Vec<BlackboxSessionSummary> {
+        let dir = match fs::read_dir(SESSIONS_DIR) {
+            Ok(d) => d,
+            Err(_) => return Vec::new(),
+        };
+
+        let mut sids: HashSet<String> = HashSet::new();
+        for ent in dir.flatten() {
+            let fname_os = ent.file_name();
+            let fname = match fname_os.to_str() {
+                Some(s) => s,
+                None => continue,
+            };
+            if let Some(sid) = fname
+                .strip_suffix(".trace.log")
+                .or_else(|| fname.strip_suffix(".alert.log"))
+            {
+                if is_safe_token(sid) {
+                    sids.insert(sid.to_string());
+                }
+            }
+        }
+
+        let mut list = Vec::with_capacity(sids.len());
+        for sid in sids {
+            let alert_path = format!("{}/{}.alert.log", SESSIONS_DIR, sid);
+            let trace_path = format!("{}/{}.trace.log", SESSIONS_DIR, sid);
+
+            let alert_meta = fs::metadata(&alert_path).ok();
+            let trace_meta = fs::metadata(&trace_path).ok();
+            let alert_bytes = alert_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let trace_bytes = trace_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime_sec = trace_meta
+                .as_ref()
+                .or(alert_meta.as_ref())
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            let alert_text = if alert_meta.is_some() {
+                read_file_str(&alert_path)
+            } else {
+                String::new()
+            };
+            let header_src = if !alert_text.is_empty() {
+                alert_text.clone()
+            } else if trace_meta.is_some() {
+                read_file_str(&trace_path)
+            } else {
+                String::new()
+            };
+
+            let mut pkg = String::new();
+            let mut proc_name = String::new();
+            let mut pid = 0i32;
+            for line in header_src.lines().take(4) {
+                if let Some(p) = Self::extract_kv_token(line, "pkg") {
+                    pkg = p.to_string();
+                }
+                if let Some(pr) = Self::extract_kv_token(line, "proc") {
+                    proc_name = pr.to_string();
+                }
+                if let Some(pid_s) = Self::extract_kv_token(line, "pid") {
+                    pid = pid_s.parse::<i32>().unwrap_or(0);
+                }
+            }
+
+            let autopsy_verdict = Self::extract_autopsy_verdict_from_alert(&alert_text);
+            let has_in_flight_abort = alert_text.contains("[IN_FLIGHT_OP]");
+
+            list.push(BlackboxSessionSummary {
+                sid,
+                pkg,
+                proc: proc_name,
+                pid,
+                has_alert: alert_meta.is_some(),
+                has_trace: trace_meta.is_some(),
+                alert_bytes,
+                trace_bytes,
+                mtime_sec,
+                autopsy_verdict,
+                has_in_flight_abort,
+            });
+        }
+
+        list.sort_by(|a, b| b.mtime_sec.cmp(&a.mtime_sec).then_with(|| b.pid.cmp(&a.pid)));
+        list.truncate(limit.clamp(1, 60));
+        list
     }
 
     pub fn fetch_recent_flight_events(limit: usize) -> Vec<FlightLogEvent> {
@@ -226,10 +411,9 @@ impl ProbeDoctor {
         }
     }
 
-    /// 将飞行记录仪事件按冷启动会话 (sid) 聚合为 6 阶段诊断管线
+    /// 将飞行记录仪事件按冷启动会话 (sid) 聚合为 6 阶段诊断管线，并关联黑匣子文件与尸检结论
     pub fn query_flight_sessions(filter_query: &str, max_sessions: usize) -> Vec<FlightSession> {
         let mut raw_events = Self::fetch_recent_flight_events(1000);
-        // log.query 返回倒序，反转为正序按时间重放构建因果账本
         raw_events.reverse();
 
         let mut sessions_map: HashMap<String, FlightSession> = HashMap::new();
@@ -256,6 +440,12 @@ impl ProbeDoctor {
                     })
                     .collect();
 
+                let safe_sid = is_safe_token(&sid);
+                let has_alert_log = safe_sid
+                    && Path::new(&format!("{}/{}.alert.log", SESSIONS_DIR, sid)).is_file();
+                let has_trace_log = safe_sid
+                    && Path::new(&format!("{}/{}.trace.log", SESSIONS_DIR, sid)).is_file();
+
                 FlightSession {
                     sid,
                     pkg: ev.pkg.clone(),
@@ -272,6 +462,9 @@ impl ProbeDoctor {
                     blockers: Vec::new(),
                     has_warnings: false,
                     has_errors: false,
+                    has_alert_log,
+                    has_trace_log,
+                    autopsy_verdict: String::new(),
                     stages,
                     warnings: Vec::new(),
                     unmapped_high: Vec::new(),
@@ -291,6 +484,10 @@ impl ProbeDoctor {
             }
             if sess.proc.is_empty() && !ev.proc.is_empty() {
                 sess.proc = ev.proc.clone();
+            }
+
+            if ev.phase == "autopsy" && ev.domain == "AUTOPSY" && !ev.target.is_empty() {
+                sess.autopsy_verdict = ev.target.clone();
             }
 
             let status_str = Self::map_level_to_status(&ev.level);
@@ -357,7 +554,7 @@ impl ProbeDoctor {
                 continue;
             }
 
-            // 运行时探针 / 崩溃事件分类归档
+            // 运行时探针 / 黑匣子告警 / 尸检事件分类归档
             let is_unmapped =
                 ev.domain.contains("UNMAPPED") || ev.result.eq_ignore_ascii_case("UNMAPPED");
             let noise = Self::is_noise_target(&ev.domain, &ev.target);
@@ -413,6 +610,7 @@ impl ProbeDoctor {
                 s.pkg.to_ascii_lowercase().contains(&q)
                     || s.proc.to_ascii_lowercase().contains(&q)
                     || s.sid.to_ascii_lowercase().contains(&q)
+                    || s.autopsy_verdict.to_ascii_lowercase().contains(&q)
                     || s.stages.iter().any(|st| {
                         st.result.to_ascii_lowercase().contains(&q)
                             || st.detail.to_ascii_lowercase().contains(&q)
@@ -450,62 +648,16 @@ impl ProbeDoctor {
         }
     }
 
-    fn harvest_logcat_into_files() {
-        let output = Command::new("logcat")
-            .args(["-d", "-s", "MirageForge:W", "MirageForge:E", "MirageForge:I"])
-            .output();
-
-        let stdout = match output {
-            Ok(out) if !out.stdout.is_empty() => String::from_utf8_lossy(&out.stdout).to_string(),
-            _ => return,
-        };
-
-        let existing_probes = read_file_str(PROBE_LOG_FILE);
-        let existing_crashes = read_file_str(CRASH_LOG_FILE);
-
-        let mut known_probes: HashSet<&str> = existing_probes.lines().collect();
-        let mut known_crashes: HashSet<&str> = existing_crashes.lines().collect();
-
-        let mut new_probes = Vec::new();
-        let mut new_crashes = Vec::new();
-
-        for line in stdout.lines() {
-            if let Some(pos) = line.find("[PROBE][") {
-                let clean = line[pos..].trim();
-                if !known_probes.contains(clean) {
-                    known_probes.insert(clean);
-                    new_probes.push(clean.to_string());
-                }
-            } else if let Some(pos) = line.find("[CRASH][") {
-                let clean = line[pos..].trim();
-                if !known_crashes.contains(clean) {
-                    known_crashes.insert(clean);
-                    new_crashes.push(clean.to_string());
-                }
+    fn strip_fold_suffix(val: &str) -> &str {
+        if let Some(pos) = val.rfind(" [x") {
+            if val.ends_with(']') {
+                return val[..pos].trim_end();
             }
         }
-
-        if !new_probes.is_empty() {
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(PROBE_LOG_FILE) {
-                for p in new_probes {
-                    let _ = writeln!(f, "{}", p);
-                }
-                let _ = f.sync_all();
-            }
-        }
-
-        if !new_crashes.is_empty() {
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(CRASH_LOG_FILE) {
-                for c in new_crashes {
-                    let _ = writeln!(f, "{}", c);
-                }
-                let _ = f.sync_all();
-            }
-        }
+        val
     }
 
     pub fn query_probe_logs(filter_pkg: &str, unmapped_only: bool, limit: usize) -> Vec<ProbeEvent> {
-        Self::harvest_logcat_into_files();
         Self::rotate_log_if_needed(PROBE_LOG_FILE);
         let raw = read_file_str(PROBE_LOG_FILE);
 
@@ -528,7 +680,9 @@ impl ProbeDoctor {
                             continue;
                         }
                     }
-                    let sig = format!("{}|{}|{}|{}", ev.pkg, ev.domain, ev.key, ev.value);
+                    // 倒序读取时最新的 [xN] 折叠行排在最前，按剥离后缀的基础值去重即可保留最高频次
+                    let base_val = Self::strip_fold_suffix(&ev.value);
+                    let sig = format!("{}|{}|{}|{}", ev.pkg, ev.domain, ev.key, base_val);
                     if dedup.insert(sig) {
                         events.push(ev);
                         if events.len() >= limit {
@@ -542,7 +696,6 @@ impl ProbeDoctor {
     }
 
     pub fn query_crash_logs(limit: usize) -> Vec<CrashEvent> {
-        Self::harvest_logcat_into_files();
         Self::rotate_log_if_needed(CRASH_LOG_FILE);
         let raw = read_file_str(CRASH_LOG_FILE);
         let mut crashes = Vec::new();
@@ -622,7 +775,11 @@ impl ProbeDoctor {
         let mut applied = 0usize;
         for item in items {
             let k = item.key.trim();
-            if k.is_empty() || k.contains('=') || k.contains('\n') || k.contains('\r') {
+            if k.is_empty()
+                || k.contains(':')
+                || k.contains('=')
+                || k.bytes().any(|b| b <= 0x20)
+            {
                 continue;
             }
             let v = item.val.trim().replace(['\n', '\r'], " ");
@@ -655,16 +812,32 @@ impl ProbeDoctor {
         applied
     }
 
+    pub fn clear_sessions() {
+        if let Ok(rd) = fs::read_dir(SESSIONS_DIR) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if name.ends_with(".alert.log")
+                        || name.ends_with(".trace.log")
+                        || name.ends_with(".bb")
+                    {
+                        let _ = fs::remove_file(p);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn clear_logs() {
         truncate_file(PROBE_LOG_FILE);
         truncate_file(CRASH_LOG_FILE);
+        Self::clear_sessions();
         if !ipc::call_daemon("log.clear", serde_json::json!({}), 200)
             .map(|r| r.ok)
             .unwrap_or(false)
         {
             truncate_file(FLIGHT_LOG_FILE);
         }
-        let _ = Command::new("logcat").arg("-c").status();
     }
 
     pub fn clear_crashes() {
@@ -681,12 +854,15 @@ impl ProbeDoctor {
         }
         let host = collect_host_device_info();
         let sessions = Self::query_flight_sessions("", 15);
+        let bb_sessions = Self::list_blackbox_sessions(5);
         let crashes = Self::query_crash_logs(30);
         let probes = Self::query_probe_logs("", false, 180);
         let tele = Self::query_telemetry(30);
+        let liblog_tail = ipc::query_daemon_liblog(0, None, 100).unwrap_or_default();
+        let daemon_cfg = ipc::get_daemon_settings().unwrap_or_else(daemon::load_daemon_settings);
         let (db_ver, db_size) = db::db_schema_and_size();
 
-        let mut out = String::with_capacity(24576);
+        let mut out = String::with_capacity(48 * 1024);
         out.push_str(&format!(
             "=== MirageForge Diagnostic Bundle v{} (code {}) ===\n\n",
             store.meta.version, store.meta.version_code
@@ -714,9 +890,10 @@ impl ProbeDoctor {
             host.root_manager, host.root_version, host.zygisk_impl, host.zygisk_version
         ));
         out.push_str(&format!(
-            "Storage: SQLite mirage.db (schema v{}, {} KB)\n\n",
+            "Storage: SQLite mirage.db (schema v{}, {} KB) | dmesgMirror={}\n\n",
             db_ver,
-            (db_size + 1023) / 1024
+            (db_size + 1023) / 1024,
+            daemon_cfg.dmesg_mirror
         ));
 
         out.push_str(&format!(
@@ -742,7 +919,7 @@ impl ProbeDoctor {
                     format!("({})", r.process_rules)
                 };
                 out.push_str(&format!(
-                    "{} -> tpl={} build={}({}) gl={}({}) hdr={} cpu={} mem={} nodes={} mount_ns={} scope={}{} probe={} sdk={} fps={}Hz{}\n",
+                    "{} -> tpl={} build={}({}) gl={}({}) hdr={} cpu={}({}) mem={} vfs={} scope={}{} probe={} sdk={} fps={}Hz{}\n",
                     r.pkg_name,
                     r.tpl_id,
                     r.build as u8,
@@ -751,9 +928,9 @@ impl ProbeDoctor {
                     r.gpu_mode,
                     r.hdr_spoof as u8,
                     r.cpu as u8,
+                    r.cpu_mode,
                     r.mem as u8,
-                    r.vfs_nodes as u8,
-                    r.mount_ns as u8,
+                    r.vfs_mode,
                     r.process_scope,
                     rules_part,
                     r.probe as u8,
@@ -768,13 +945,14 @@ impl ProbeDoctor {
         out.push_str(&format!("[FLIGHT RECORDER SESSIONS ({})]\n", sessions.len()));
         for s in &sessions {
             out.push_str(&format!(
-                "SESSION sid={} pkg={} proc={} pid={} total_ms={} zero_res={} blockers=[{}] noise_folded={}\n",
+                "SESSION sid={} pkg={} proc={} pid={} total_ms={} zero_res={} autopsy={} blockers=[{}] noise_folded={}\n",
                 s.sid,
                 s.pkg,
                 s.proc,
                 s.pid,
                 s.total_ms,
                 s.zero_residence,
+                if s.autopsy_verdict.is_empty() { "-" } else { &s.autopsy_verdict },
                 s.blockers.join(","),
                 s.noise_count
             ));
@@ -798,11 +976,57 @@ impl ProbeDoctor {
         }
         out.push('\n');
 
-        out.push_str(&format!("[CRASH EVENTS ({})]\n", crashes.len()));
+        out.push_str(&format!(
+            "[BLACKBOX SESSIONS (latest {} of {})]\n",
+            bb_sessions.len().min(3),
+            bb_sessions.len()
+        ));
+        for bs in bb_sessions.iter().take(3) {
+            out.push_str(&format!(
+                "\n--- Blackbox #{} ({}, pid={}, verdict={}) ---\n",
+                bs.sid,
+                bs.pkg,
+                bs.pid,
+                if bs.autopsy_verdict.is_empty() { "-" } else { &bs.autopsy_verdict }
+            ));
+            let alert_log = Self::read_session_log(&bs.sid, "alert", 200);
+            if alert_log.exists && !alert_log.content.is_empty() {
+                out.push_str("[.alert.log]\n");
+                out.push_str(&alert_log.content);
+                if !alert_log.content.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            let trace_log = Self::read_session_log(&bs.sid, "trace", 250);
+            if trace_log.exists && !trace_log.content.is_empty() {
+                out.push_str("[.trace.log (tail 250)]\n");
+                out.push_str(&trace_log.content);
+                if !trace_log.content.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+        }
+        out.push('\n');
+
+        out.push_str(&format!("[AUTOPSY / CRASH EVENTS ({})]\n", crashes.len()));
         for c in &crashes {
             out.push_str(&format!(
                 "[{}][{}] {} | Stack: {}\n",
                 c.signal, c.pkg, c.detail, c.stack
+            ));
+        }
+        out.push('\n');
+
+        out.push_str(&format!("[DAEMON LIBLOG RING ({})]\n", liblog_tail.len()));
+        for e in &liblog_tail {
+            out.push_str(&format!(
+                "#{} {} {}/{} pid={}: {}\n",
+                e.seq,
+                log_id_name(e.lid),
+                priority_char(e.priority),
+                e.tag,
+                e.pid,
+                e.message
             ));
         }
         out.push('\n');

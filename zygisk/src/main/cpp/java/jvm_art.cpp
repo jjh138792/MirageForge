@@ -4,9 +4,11 @@
 
 #include "java/jvm_art.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include "core/blackbox.hpp"
 #include "core/config.hpp"
 #include "core/logger.hpp"
 
@@ -15,6 +17,22 @@ namespace mirage {
 JavaVM *g_jvm = nullptr;
 std::atomic<bool> g_post_specialized{false};
 std::atomic<bool> g_fps_spoof_applied{false};
+
+namespace {
+
+std::string read_jstring_safe(JNIEnv *env, jstring s) {
+    if (!env || !s) return "<null>";
+    const char *c = env->GetStringUTFChars(s, nullptr);
+    if (!c) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return "<err>";
+    }
+    std::string out(c);
+    env->ReleaseStringUTFChars(s, c);
+    return out;
+}
+
+} // namespace
 
 bool patch_display_info_object(
     JNIEnv *env,
@@ -214,6 +232,12 @@ void try_lazy_spoof_display_modes() {
     if (fps_patched || hdr_patched) {
         bool was_applied = g_fps_spoof_applied.exchange(true, std::memory_order_acq_rel);
         if (!was_applied) {
+            char det[80];
+            std::snprintf(det, sizeof(det), "fps=%dHz(%u) hdr=%u",
+                          target_hz, fps_patched ? 1u : 0u, hdr_patched ? 1u : 0u);
+            blackbox_write_record(
+                TraceLevel::OK, TraceDomain::JAVA, TraceKind::EVENT,
+                "patch_display_info", "DisplayManagerGlobal", det, 0, target_hz);
             if (fps_patched) {
                 emit_probe("DISPLAY_FPS", "DisplayInfo.supportedModes", std::to_string(target_hz) + "Hz");
             }
@@ -228,39 +252,97 @@ void reflect_java_build_fields(JNIEnv *env) {
     if (!g_cfg.build.any_prop_enabled() || !env) return;
     if (g_cfg.build.build_map.empty() && g_cfg.build.version_map.empty()) return;
 
-    auto set_str = [&](jclass cls, const char *name, const std::string &val) {
+    const bool bb_on = blackbox_is_attached();
+
+    auto set_str = [&](const char *act, jclass cls, const char *name, const std::string &val) {
         if (val.empty()) return;
         jfieldID fid = env->GetStaticFieldID(cls, name, "Ljava/lang/String;");
-        if (env->ExceptionCheck() || !fid) { env->ExceptionClear(); return; }
+        if (env->ExceptionCheck() || !fid) {
+            env->ExceptionClear();
+            if (bb_on) {
+                blackbox_write_record(
+                    TraceLevel::DEBUG, TraceDomain::JAVA, TraceKind::DIFF_PROP,
+                    act, name, "field_absent_on_sdk", 0, 0);
+            }
+            return;
+        }
+        std::string old_s;
+        if (bb_on) {
+            auto old_obj = static_cast<jstring>(env->GetStaticObjectField(cls, fid));
+            if (!env->ExceptionCheck()) {
+                old_s = read_jstring_safe(env, old_obj);
+                if (old_obj) env->DeleteLocalRef(old_obj);
+            } else {
+                env->ExceptionClear();
+                old_s = "<err>";
+            }
+        }
         jstring jstr = env->NewStringUTF(val.c_str());
+        bool ok = false;
         if (jstr) {
             env->SetStaticObjectField(cls, fid, jstr);
             env->DeleteLocalRef(jstr);
+            ok = !env->ExceptionCheck();
         }
         if (env->ExceptionCheck()) env->ExceptionClear();
+
+        if (bb_on) {
+            char det[112];
+            std::snprintf(det, sizeof(det), "%s -> %s [%s]",
+                          old_s.c_str(), val.c_str(), ok ? "OK" : "ERR");
+            blackbox_write_record(
+                ok ? TraceLevel::DEBUG : TraceLevel::WARN,
+                TraceDomain::JAVA, TraceKind::DIFF_PROP,
+                act, name, det, 0, ok ? 1 : -1);
+        }
     };
 
-    auto set_int = [&](jclass cls, const char *name, int val) {
+    auto set_int = [&](const char *act, jclass cls, const char *name, int val) {
         jfieldID fid = env->GetStaticFieldID(cls, name, "I");
         if (env->ExceptionCheck() || !fid) { env->ExceptionClear(); return; }
-        env->SetStaticIntField(cls, fid, static_cast<jint>(val));
+        jint old_v = bb_on ? env->GetStaticIntField(cls, fid) : 0;
         if (env->ExceptionCheck()) env->ExceptionClear();
+        env->SetStaticIntField(cls, fid, static_cast<jint>(val));
+        bool ok = !env->ExceptionCheck();
+        if (!ok) env->ExceptionClear();
+        if (bb_on) {
+            char det[96];
+            std::snprintf(det, sizeof(det), "%d -> %d [%s]",
+                          static_cast<int>(old_v), val, ok ? "OK" : "ERR");
+            blackbox_write_record(
+                ok ? TraceLevel::DEBUG : TraceLevel::WARN,
+                TraceDomain::JAVA, TraceKind::DIFF_PROP,
+                act, name, det, 0, val);
+        }
     };
 
-    auto set_long = [&](jclass cls, const char *name, long long val) {
+    auto set_long = [&](const char *act, jclass cls, const char *name, long long val) {
         jfieldID fid = env->GetStaticFieldID(cls, name, "J");
         if (env->ExceptionCheck() || !fid) { env->ExceptionClear(); return; }
-        env->SetStaticLongField(cls, fid, static_cast<jlong>(val));
+        jlong old_v = bb_on ? env->GetStaticLongField(cls, fid) : 0;
         if (env->ExceptionCheck()) env->ExceptionClear();
+        env->SetStaticLongField(cls, fid, static_cast<jlong>(val));
+        bool ok = !env->ExceptionCheck();
+        if (!ok) env->ExceptionClear();
+        if (bb_on) {
+            char det[96];
+            std::snprintf(det, sizeof(det), "%lld -> %lld [%s]",
+                          static_cast<long long>(old_v), val, ok ? "OK" : "ERR");
+            blackbox_write_record(
+                ok ? TraceLevel::DEBUG : TraceLevel::WARN,
+                TraceDomain::JAVA, TraceKind::DIFF_PROP,
+                act, name, det, 0, static_cast<int64_t>(val));
+        }
     };
 
-    auto set_str_arr = [&](jclass cls, const char *name, const std::vector<std::string> &items) {
+    auto set_str_arr = [&](const char *act, jclass cls, const char *name, const std::vector<std::string> &items) {
         if (items.empty()) return;
         jfieldID fid = env->GetStaticFieldID(cls, name, "[Ljava/lang/String;");
         if (env->ExceptionCheck() || !fid) { env->ExceptionClear(); return; }
         jclass str_cls = env->FindClass("java/lang/String");
         if (env->ExceptionCheck() || !str_cls) { env->ExceptionClear(); return; }
         jobjectArray arr = env->NewObjectArray(static_cast<jsize>(items.size()), str_cls, nullptr);
+        bool ok = false;
         if (!env->ExceptionCheck() && arr) {
             for (size_t i = 0; i < items.size(); ++i) {
                 jstring s = env->NewStringUTF(items[i].c_str());
@@ -272,9 +354,20 @@ void reflect_java_build_fields(JNIEnv *env) {
             }
             env->SetStaticObjectField(cls, fid, arr);
             env->DeleteLocalRef(arr);
+            ok = !env->ExceptionCheck();
         }
         if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(str_cls);
+
+        if (bb_on) {
+            char det[96];
+            std::snprintf(det, sizeof(det), "len=%zu first=%s [%s]",
+                          items.size(), items[0].c_str(), ok ? "OK" : "ERR");
+            blackbox_write_record(
+                ok ? TraceLevel::DEBUG : TraceLevel::WARN,
+                TraceDomain::JAVA, TraceKind::DIFF_PROP,
+                act, name, det, 0, static_cast<int64_t>(items.size()));
+        }
     };
 
     if (!g_cfg.build.build_map.empty()) {
@@ -283,13 +376,13 @@ void reflect_java_build_fields(JNIEnv *env) {
             for (const auto &kv : g_cfg.build.build_map) {
                 if (kv.first == "TIME") {
                     long long t = std::atoll(kv.second.c_str());
-                    if (t > 0) set_long(build_cls, "TIME", t);
+                    if (t > 0) set_long("reflect_build", build_cls, "TIME", t);
                 } else if (kv.first == "SUPPORTED_ABIS" ||
                            kv.first == "SUPPORTED_64_BIT_ABIS" ||
                            kv.first == "SUPPORTED_32_BIT_ABIS") {
-                    set_str_arr(build_cls, kv.first.c_str(), split_str(kv.second, ','));
+                    set_str_arr("reflect_build", build_cls, kv.first.c_str(), split_str(kv.second, ','));
                 } else {
-                    set_str(build_cls, kv.first.c_str(), kv.second);
+                    set_str("reflect_build", build_cls, kv.first.c_str(), kv.second);
                 }
             }
             env->DeleteLocalRef(build_cls);
@@ -305,17 +398,17 @@ void reflect_java_build_fields(JNIEnv *env) {
                 if (kv.first == "SDK_INT" || kv.first == "DEVICE_INITIAL_SDK_INT" || kv.first == "PREVIEW_SDK_INT") {
                     if (g_cfg.build.force_spoof_sdk) {
                         int sdk = std::atoi(kv.second.c_str());
-                        if (sdk >= 0) set_int(ver_cls, kv.first.c_str(), sdk);
+                        if (sdk >= 0) set_int("reflect_version", ver_cls, kv.first.c_str(), sdk);
                     }
                 } else if (kv.first == "SECURITY_PATCH" ||
                            kv.first == "INCREMENTAL" ||
                            kv.first == "BASE_OS") {
-                    set_str(ver_cls, kv.first.c_str(), kv.second);
+                    set_str("reflect_version", ver_cls, kv.first.c_str(), kv.second);
                 } else if (kv.first == "CODENAME" && g_cfg.build.force_spoof_sdk) {
-                    set_str(ver_cls, "CODENAME", kv.second);
+                    set_str("reflect_version", ver_cls, "CODENAME", kv.second);
                 } else if (kv.first == "RELEASE" && g_cfg.build.force_spoof_sdk) {
-                    set_str(ver_cls, "RELEASE", kv.second);
-                    set_str(ver_cls, "RELEASE_OR_CODENAME", kv.second);
+                    set_str("reflect_version", ver_cls, "RELEASE", kv.second);
+                    set_str("reflect_version", ver_cls, "RELEASE_OR_CODENAME", kv.second);
                 }
             }
             env->DeleteLocalRef(ver_cls);

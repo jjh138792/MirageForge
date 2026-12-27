@@ -11,14 +11,13 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
-#include <signal.h>
 #include <sstream>
 #include <sys/socket.h>
-#include <ucontext.h>
 #include <unistd.h>
-#include <unordered_set>
+#include <unordered_map>
 #include <unwind.h>
 #include <android/log.h>
+#include "core/blackbox.hpp"
 #include "core/config.hpp"
 
 namespace mirage {
@@ -28,17 +27,20 @@ int64_t g_session_start_mono_ms = 0;
 
 namespace {
 
-std::atomic_flag g_probe_spinlock = ATOMIC_FLAG_INIT;
-std::unordered_set<uint64_t> g_probe_dedup;
+constexpr size_t  kMaxProbeFoldKeys  = 1500;
+constexpr int64_t kBucketMaxTokens   = 32;
+constexpr int64_t kBucketRefillMs    = 50; // 稳态 20 条/秒，突发 32 条（仅作用于 D/V 普通探针）
 
-struct sigaction g_old_sigsegv{};
-struct sigaction g_old_sigabrt{};
-struct sigaction g_old_sigbus{};
-struct sigaction g_old_sigill{};
-struct sigaction g_old_sigfpe{};
-bool g_crash_via_sigchain = false;
-char g_crash_pkg_name[128] = {0};
-std::atomic<bool> g_in_crash_handler{false};
+struct ProbeFoldCounter {
+    uint32_t total = 0;
+    uint32_t sent  = 0;
+};
+
+std::atomic_flag g_probe_spinlock = ATOMIC_FLAG_INIT;
+std::unordered_map<uint64_t, ProbeFoldCounter> g_probe_fold_map;
+
+std::atomic<int64_t> g_bucket_tokens{kBucketMaxTokens};
+std::atomic<int64_t> g_bucket_last_ms{0};
 
 struct BacktraceState {
     void **current;
@@ -57,155 +59,48 @@ _Unwind_Reason_Code unwind_callback(struct _Unwind_Context *context, void *arg) 
     return _URC_NO_REASON;
 }
 
-struct sigaction *get_old_crash_sa(int sig) noexcept {
-    switch (sig) {
-        case SIGSEGV: return &g_old_sigsegv;
-        case SIGABRT: return &g_old_sigabrt;
-        case SIGBUS:  return &g_old_sigbus;
-        case SIGILL:  return &g_old_sigill;
-        case SIGFPE:  return &g_old_sigfpe;
-        default:      return nullptr;
+int64_t monotonic_coarse_ms() noexcept {
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) != 0) {
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     }
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL + static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
 }
 
-const char *crash_sig_name(int sig) noexcept {
-    switch (sig) {
-        case SIGSEGV: return "SIGSEGV";
-        case SIGABRT: return "SIGABRT";
-        case SIGBUS:  return "SIGBUS";
-        case SIGILL:  return "SIGILL";
-        case SIGFPE:  return "SIGFPE";
-        default:      return "SIGNAL";
-    }
-}
-
-struct AsyncSafeBuf {
-    char *data;
-    size_t cap;
-    size_t pos;
-
-    void put_ch(char c) noexcept {
-        if (pos + 1 < cap) data[pos++] = c;
-    }
-
-    void put_str(const char *s) noexcept {
-        if (!s) return;
-        while (*s && pos + 1 < cap) {
-            data[pos++] = *s++;
+// 无锁令牌桶限流（CLOCK_MONOTONIC_COARSE）：仅用于普通高频探针，UNMAPPED / 告警永不限流
+bool try_consume_probe_token() noexcept {
+    int64_t now = monotonic_coarse_ms();
+    int64_t last = g_bucket_last_ms.load(std::memory_order_relaxed);
+    if (last == 0) {
+        g_bucket_last_ms.compare_exchange_strong(last, now, std::memory_order_relaxed);
+    } else if (now > last) {
+        int64_t elapsed = now - last;
+        int64_t add = elapsed / kBucketRefillMs;
+        if (add > 0 &&
+            g_bucket_last_ms.compare_exchange_strong(
+                last, last + add * kBucketRefillMs, std::memory_order_acq_rel)) {
+            int64_t cur = g_bucket_tokens.load(std::memory_order_relaxed);
+            while (true) {
+                int64_t next = std::min<int64_t>(kBucketMaxTokens, cur + add);
+                if (g_bucket_tokens.compare_exchange_weak(cur, next, std::memory_order_acq_rel)) {
+                    break;
+                }
+            }
         }
     }
 
-    void put_udec(unsigned int v) noexcept {
-        char tmp[16];
-        size_t n = 0;
-        do {
-            tmp[n++] = static_cast<char>('0' + (v % 10u));
-            v /= 10u;
-        } while (v > 0 && n < sizeof(tmp));
-        while (n > 0) put_ch(tmp[--n]);
-    }
-
-    void put_dec(int v) noexcept {
-        if (v < 0) {
-            put_ch('-');
-            unsigned int uv = static_cast<unsigned int>(-(v + 1)) + 1u;
-            put_udec(uv);
-        } else {
-            put_udec(static_cast<unsigned int>(v));
+    int64_t cur = g_bucket_tokens.load(std::memory_order_relaxed);
+    while (cur > 0) {
+        if (g_bucket_tokens.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+            return true;
         }
     }
-
-    void put_hex(uintptr_t v) noexcept {
-        static constexpr char kHex[] = "0123456789abcdef";
-        put_str("0x");
-        char tmp[20];
-        size_t n = 0;
-        do {
-            tmp[n++] = kHex[v & 0xFu];
-            v >>= 4;
-        } while (v > 0 && n < sizeof(tmp));
-        while (n > 0) put_ch(tmp[--n]);
-    }
-};
-
-void forward_crash_signal(int sig, siginfo_t *info, void *ucontext, struct sigaction *prev) noexcept {
-    if (prev && (prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
-        prev->sa_sigaction(sig, info, ucontext);
-    } else if (prev && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN) {
-        prev->sa_handler(sig);
-    } else {
-        signal(sig, SIG_DFL);
-        raise(sig);
-    }
+    return false;
 }
 
-// 异步信号安全 (Async-Signal-Safe) 崩溃捕获：不调用 dladdr / _Unwind_Backtrace / snprintf / malloc
-void mirage_crash_signal_handler(int sig, siginfo_t *info, void *ucontext) {
-    int saved_errno = errno;
-    struct sigaction *prev = get_old_crash_sa(sig);
-    uintptr_t fault_addr = info ? reinterpret_cast<uintptr_t>(info->si_addr) : 0;
-
-    if (!g_crash_via_sigchain && sig == SIGSEGV && info &&
-        (fault_addr < 0x1000 || (info->si_code == SEGV_ACCERR && (fault_addr & 0xFFFU) == 0))) {
-        errno = saved_errno;
-        forward_crash_signal(sig, info, ucontext, prev);
-        return;
-    }
-
-    if (g_in_crash_handler.exchange(true, std::memory_order_acq_rel)) {
-        signal(sig, SIG_DFL);
-        raise(sig);
-        return;
-    }
-
-    char crash_buf[512];
-    AsyncSafeBuf b{crash_buf, sizeof(crash_buf), 0};
-
-    b.put_str("[PENDING_CRASH][");
-    b.put_str(g_crash_pkg_name);
-    b.put_str("][");
-    b.put_str(crash_sig_name(sig));
-    b.put_str("] code=");
-    b.put_dec(info ? info->si_code : 0);
-    b.put_str(" fault_addr=");
-    b.put_hex(fault_addr);
-
-#if defined(__aarch64__)
-    if (ucontext) {
-        auto *uc = static_cast<ucontext_t *>(ucontext);
-        b.put_str(" pc=");
-        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.pc));
-        b.put_str(" sp=");
-        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.sp));
-        b.put_str(" lr=");
-        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.regs[30]));
-    }
-#elif defined(__arm__)
-    if (ucontext) {
-        auto *uc = static_cast<ucontext_t *>(ucontext);
-        b.put_str(" pc=");
-        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.arm_pc));
-        b.put_str(" sp=");
-        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.arm_sp));
-        b.put_str(" lr=");
-        b.put_hex(static_cast<uintptr_t>(uc->uc_mcontext.arm_lr));
-    }
-#endif
-
-    b.put_str(" | Stack: raw_regs(async_safe)\n");
-
-    int sock = g_probe_log_fd;
-    if (sock >= 0 && b.pos > 0) {
-        ssize_t sent = send(sock, crash_buf, b.pos, MSG_DONTWAIT | MSG_NOSIGNAL);
-        if (sent < 0 && (errno == ENOTSOCK || errno == EBADF)) {
-            ssize_t unused = write(sock, crash_buf, b.pos);
-            (void)unused;
-        }
-    }
-
-    g_in_crash_handler.store(false, std::memory_order_release);
-    errno = saved_errno;
-    forward_crash_signal(sig, info, ucontext, prev);
+bool is_fold_milestone(uint32_t total) noexcept {
+    return total == 2u || total == 5u || total == 10u || total == 25u ||
+           total == 50u || total == 100u || (total > 100u && (total % 250u) == 0u);
 }
 
 } // namespace
@@ -304,10 +199,10 @@ void write_direct_log_raw(int prio, const char *buf, size_t len, bool mirror_log
     }
 }
 
-void write_direct_log_line(int prio, const std::string &line) {
+void write_direct_log_line(int prio, const std::string &line, bool mirror_logcat) {
     ErrnoRestorer errno_guard;
     std::string with_nl = line + "\n";
-    write_direct_log_raw(prio, with_nl.data(), with_nl.size(), true);
+    write_direct_log_raw(prio, with_nl.data(), with_nl.size(), mirror_logcat);
 }
 
 void emit_flight_event_pipe(
@@ -340,43 +235,74 @@ void emit_flight_event_pipe(
 }
 
 void emit_probe(const char *domain, const std::string &key, const std::string &val) {
-    if (__builtin_expect(!g_cfg.probe.enabled, 1)) return;
+    if (__builtin_expect(!g_cfg.probe.enabled || !domain, 1)) return;
     ErrnoRestorer errno_guard;
 
-    uint64_t h = hash_str(std::string(domain) + ":" + key);
+    const bool is_unmapped = (std::strstr(domain, "UNMAPPED") != nullptr);
+    std::string fold_sig;
+    fold_sig.reserve(std::strlen(domain) + key.size() + val.size() + 2);
+    fold_sig.append(domain);
+    fold_sig.push_back('\x1f');
+    fold_sig.append(key);
+    fold_sig.push_back('\x1f');
+    fold_sig.append(val);
+    uint64_t h = hash_str(fold_sig);
+
+    bool is_first = false;
+    uint32_t fold_delta = 0;
+
     while (g_probe_spinlock.test_and_set(std::memory_order_acquire)) {}
-    bool should_log = (g_probe_dedup.size() < 1500) && g_probe_dedup.insert(h).second;
+    auto it = g_probe_fold_map.find(h);
+    if (it == g_probe_fold_map.end()) {
+        if (g_probe_fold_map.size() < kMaxProbeFoldKeys) {
+            g_probe_fold_map.emplace(h, ProbeFoldCounter{1u, 1u});
+            is_first = true;
+        }
+    } else {
+        ++it->second.total;
+        if (is_fold_milestone(it->second.total)) {
+            fold_delta = it->second.total - it->second.sent;
+            it->second.sent = it->second.total;
+        }
+    }
     g_probe_spinlock.clear(std::memory_order_release);
 
-    if (!should_log) return;
+    if (is_first) {
+        // 普通探针走无锁令牌桶限流；UNMAPPED 缺口永不限流
+        if (!is_unmapped && !try_consume_probe_token()) {
+            return;
+        }
 
-    std::string stack = capture_caller_chain(2, 4);
-    std::ostringstream ss;
-    ss << "[PROBE][" << g_cfg.pkg_name << "][" << domain << "] "
-       << key << " => " << val << " @@ " << stack;
-    write_direct_log_line(ANDROID_LOG_WARN, ss.str());
-}
+        blackbox_write_record(
+            is_unmapped ? TraceLevel::WARN : TraceLevel::DEBUG,
+            TraceDomain::PROBE,
+            is_unmapped ? TraceKind::PROBE_UNMAPPED : TraceKind::PROBE_HIT,
+            domain,
+            key.c_str(),
+            val.c_str(),
+            0, 0, 0, 1);
 
-void install_crash_signal_logger(const std::string &pkg) {
-    std::strncpy(g_crash_pkg_name, pkg.c_str(), sizeof(g_crash_pkg_name) - 1);
-    g_crash_pkg_name[sizeof(g_crash_pkg_name) - 1] = '\0';
+        if (g_probe_log_fd >= 0) {
+            std::string stack = capture_caller_chain(2, 4);
+            std::ostringstream ss;
+            ss << "[PROBE][" << g_cfg.pkg_name << "][" << domain << "] "
+               << sanitize_flight_field(key) << " => " << sanitize_flight_field(val)
+               << " @@ " << sanitize_flight_field(stack) << "\n";
+            std::string line = ss.str();
+            write_direct_log_raw(ANDROID_LOG_WARN, line.data(), line.size(), false);
+        }
+        return;
+    }
 
-    using PFN_sa = int (*)(int, const struct sigaction *, struct sigaction *);
-    void *sc_h = dlopen("libsigchain.so", RTLD_NOW | RTLD_NOLOAD);
-    PFN_sa fn_sa = sc_h ? reinterpret_cast<PFN_sa>(dlsym(sc_h, "sigaction")) : nullptr;
-    g_crash_via_sigchain = (fn_sa != nullptr);
-    if (!fn_sa) fn_sa = &sigaction;
-
-    struct sigaction sa{};
-    sa.sa_sigaction = mirage_crash_signal_handler;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
-
-    fn_sa(SIGSEGV, &sa, &g_old_sigsegv);
-    fn_sa(SIGABRT, &sa, &g_old_sigabrt);
-    fn_sa(SIGBUS,  &sa, &g_old_sigbus);
-    fn_sa(SIGILL,  &sa, &g_old_sigill);
-    fn_sa(SIGFPE,  &sa, &g_old_sigfpe);
+    if (fold_delta > 0 && g_probe_log_fd >= 0) {
+        std::ostringstream ss;
+        ss << "[PROBE_FOLD]|" << sanitize_flight_field(domain)
+           << "|" << sanitize_flight_field(key)
+           << "|" << sanitize_flight_field(val)
+           << "|" << fold_delta << "\n";
+        std::string line = ss.str();
+        write_direct_log_raw(ANDROID_LOG_DEBUG, line.data(), line.size(), false);
+    }
 }
 
 } // namespace mirage

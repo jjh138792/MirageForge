@@ -18,6 +18,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include "core/blackbox.hpp"
 #include "core/config.hpp"
 #include "core/logger.hpp"
 #include "graphics/gles_hook.hpp"
@@ -46,8 +47,25 @@ enum class ElfHookRole : uint8_t {
     APP_ELF       = 1,
     SYS_LOADER    = 2, // 仅 libnativeloader*.so：监听 App 私有库懒加载
     SYS_SYSCALL   = 3, // 仅 5 个 Java/Core 运行时库：sysconf / sysinfo / uname
-    SYS_FULL_CORE = 4, // 仅传统 Hook 属性 / 显式 PLT 文件引擎 / 探针模式启用
+    SYS_FULL_CORE = 4, // 仅显式 Hook 属性引擎 / 显式 PLT 文件引擎启用（探针模式绝不侵入系统库）
 };
+
+struct BatchElfMeta {
+    ElfHookRole role = ElfHookRole::NONE;
+    std::string basename;
+    uintptr_t exec_start = 0;
+    uintptr_t exec_end   = 0;
+};
+
+const char *elf_role_to_str(ElfHookRole role) noexcept {
+    switch (role) {
+        case ElfHookRole::APP_ELF:       return "APP_ELF";
+        case ElfHookRole::SYS_LOADER:    return "SYS_LOADER";
+        case ElfHookRole::SYS_SYSCALL:   return "SYS_SYSCALL";
+        case ElfHookRole::SYS_FULL_CORE: return "SYS_FULL_CORE";
+        default:                         return "NONE";
+    }
+}
 
 std::mutex g_maps_mtx;
 std::atomic<bool> g_plt_rescan_pending{false};
@@ -101,9 +119,7 @@ bool seg_matches_pkg(const char *seg, const std::string &pkg, bool allow_dash) n
 
 bool match_app_subdir_with_pkg(const char *sub, const std::string &pkg) noexcept {
     if (!sub || sub[0] == '\0') return false;
-    // Android 8~10: <pkg>-<hash>/...
     if (seg_matches_pkg(sub, pkg, /*allow_dash=*/true)) return true;
-    // Android 11~17: ~~<random>==/<pkg>-<random>==/...
     if (sub[0] == '~' && sub[1] == '~') {
         const char *sl = std::strchr(sub, '/');
         if (sl && seg_matches_pkg(sl + 1, pkg, /*allow_dash=*/true)) return true;
@@ -166,7 +182,7 @@ bool is_target_app_elf_path(const char *path, size_t len) noexcept {
     return false;
 }
 
-// 默认全拒绝（Default-Deny）纯白名单 #2：系统桥接库仅限 /system/ 与 /apex/，图形 0 系统库侵入
+// 默认全拒绝（Default-Deny）纯白名单 #2：系统桥接库仅限 /system/ 与 /apex/，图形与探针 0 系统库侵入
 ElfHookRole classify_system_bridge_elf(
     const char *path,
     size_t len,
@@ -242,7 +258,9 @@ bool should_rescan_on_dlopen(const char *filename) noexcept {
     for (const char *sys : kCommonSysBare) {
         if (std::strcmp(filename, sys) == 0) return false;
     }
-    return g_cfg.gl.has_any_graphics_spoof() || should_use_file_io_plt();
+    return g_cfg.gl.has_any_graphics_spoof() ||
+           should_use_file_io_plt() ||
+           needs_native_prop_probe_plt_hooks();
 }
 
 void *hook_dlsym_all(void *handle, const char *symbol) {
@@ -356,6 +374,10 @@ void *hook_dlopen(const char *filename, int flags) {
     if (handle && should_rescan_on_dlopen(filename)) {
         ScopedHookGuard guard;
         if (guard) {
+            blackbox_write_record(
+                TraceLevel::INFO, TraceDomain::LINKER, TraceKind::EVENT,
+                "dlopen_rescan", filename, "app_elf_loaded", 0,
+                static_cast<int64_t>(reinterpret_cast<uintptr_t>(handle)));
             emit_probe("DLOPEN", filename, "Incremental PLT Hook");
             scan_and_commit_plt_hooks();
             if (needs_display_binder_route() &&
@@ -375,6 +397,10 @@ void *hook_android_dlopen_ext(const char *filename, int flags, const void *extin
     if (handle && should_rescan_on_dlopen(filename)) {
         ScopedHookGuard guard;
         if (guard) {
+            blackbox_write_record(
+                TraceLevel::INFO, TraceDomain::LINKER, TraceKind::EVENT,
+                "dlopen_ext_rescan", filename, "app_elf_loaded", 0,
+                static_cast<int64_t>(reinterpret_cast<uintptr_t>(handle)));
             emit_probe("DLOPEN_EXT", filename, "Incremental PLT Hook");
             scan_and_commit_plt_hooks();
             if (needs_display_binder_route() &&
@@ -433,17 +459,24 @@ void run_direct_got_patches(const std::vector<ElfAddrRange> &app_exec_ranges) {
 }
 
 void scan_and_commit_plt_hooks_locked() {
-    FILE *fp = orig_fopen ? orig_fopen("/proc/self/maps", "r") : std::fopen("/proc/self/maps", "r");
-    if (!fp) return;
+    TraceSpan plt_span(TraceDomain::LINKER, "plt_hook_scan", "elf_whitelist", true);
 
-    const bool use_file_plt     = should_use_file_io_plt();
-    const bool use_prop_plt     = needs_prop_plt_hooks();
-    const bool use_popen_plt    = g_cfg.build.any_prop_enabled() &&
-                                  (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK) &&
-                                  !g_cfg.build.prop_map.empty();
-    const bool use_syscall_plt  = needs_vfs_syscall_plt();
-    const bool use_loader_plt   = needs_dynamic_loader_hooks();
-    const bool use_prop_or_file = use_prop_plt || use_file_plt || use_popen_plt;
+    FILE *fp = orig_fopen ? orig_fopen("/proc/self/maps", "r") : std::fopen("/proc/self/maps", "r");
+    if (!fp) {
+        plt_span.fail(errno, "open_self_maps_failed");
+        return;
+    }
+
+    const bool use_file_plt      = should_use_file_io_plt();
+    const bool use_prop_override = needs_prop_override_plt_hooks();
+    const bool use_prop_probe    = needs_native_prop_probe_plt_hooks();
+    const bool use_popen_plt     = g_cfg.build.any_prop_enabled() &&
+                                   (g_cfg.build.effective_prop_mode == PropSpoofMode::HOOK) &&
+                                   !g_cfg.build.prop_map.empty();
+    const bool use_syscall_plt   = needs_vfs_syscall_plt();
+    const bool use_loader_plt    = needs_dynamic_loader_hooks();
+    // 严格收窄：探针模式绝不侵入系统库（SYS_FULL_CORE），仅显式 Hook 属性或显式 PLT 文件引擎才挂系统库
+    const bool use_prop_or_file  = use_prop_override || use_file_plt || use_popen_plt;
 
     const bool use_gles_plt   = g_cfg.gl.enabled && g_cfg.gl.has_any_gles();
     const bool use_vulkan_plt = g_cfg.gl.enabled && g_cfg.gl.has_any_vulkan();
@@ -453,7 +486,7 @@ void scan_and_commit_plt_hooks_locked() {
     std::vector<ElfAddrRange> app_exec_ranges;
     app_exec_ranges.reserve(16);
 
-    std::map<std::pair<dev_t, ino_t>, ElfHookRole> batch_to_hook;
+    std::map<std::pair<dev_t, ino_t>, BatchElfMeta> batch_to_hook;
     char line[1024];
 
     while (std::fgets(line, sizeof(line), fp)) {
@@ -506,23 +539,31 @@ void scan_and_commit_plt_hooks_locked() {
         }
 
         g_hooked_elf_segments.insert(seg_id);
+        const char *slash = std::strrchr(path, '/');
+        const char *fname = slash ? (slash + 1) : path;
+
         auto key = std::make_pair(dev, inode);
         auto it = batch_to_hook.find(key);
         if (it == batch_to_hook.end() || role == ElfHookRole::APP_ELF) {
-            batch_to_hook[key] = role;
+            batch_to_hook[key] = {role, fname, start, end};
         }
     }
     if (orig_fclose) orig_fclose(fp); else std::fclose(fp);
 
+    uint32_t total_regs = 0;
     for (const auto &entry : batch_to_hook) {
-        dev_t dev        = entry.first.first;
-        ino_t inode      = entry.first.second;
-        ElfHookRole role = entry.second;
-        const bool is_app = (role == ElfHookRole::APP_ELF);
+        dev_t dev               = entry.first.first;
+        ino_t inode             = entry.first.second;
+        const auto &meta        = entry.second;
+        ElfHookRole role        = meta.role;
+        const bool is_app       = (role == ElfHookRole::APP_ELF);
+        uint32_t lib_reg_cnt    = 0;
 
         auto reg = [&](const char *sym, void *new_fn, void **orig_slot) {
             void **target_old = (orig_slot && *orig_slot == nullptr) ? orig_slot : &g_discard_old_slot;
             g_zygisk_api->pltHookRegister(dev, inode, sym, new_fn, target_old);
+            ++lib_reg_cnt;
+            ++total_regs;
         };
 
         // 1. 动态库懒加载监听：仅 App ELF 与 libnativeloader*.so
@@ -534,16 +575,20 @@ void scan_and_commit_plt_hooks_locked() {
             reg("dlsym", reinterpret_cast<void *>(hook_dlsym_all), reinterpret_cast<void **>(&orig_dlsym));
         }
 
-        // 2. 属性 / 文件 I/O PLT：仅 App ELF 与 SYS_FULL_CORE
+        // 2. 属性探测 / 属性 Hook / 文件 I/O PLT：
+        //    - 探针模式：仅对 App 私有 .so 做最小 Native 属性探测（绝不碰系统库）
+        //    - 显式 Hook 属性 / 显式 PLT 文件模式：覆盖 App ELF 与 SYS_FULL_CORE
+        if ((is_app && (use_prop_override || use_prop_probe)) ||
+            (role == ElfHookRole::SYS_FULL_CORE && use_prop_override)) {
+            reg("__system_property_find", reinterpret_cast<void *>(hook_system_property_find), reinterpret_cast<void **>(&orig_system_property_find));
+            reg("__system_property_read_callback", reinterpret_cast<void *>(hook_system_property_read_callback), reinterpret_cast<void **>(&orig_system_property_read_callback));
+            reg("__system_property_read", reinterpret_cast<void *>(hook_system_property_read), reinterpret_cast<void **>(&orig_system_property_read));
+            reg("__system_property_get", reinterpret_cast<void *>(hook_system_property_get), reinterpret_cast<void **>(&orig_system_property_get));
+            reg("__system_property_foreach", reinterpret_cast<void *>(hook_system_property_foreach), reinterpret_cast<void **>(&orig_system_property_foreach));
+            reg("__system_property_find_nth", reinterpret_cast<void *>(hook_system_property_find_nth), reinterpret_cast<void **>(&orig_system_property_find_nth));
+        }
+
         if (is_app || role == ElfHookRole::SYS_FULL_CORE) {
-            if (use_prop_plt) {
-                reg("__system_property_find", reinterpret_cast<void *>(hook_system_property_find), reinterpret_cast<void **>(&orig_system_property_find));
-                reg("__system_property_read_callback", reinterpret_cast<void *>(hook_system_property_read_callback), reinterpret_cast<void **>(&orig_system_property_read_callback));
-                reg("__system_property_read", reinterpret_cast<void *>(hook_system_property_read), reinterpret_cast<void **>(&orig_system_property_read));
-                reg("__system_property_get", reinterpret_cast<void *>(hook_system_property_get), reinterpret_cast<void **>(&orig_system_property_get));
-                reg("__system_property_foreach", reinterpret_cast<void *>(hook_system_property_foreach), reinterpret_cast<void **>(&orig_system_property_foreach));
-                reg("__system_property_find_nth", reinterpret_cast<void *>(hook_system_property_find_nth), reinterpret_cast<void **>(&orig_system_property_find_nth));
-            }
             if (use_popen_plt) {
                 reg("popen", reinterpret_cast<void *>(hook_popen), reinterpret_cast<void **>(&orig_popen));
             }
@@ -613,6 +658,23 @@ void scan_and_commit_plt_hooks_locked() {
                 reg("clGetDeviceInfo", reinterpret_cast<void *>(hook_clGetDeviceInfo), reinterpret_cast<void **>(&orig_clGetDeviceInfo));
             }
         }
+
+        if (lib_reg_cnt > 0) {
+            char det[112];
+            std::snprintf(det, sizeof(det), "role=%s syms=%u range=0x%" PRIxPTR "-0x%" PRIxPTR,
+                          elf_role_to_str(role), lib_reg_cnt, meta.exec_start, meta.exec_end);
+            blackbox_write_record(
+                TraceLevel::DEBUG, TraceDomain::DIFF, TraceKind::DIFF_GOT,
+                "plt_commit", meta.basename.c_str(), det, 0, lib_reg_cnt);
+            if (is_app && meta.exec_end > meta.exec_start) {
+                blackbox_register_mem_range(
+                    static_cast<uint64_t>(meta.exec_start),
+                    static_cast<uint64_t>(meta.exec_end),
+                    MemRangeKind::HOOKED_ELF,
+                    meta.basename.c_str(),
+                    static_cast<uint16_t>(lib_reg_cnt));
+            }
+        }
     }
 
     if (!batch_to_hook.empty()) {
@@ -620,6 +682,11 @@ void scan_and_commit_plt_hooks_locked() {
     }
 
     run_direct_got_patches(app_exec_ranges);
+
+    char sum[96];
+    std::snprintf(sum, sizeof(sum), "libs=%zu regs=%u app_exec=%zu",
+                  batch_to_hook.size(), total_regs, app_exec_ranges.size());
+    plt_span.commit(sum, static_cast<int64_t>(total_regs));
 }
 
 } // namespace

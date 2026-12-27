@@ -51,24 +51,25 @@ jobs:
           echo ">>> Patched module/module.prop for Canary:"
           cat module/module.prop
 
-      - name: Setup Node.js 20 for WebUI
+      - name: Setup Node.js 24 LTS for WebUI
         uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '24'
 
       - name: Build Optical Liquid Glass WebUI
         working-directory: ./webui
         run: |
           npm pkg set version="${{ steps.meta.outputs.canary_semver }}"
           npm install
+          npm run check:i18n
           npm run build
           ls -la ../module/webroot
 
-      - name: Setup Android NDK r26d
+      - name: Setup Android NDK r30 LTS
         uses: nttld/setup-ndk@v1
         id: setup-ndk
         with:
-          ndk-version: r26d
+          ndk-version: r30
           add-to-path: true
 
       - name: Setup Rust Toolchain & Android Targets
@@ -80,7 +81,7 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-ndk
-          
+
       - name: Compile C++ Zygisk Engine & Rust mirageforge_cli
         env:
           ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
@@ -128,7 +129,7 @@ jobs:
         run: |
           ZIP_NAME="${{ steps.meta.outputs.zip_name }}"
           chmod +x module/META-INF/com/google/android/update-binary
-          chmod +x module/customize.sh module/action.sh module/uninstall.sh
+          chmod +x module/customize.sh module/service.sh module/action.sh module/uninstall.sh
           chmod +x module/bin/mirageforge_cli module/bin/*/mirageforge_cli
           cd module
           zip -r9 "../$ZIP_NAME" . -x "*.DS_Store"

@@ -36,6 +36,13 @@ bool uds_fetch_app_config(
     std::string *out_version,
     std::unordered_map<std::string, std::string> *out_entries);
 
+bool uds_register_session(
+    const std::string &sid,
+    int32_t pid,
+    int32_t uid,
+    const std::string &pkg,
+    const std::string &proc);
+
 bool uds_report_runtime_status(const std::string &pkg, const RuntimeStatusRecord &r);
 
 bool uds_push_telemetry(

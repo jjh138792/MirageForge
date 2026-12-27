@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -19,6 +20,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include "core/blackbox.hpp"
 #include "core/config.hpp"
 #include "prop/prop_trie.hpp"
 
@@ -67,6 +69,13 @@ struct AddrRange {
     uintptr_t end   = 0;
 };
 
+struct PropSmapsSummary {
+    uint32_t total_vmas   = 0;
+    uint32_t shared_vmas  = 0;
+    uint32_t private_vmas = 0;
+    uint64_t priv_dirty_kb = 0;
+};
+
 struct MapsSnapshot {
     std::vector<MapRegion> regions;
 
@@ -109,6 +118,122 @@ struct MapsSnapshot {
 uint64_t pack_dev_inode(unsigned int maj, unsigned int min, unsigned long ino) noexcept {
     uint64_t d = static_cast<uint64_t>(makedev(maj, min));
     return (d << 40) ^ (static_cast<uint64_t>(ino) * 11400714819323198485ULL);
+}
+
+// 采集 /__properties__/ 区间物理权限与真实私有脏页（仅当黑匣子已挂载时执行）
+PropSmapsSummary inspect_self_prop_smaps(
+    FILE *(*orig_fopen_fn)(const char *, const char *),
+    int (*orig_fclose_fn)(FILE *)) {
+    PropSmapsSummary out{};
+    if (!blackbox_is_attached()) return out;
+
+    FILE *fp = orig_fopen_fn ? orig_fopen_fn("/proc/self/smaps", "r") : std::fopen("/proc/self/smaps", "r");
+    if (!fp) return out;
+
+    bool in_private_prop = false;
+    char line[512];
+    while (std::fgets(line, sizeof(line), fp)) {
+        char c0 = line[0];
+        bool is_hdr = ((c0 >= '0' && c0 <= '9') || (c0 >= 'a' && c0 <= 'f')) &&
+                      (std::strchr(line, '-') != nullptr);
+        if (is_hdr) {
+            in_private_prop = false;
+            if (std::strstr(line, "/__properties__/") != nullptr) {
+                ++out.total_vmas;
+                const char *sp = std::strchr(line, ' ');
+                if (sp && sp[1] && sp[2] && sp[3] && sp[4]) {
+                    if (sp[4] == 's') {
+                        ++out.shared_vmas;
+                    } else if (sp[4] == 'p') {
+                        ++out.private_vmas;
+                        in_private_prop = true;
+                    }
+                }
+            }
+        } else if (in_private_prop && std::strncmp(line, "Private_Dirty:", 14) == 0) {
+            out.priv_dirty_kb += static_cast<uint64_t>(std::strtoull(line + 14, nullptr, 10));
+        }
+    }
+    if (orig_fclose_fn) orig_fclose_fn(fp); else std::fclose(fp);
+    return out;
+}
+
+std::string read_native_prop_value(
+    const prop_info *pi,
+    const char *key,
+    void (*orig_read_cb_fn)(const prop_info *, T_NativeReadCb, void *),
+    int (*orig_get_fn)(const char *, char *)) {
+    std::string val;
+    if (pi && orig_read_cb_fn) {
+        auto reader = [](void *c, const char *, const char *v, uint32_t) {
+            if (v) *static_cast<std::string *>(c) = v;
+        };
+        orig_read_cb_fn(pi, reader, &val);
+    } else if (key && orig_get_fn) {
+        char buf[PROP_VALUE_MAX] = {0};
+        if (orig_get_fn(key, buf) >= 0) val = buf;
+    }
+    return val;
+}
+
+void emit_prop_before_after_diff(
+    const char *mode_tag,
+    const std::unordered_map<std::string, std::string> &old_vals,
+    const prop_info *(*orig_find_fn)(const char *),
+    void (*orig_read_cb_fn)(const prop_info *, T_NativeReadCb, void *),
+    int (*orig_get_fn)(const char *, char *)) {
+    if (!blackbox_is_attached() || !orig_find_fn) return;
+
+    uint32_t ok_cnt = 0;
+    uint32_t mismatch_cnt = 0;
+    uint32_t logged_ok = 0;
+    constexpr uint32_t kMaxOkPropDiffLines = 180;
+
+    for (const auto &kv : g_cfg.build.prop_map) {
+        const prop_info *pi = orig_find_fn(kv.first.c_str());
+        if (!pi) {
+            if (!g_cfg.build.is_patch_only_prop(kv.first)) {
+                ++mismatch_cnt;
+                char d[112];
+                std::snprintf(d, sizeof(d), "missing_after want=%s", kv.second.c_str());
+                blackbox_write_record(
+                    TraceLevel::WARN, TraceDomain::DIFF, TraceKind::DIFF_PROP,
+                    mode_tag, kv.first.c_str(), d, 0, -1);
+            }
+            continue;
+        }
+        std::string actual = read_native_prop_value(pi, kv.first.c_str(), orig_read_cb_fn, orig_get_fn);
+        auto oit = old_vals.find(kv.first);
+        const char *old_s = (oit != old_vals.end()) ? oit->second.c_str() : "<absent>";
+
+        if (actual == kv.second) {
+            ++ok_cnt;
+            if (logged_ok < kMaxOkPropDiffLines) {
+                ++logged_ok;
+                char d[112];
+                std::snprintf(d, sizeof(d), "%s -> %s [OK]", old_s, actual.c_str());
+                blackbox_write_record(
+                    TraceLevel::DEBUG, TraceDomain::DIFF, TraceKind::DIFF_PROP,
+                    mode_tag, kv.first.c_str(), d, 0, 1);
+            }
+        } else {
+            ++mismatch_cnt;
+            char d[112];
+            std::snprintf(d, sizeof(d), "%s -> %s (want=%s) [MISMATCH]",
+                          old_s, actual.c_str(), kv.second.c_str());
+            blackbox_write_record(
+                TraceLevel::WARN, TraceDomain::DIFF, TraceKind::DIFF_PROP,
+                mode_tag, kv.first.c_str(), d, 0, -1);
+        }
+    }
+
+    char sum[112];
+    std::snprintf(sum, sizeof(sum), "verified=%u mismatch=%u logged_ok=%u",
+                  ok_cnt, mismatch_cnt, logged_ok);
+    blackbox_write_record(
+        mismatch_cnt > 0 ? TraceLevel::WARN : TraceLevel::INFO,
+        TraceDomain::DIFF, TraceKind::DIFF_PROP,
+        mode_tag, "prop_diff_summary", sum, 0, ok_cnt);
 }
 
 MapsSnapshot capture_maps_snapshot(
@@ -213,8 +338,10 @@ struct ContextNodeTable {
 struct ClonedPropArea {
     void *ptr         = nullptr;
     size_t len        = 0;
+    bool is_synth     = false;
     bool named_req    = false;
     bool mprotect_ok  = false;
+    std::string tag;
 };
 
 struct NodeMutationRecord {
@@ -440,7 +567,6 @@ void scan_arm64_func_for_libc_globals(
         if (!snap.is_readable(pc, 4)) break;
         uint32_t insn = *reinterpret_cast<const uint32_t *>(pc);
 
-        // 1. ADRP Xd, imm
         if ((insn & 0x9F000000u) == 0x90000000u) {
             uint32_t rd = insn & 0x1Fu;
             if (rd < 31) {
@@ -453,7 +579,6 @@ void scan_arm64_func_for_libc_globals(
             continue;
         }
 
-        // 2. ADR Xd, imm
         if ((insn & 0x9F000000u) == 0x10000000u) {
             uint32_t rd = insn & 0x1Fu;
             uint64_t immlo = (insn >> 29) & 0x3u;
@@ -467,7 +592,6 @@ void scan_arm64_func_for_libc_globals(
             continue;
         }
 
-        // 3. ADD Xd, Xn, #imm12
         if ((insn & 0xFF800000u) == 0x91000000u) {
             uint32_t rd = insn & 0x1Fu;
             uint32_t rn = (insn >> 5) & 0x1Fu;
@@ -484,7 +608,6 @@ void scan_arm64_func_for_libc_globals(
             continue;
         }
 
-        // 4. LDR Xt, [Xn, #pimm] (64-bit unsigned offset)
         if ((insn & 0xFFC00000u) == 0xF9400000u) {
             uint32_t rt = insn & 0x1Fu;
             uint32_t rn = (insn >> 5) & 0x1Fu;
@@ -514,7 +637,6 @@ void scan_arm64_func_for_libc_globals(
             continue;
         }
 
-        // 5. 无条件 B / BL imm26
         if ((insn & 0xFC000000u) == 0x14000000u || (insn & 0xFC000000u) == 0x94000000u) {
             int64_t rel = sign_extend(insn & 0x03FFFFFFu, 26) << 2;
             uintptr_t tgt = static_cast<uintptr_t>(static_cast<int64_t>(pc) + rel);
@@ -533,14 +655,12 @@ void scan_arm64_func_for_libc_globals(
             continue;
         }
 
-        // 6. RET
         if (insn == 0xD65F03C0u) {
             break;
         }
     }
 }
 
-// 基于 /proc/self/maps 真实分区文件名地面真值，动态定位 ContextNode::context_ 偏移
 int detect_context_field_offset(
     const MapsSnapshot &snap,
     uintptr_t array_base,
@@ -607,7 +727,6 @@ int detect_context_field_offset(
     return best_off;
 }
 
-// 严格布尔不变量探测 ContextNode::no_access_（全表每槽均在 {0,1} 且全部非空 pa_ 槽位恒为 0）
 int detect_no_access_offset(
     uintptr_t array_base,
     size_t count,
@@ -677,7 +796,6 @@ bool validate_context_node_layout(
     return true;
 }
 
-// 兜底直达路径：通过 Bionic 原生 VMA 名称 "[anon:System property context nodes]" 定位并过同一不变量校验
 bool locate_context_nodes_by_vma_name(
     const MapsSnapshot &snap,
     const std::unordered_map<uintptr_t, std::string> &pa_to_ctx_name,
@@ -820,7 +938,6 @@ bool locate_bionic_context_node_table_cached(
                 classify_backend(static_cast<uintptr_t>(ptr));
             }
         }
-        // AOSP SystemProperties 头部含 char property_filename_[1024]，contexts_/contexts_data_ 位于 ~0x408/+0x410
         for (size_t off = 0; off <= 0x600; off += 8) {
             uint64_t ptr = 0;
             if (read_u64_safe(snap, g + off, &ptr)) {
@@ -878,12 +995,10 @@ bool locate_bionic_context_node_table_cached(
         return false;
     };
 
-    // 1. 优先经由 SystemProperties -> ContextsSerialized 获取精确的 (context_nodes_, num_context_nodes_)
     if (try_scan_backends(primary_backends) || try_scan_backends(secondary_backends)) {
         return true;
     }
 
-    // 2. 兜底直达：通过 Bionic 原生 VMA 名称 "[anon:System property context nodes]" 定位
     ContextNodeTable vma_cand{};
     if (locate_context_nodes_by_vma_name(snap, pa_to_ctx_name, anchor_pas, &vma_cand)) {
         return cache_ok(vma_cand);
@@ -920,14 +1035,12 @@ void rollback_anon_mutations(
 }
 
 // ============================================================================
-// 新版零脏页匿名克隆 COW 主引擎（AArch64）：
-// - 预解析并缓存 ContextNode[]，未命中前零内存改动
-// - 阶段 1：克隆全部目标分区（保持 rw-p）、修改/尾插/合成并切 ContextNode::pa_
-// - 阶段 2：批量 best-effort 命名 + mprotect(PROT_READ)，单次重扫 maps 统一核验
-// - 异常兜底：若最终核验为 0，完整回滚全部 ContextNode 与匿名页再安全交由下游回退
+// 匿名克隆 COW 主引擎（AArch64）：接入 mf_* + TraceSpan + VMA/ContextNode 物理 Diff
 // ============================================================================
 bool try_apply_anon_redirect_cow(
     const MapsSnapshot &snap,
+    const PropSmapsSummary &pre_smaps,
+    const std::unordered_map<std::string, std::string> &old_vals,
     const std::vector<PropAreaVmaInfo> &vmas,
     const std::unordered_set<uintptr_t> &anchor_pas,
     const std::vector<std::vector<ExistingMatch>> &vma_existing,
@@ -941,6 +1054,8 @@ bool try_apply_anon_redirect_cow(
     int (*orig_fclose_fn)(FILE *),
     NativePropSpoofStats *out_stats,
     std::string *out_fail_reason) {
+    TraceSpan anon_span(TraceDomain::COW, "cow_anon_redirect", "bionic_context_nodes", true);
+
     std::unordered_map<uintptr_t, std::string> pa_to_ctx_name;
     pa_to_ctx_name.reserve(vmas.size() * 2);
     for (const auto &v : vmas) {
@@ -952,6 +1067,10 @@ bool try_apply_anon_redirect_cow(
     ContextNodeTable tbl{};
     if (!locate_bionic_context_node_table_cached(
             snap, orig_find_fn, pa_to_ctx_name, anchor_pas, &tbl, out_fail_reason)) {
+        anon_span.fallback_to("cow_inplace", 0,
+                              (out_fail_reason && !out_fail_reason->empty())
+                                  ? out_fail_reason->c_str()
+                                  : "context_node_table_miss");
         return false;
     }
 
@@ -980,7 +1099,14 @@ bool try_apply_anon_redirect_cow(
     clones.reserve(16);
     mutations.reserve(24);
 
-    auto wire_node_to_area = [&](uintptr_t node, uintptr_t orig_pa, uintptr_t new_pa, bool preserve_orig_na, uint8_t orig_na_val) {
+    auto wire_node_to_area = [&](
+        size_t node_idx,
+        uintptr_t node,
+        uintptr_t orig_pa,
+        uintptr_t new_pa,
+        bool preserve_orig_na,
+        uint8_t orig_na_val,
+        const char *ctx_tag) {
         NodeMutationRecord rec{};
         rec.node = node;
         rec.orig_pa = orig_pa;
@@ -1005,10 +1131,19 @@ bool try_apply_anon_redirect_cow(
 
         __atomic_store_n(pa_slot, new_pa, __ATOMIC_RELEASE);
         mutations.push_back(rec);
+
+        char tbuf[80];
+        char dbuf[112];
+        std::snprintf(tbuf, sizeof(tbuf), "node[%zu]@0x%" PRIxPTR, node_idx, node);
+        std::snprintf(dbuf, sizeof(dbuf), "pa: 0x%" PRIxPTR " -> 0x%" PRIxPTR " (%s)",
+                      orig_pa, new_pa, ctx_tag ? ctx_tag : "");
+        blackbox_write_record(
+            TraceLevel::DEBUG, TraceDomain::DIFF, TraceKind::DIFF_PROP,
+            "ctx_node_swap", tbuf, dbuf, 0, static_cast<int64_t>(node_idx));
     };
 
     // ------------------------------------------------------------------------
-    // 阶段 1A：已映射分区统一在 rw-p 匿名页上完成克隆、覆写、尾插与切指针
+    // 阶段 1A：已映射分区在 rw-p 匿名页克隆、覆写、尾插并切换 ContextNode::pa_
     // ------------------------------------------------------------------------
     for (size_t i = 0; i < vmas.size(); ++i) {
         if (vma_existing[i].empty() && vma_missing[i].empty()) continue;
@@ -1021,8 +1156,8 @@ bool try_apply_anon_redirect_cow(
         }
 
         size_t vma_len = static_cast<size_t>(vma.end - vma.start);
-        void *clone_mem = mmap(nullptr, vma_len, PROT_READ | PROT_WRITE,
-                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *clone_mem = mf_mmap(nullptr, vma_len, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0, vma.ctx_name.c_str());
         if (clone_mem == MAP_FAILED) {
             stats.skipped_props += static_cast<uint32_t>(vma_existing[i].size() + vma_missing[i].size());
             continue;
@@ -1085,10 +1220,10 @@ bool try_apply_anon_redirect_cow(
 
         for (size_t node_idx : nit->second) {
             uintptr_t node = tbl.base + node_idx * tbl.stride;
-            wire_node_to_area(node, vma.start, clone_base, false, 0);
+            wire_node_to_area(node_idx, node, vma.start, clone_base, false, 0, vma.ctx_name.c_str());
         }
 
-        clones.push_back({clone_mem, vma_len, false, false});
+        clones.push_back({clone_mem, vma_len, false, false, false, vma.ctx_name});
         stats.patched_existing += local_patched;
         stats.inserted_new     += local_inserted;
         stats.skipped_props    += local_skipped;
@@ -1096,8 +1231,7 @@ bool try_apply_anon_redirect_cow(
     }
 
     // ------------------------------------------------------------------------
-    // 阶段 1B：不可读分区进程内空区合成（仅针对用户显式配置且宿主未映射的属性；
-    //         PROP_PATCH: 只修不插键已提前过滤，绝不触发 128 KB 空区合成）
+    // 阶段 1B：不可读分区进程内空区合成（仅针对用户显式配置且宿主未映射的属性）
     // ------------------------------------------------------------------------
     if (!unmapped_groups.empty() && !null_nodes.empty()) {
         std::unordered_set<size_t> used_null_slots;
@@ -1107,8 +1241,9 @@ bool try_apply_anon_redirect_cow(
             const auto &kvs = grp.second;
             if (kvs.empty()) continue;
 
-            void *synth_mem = mmap(nullptr, kDefaultSynthPropAreaSize, PROT_READ | PROT_WRITE,
-                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            void *synth_mem = mf_mmap(nullptr, kDefaultSynthPropAreaSize, PROT_READ | PROT_WRITE,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0,
+                                      target_ctx.empty() ? "synth_prop" : target_ctx.c_str());
             if (synth_mem == MAP_FAILED) {
                 stats.skipped_props += static_cast<uint32_t>(kvs.size());
                 continue;
@@ -1174,9 +1309,11 @@ bool try_apply_anon_redirect_cow(
                 const prop_info *hit_pi = orig_find_fn(probe_key.c_str());
                 uintptr_t hit_addr = reinterpret_cast<uintptr_t>(hit_pi);
                 if (hit_addr >= synth_base + sizeof(PropAreaHeaderRaw) && hit_addr < synth_end) {
-                    wire_node_to_area(node, 0, synth_base, true, saved_na);
+                    wire_node_to_area(idx, node, 0, synth_base, true, saved_na,
+                                      target_ctx.empty() ? "synth" : target_ctx.c_str());
                     used_null_slots.insert(idx);
-                    clones.push_back({synth_mem, kDefaultSynthPropAreaSize, false, false});
+                    clones.push_back({synth_mem, kDefaultSynthPropAreaSize, true, false, false,
+                                      target_ctx.empty() ? "synth" : target_ctx});
                     stats.inserted_new     += pres.inserted_new;
                     stats.patched_existing += pres.patched_existing;
                     stats.skipped_props    += pres.skipped;
@@ -1200,29 +1337,32 @@ bool try_apply_anon_redirect_cow(
 
     if (clones.empty()) {
         if (out_fail_reason) *out_fail_reason = "no_clones";
+        anon_span.fallback_to("cow_inplace", 0, "no_clones");
         return false;
     }
 
     // ------------------------------------------------------------------------
-    // 阶段 2：批量 best-effort 命名 + 只读封印，随后仅读一次 /proc/self/maps 统一复检
+    // 阶段 2：批量 best-effort 命名 + 只读封印 + 登记区间与物理 VMA Diff
     // ------------------------------------------------------------------------
     for (auto &c : clones) {
         if (safe_vma_name) {
-            if (prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
-                      reinterpret_cast<unsigned long>(c.ptr),
-                      static_cast<unsigned long>(c.len),
-                      reinterpret_cast<unsigned long>(safe_vma_name)) == 0) {
+            if (mf_prctl(PR_SET_VMA, PR_SET_VMA_ANON_NAME,
+                         reinterpret_cast<unsigned long>(c.ptr),
+                         static_cast<unsigned long>(c.len),
+                         reinterpret_cast<unsigned long>(safe_vma_name),
+                         c.tag.c_str()) == 0) {
                 c.named_req = true;
             }
         }
-        c.mprotect_ok = (mprotect(c.ptr, c.len, PROT_READ) == 0);
+        c.mprotect_ok = (mf_mprotect(c.ptr, c.len, PROT_READ, c.tag.c_str()) == 0);
     }
 
     MapsSnapshot post_snap = capture_maps_snapshot(orig_fopen_fn, orig_fclose_fn);
     uint32_t ro_clean_cnt = 0;
     uint32_t named_clean_cnt = 0;
     for (const auto &c : clones) {
-        const MapRegion *r = post_snap.find(reinterpret_cast<uintptr_t>(c.ptr));
+        uintptr_t base_u = reinterpret_cast<uintptr_t>(c.ptr);
+        const MapRegion *r = post_snap.find(base_u);
         if (!r) continue;
         bool no_fault = (r->path.find("<fault>") == std::string::npos);
         bool is_ro = ((r->perms & (kPermR | kPermW | kPermX)) == kPermR);
@@ -1233,15 +1373,51 @@ bool try_apply_anon_redirect_cow(
     }
     stats.vma_named_ok = (!clones.empty() && named_clean_cnt == clones.size());
 
-    // ------------------------------------------------------------------------
-    // 最终读回核验：若未能通过 Bionic 读回，完整回滚所有 ContextNode 与匿名页再放行下游回退
-    // ------------------------------------------------------------------------
     stats.verified_ok = verify_native_prop_spoof(orig_find_fn, orig_read_cb_fn, orig_get_fn);
     if (stats.verified_ok == 0) {
         rollback_anon_mutations(tbl, mutations, clones);
         if (out_fail_reason) *out_fail_reason = "verify_0";
+        anon_span.fallback_to("cow_inplace", 0, "verify_0_rolled_back");
         return false;
     }
+
+    // 登记匿名克隆区间供 1C-3 尸检地址归属交叉判责，并写入物理 VMA & 属性 Before->After Diff
+    for (const auto &c : clones) {
+        uint64_t s = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(c.ptr));
+        blackbox_register_mem_range(
+            s, s + static_cast<uint64_t>(c.len),
+            c.is_synth ? MemRangeKind::COW_SYNTH : MemRangeKind::COW_ANON,
+            c.tag.c_str(),
+            c.mprotect_ok ? 1u : 0u);
+
+        char vbuf[112];
+        std::snprintf(vbuf, sizeof(vbuf), "anon=0x%" PRIx64 "-0x%" PRIx64 " perm=%s named=%u",
+                      s, s + static_cast<uint64_t>(c.len),
+                      c.mprotect_ok ? "r--p" : "rw-p",
+                      c.named_req ? 1u : 0u);
+        blackbox_write_record(
+            TraceLevel::DEBUG, TraceDomain::DIFF, TraceKind::DIFF_VMA,
+            "cow_anon_vma", c.tag.c_str(), vbuf, 0, static_cast<int64_t>(c.len));
+    }
+
+    PropSmapsSummary post_smaps = inspect_self_prop_smaps(orig_fopen_fn, orig_fclose_fn);
+    {
+        char sbuf[112];
+        std::snprintf(sbuf, sizeof(sbuf),
+                      "vma(s:%u->%u p:%u->%u) dirty=%llu->%lluKB clones=%zu",
+                      pre_smaps.shared_vmas, post_smaps.shared_vmas,
+                      pre_smaps.private_vmas, post_smaps.private_vmas,
+                      static_cast<unsigned long long>(pre_smaps.priv_dirty_kb),
+                      static_cast<unsigned long long>(post_smaps.priv_dirty_kb),
+                      clones.size());
+        blackbox_write_record(
+            post_smaps.priv_dirty_kb > pre_smaps.priv_dirty_kb ? TraceLevel::WARN : TraceLevel::INFO,
+            TraceDomain::DIFF, TraceKind::DIFF_VMA,
+            "cow_anon_smaps", "/__properties__/*", sbuf, 0,
+            static_cast<int64_t>(post_smaps.priv_dirty_kb));
+    }
+
+    emit_prop_before_after_diff("cow_anon", old_vals, orig_find_fn, orig_read_cb_fn, orig_get_fn);
 
     char diag_buf[240];
     std::snprintf(diag_buf, sizeof(diag_buf),
@@ -1259,6 +1435,7 @@ bool try_apply_anon_redirect_cow(
                   named_clean_cnt,
                   clones.size());
     stats.diag = diag_buf;
+    anon_span.commit(diag_buf, static_cast<int64_t>(stats.verified_ok));
     *out_stats = std::move(stats);
     return true;
 }
@@ -1266,9 +1443,11 @@ bool try_apply_anon_redirect_cow(
 #endif // defined(__aarch64__)
 
 // ============================================================================
-// 兜底引擎：原地 MAP_PRIVATE | MAP_FIXED 重映射（非 AArch64 或未命中布局时启用）
+// 引擎内降级路径：原地 MAP_PRIVATE | MAP_FIXED 重映射
 // ============================================================================
 NativePropSpoofStats apply_inplace_cow_fallback(
+    const PropSmapsSummary &pre_smaps,
+    const std::unordered_map<std::string, std::string> &old_vals,
     const std::vector<PropAreaVmaInfo> &vmas,
     const std::vector<std::vector<ExistingMatch>> &vma_existing,
     const std::vector<std::vector<std::pair<std::string, std::string>>> &vma_missing,
@@ -1277,7 +1456,11 @@ NativePropSpoofStats apply_inplace_cow_fallback(
     const std::string &anon_fail_reason,
     const prop_info *(*orig_find_fn)(const char *),
     void (*orig_read_cb_fn)(const prop_info *, T_NativeReadCb, void *),
-    int (*orig_get_fn)(const char *, char *)) {
+    int (*orig_get_fn)(const char *, char *),
+    FILE *(*orig_fopen_fn)(const char *, const char *),
+    int (*orig_fclose_fn)(FILE *)) {
+    TraceSpan inplace_span(TraceDomain::COW, "cow_inplace_remap", "/__properties__/*", true);
+
     NativePropSpoofStats stats{};
     stats.skipped_props = prior_skipped;
     stats.patch_only_skipped = patch_only_skipped;
@@ -1296,13 +1479,14 @@ NativePropSpoofStats apply_inplace_cow_fallback(
                 stats.skipped_props += static_cast<uint32_t>(vma_existing[i].size() + vma_missing[i].size());
                 continue;
             }
-            void *remapped = mmap(
+            void *remapped = mf_mmap(
                 reinterpret_cast<void *>(vma.start),
                 vma_len,
                 PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_FIXED,
                 pfd,
-                static_cast<off_t>(vma.offset)
+                static_cast<off_t>(vma.offset),
+                vma.ctx_name.c_str()
             );
             close(pfd);
             if (remapped == MAP_FAILED || reinterpret_cast<uintptr_t>(remapped) != vma.start) {
@@ -1311,7 +1495,8 @@ NativePropSpoofStats apply_inplace_cow_fallback(
             }
             writable = true;
         } else {
-            if (mprotect(reinterpret_cast<void *>(vma.start), vma_len, PROT_READ | PROT_WRITE) == 0) {
+            if (mf_mprotect(reinterpret_cast<void *>(vma.start), vma_len,
+                            PROT_READ | PROT_WRITE, vma.ctx_name.c_str()) == 0) {
                 writable = true;
             }
         }
@@ -1322,6 +1507,11 @@ NativePropSpoofStats apply_inplace_cow_fallback(
         }
 
         ++stats.remapped_vmas;
+        blackbox_register_mem_range(
+            static_cast<uint64_t>(vma.start),
+            static_cast<uint64_t>(vma.end),
+            MemRangeKind::COW_INPLACE,
+            vma.ctx_name.c_str());
 
         auto *hdr = reinterpret_cast<PropAreaHeaderRaw *>(vma.start);
         uint8_t *area_data = reinterpret_cast<uint8_t *>(vma.start) + sizeof(PropAreaHeaderRaw);
@@ -1365,10 +1555,36 @@ NativePropSpoofStats apply_inplace_cow_fallback(
             __atomic_fetch_add(&hdr->serial, 2u, __ATOMIC_RELEASE);
         }
 
-        mprotect(reinterpret_cast<void *>(vma.start), vma_len, PROT_READ);
+        mf_mprotect(reinterpret_cast<void *>(vma.start), vma_len, PROT_READ, vma.ctx_name.c_str());
+
+        char vbuf[112];
+        std::snprintf(vbuf, sizeof(vbuf), "0x%" PRIxPTR "-0x%" PRIxPTR " %s -> r--p",
+                      vma.start, vma.end, vma.is_shared ? "r--s" : "r--p");
+        blackbox_write_record(
+            TraceLevel::DEBUG, TraceDomain::DIFF, TraceKind::DIFF_VMA,
+            "cow_inplace_vma", vma.ctx_name.c_str(), vbuf, 0, static_cast<int64_t>(vma_len));
     }
 
     stats.verified_ok = verify_native_prop_spoof(orig_find_fn, orig_read_cb_fn, orig_get_fn);
+
+    PropSmapsSummary post_smaps = inspect_self_prop_smaps(orig_fopen_fn, orig_fclose_fn);
+    {
+        char sbuf[112];
+        std::snprintf(sbuf, sizeof(sbuf),
+                      "vma(s:%u->%u p:%u->%u) dirty=%llu->%lluKB remapped=%u",
+                      pre_smaps.shared_vmas, post_smaps.shared_vmas,
+                      pre_smaps.private_vmas, post_smaps.private_vmas,
+                      static_cast<unsigned long long>(pre_smaps.priv_dirty_kb),
+                      static_cast<unsigned long long>(post_smaps.priv_dirty_kb),
+                      stats.remapped_vmas);
+        blackbox_write_record(
+            TraceLevel::WARN, TraceDomain::DIFF, TraceKind::DIFF_VMA,
+            "cow_inplace_smaps", "/__properties__/*", sbuf, 0,
+            static_cast<int64_t>(post_smaps.priv_dirty_kb));
+    }
+
+    emit_prop_before_after_diff("cow_inplace", old_vals, orig_find_fn, orig_read_cb_fn, orig_get_fn);
+
     char diag_buf[208];
     if (!anon_fail_reason.empty()) {
         std::snprintf(diag_buf, sizeof(diag_buf),
@@ -1381,6 +1597,11 @@ NativePropSpoofStats apply_inplace_cow_fallback(
                       stats.remapped_vmas, stats.inserted_new, stats.patch_only_skipped);
     }
     stats.diag = diag_buf;
+    if (stats.verified_ok > 0) {
+        inplace_span.commit(diag_buf, static_cast<int64_t>(stats.verified_ok));
+    } else {
+        inplace_span.fail(0, diag_buf);
+    }
     return stats;
 }
 
@@ -1416,17 +1637,7 @@ uint32_t verify_native_prop_spoof(
             const prop_info *pi = orig_find_fn(kv.first.c_str());
             if (!pi) continue;
 
-            std::string actual;
-            if (orig_read_cb_fn) {
-                auto reader = [](void *c, const char *, const char *val, uint32_t) {
-                    if (val) *static_cast<std::string *>(c) = val;
-                };
-                orig_read_cb_fn(pi, reader, &actual);
-            } else if (orig_get_fn) {
-                char buf[PROP_VALUE_MAX] = {0};
-                if (orig_get_fn(kv.first.c_str(), buf) >= 0) actual = buf;
-            }
-
+            std::string actual = read_native_prop_value(pi, kv.first.c_str(), orig_read_cb_fn, orig_get_fn);
             if (actual == kv.second) {
                 verified_keys.insert(kv.first);
                 ++ok_cnt;
@@ -1459,17 +1670,23 @@ NativePropSpoofStats apply_cow_prop_spoof(
 
     ErrnoRestorer errno_guard;
 
-    // 1. 预热待改键：宿主机已存在的归入 existing；宿主机不存在时，PROP_PATCH: 只修不插直接跳过，
-    //    仅用户显式配置的键进入 missing（允许 trie 尾插 / 128 KB 空区合成）
+    // 1. 预热待改键并记录宿主机原值（供 Before -> After 物理 Diff）
     std::vector<ExistingMatch> existing;
     std::vector<std::pair<std::string, std::string>> missing;
+    std::unordered_map<std::string, std::string> old_vals;
     uint32_t patch_only_skipped = 0;
     existing.reserve(g_cfg.build.prop_map.size());
+    if (blackbox_is_attached()) {
+        old_vals.reserve(g_cfg.build.prop_map.size());
+    }
 
     for (const auto &kv : g_cfg.build.prop_map) {
         if (kv.first.empty()) continue;
         const prop_info *pi = orig_find_fn(kv.first.c_str());
         if (pi) {
+            if (blackbox_is_attached()) {
+                old_vals[kv.first] = read_native_prop_value(pi, kv.first.c_str(), orig_read_cb_fn, orig_get_fn);
+            }
             existing.push_back({reinterpret_cast<uintptr_t>(pi), kv.first, kv.second});
         } else if (g_cfg.build.is_patch_only_prop(kv.first)) {
             ++patch_only_skipped;
@@ -1501,7 +1718,8 @@ NativePropSpoofStats apply_cow_prop_spoof(
         anchor_pi_addrs.push_back(existing[0].pi_addr);
     }
 
-    // 2. 一次性获取有序 /proc/self/maps 快照并提取全部 /__properties__/ VMA
+    // 2. 采集操作前 VMA 与 smaps 物理快照
+    PropSmapsSummary pre_smaps = inspect_self_prop_smaps(orig_fopen_fn, orig_fclose_fn);
     MapsSnapshot snap = capture_maps_snapshot(orig_fopen_fn, orig_fclose_fn);
     std::vector<PropAreaVmaInfo> vmas = extract_prop_vmas_from_snapshot(snap);
     if (vmas.empty()) {
@@ -1584,10 +1802,10 @@ NativePropSpoofStats apply_cow_prop_spoof(
 
     std::string anon_fail_reason;
 #if defined(__aarch64__)
-    // 3. 优先走新版零脏页匿名克隆 + ContextNode::pa_ 重定向引擎
+    // 3. 优先走匿名克隆 + ContextNode::pa_ 重定向引擎
     NativePropSpoofStats anon_stats{};
     if (try_apply_anon_redirect_cow(
-            snap, vmas, anchor_pas, vma_existing, vma_missing, unmapped_groups,
+            snap, pre_smaps, old_vals, vmas, anchor_pas, vma_existing, vma_missing, unmapped_groups,
             patch_only_skipped,
             orig_find_fn, orig_read_cb_fn, orig_get_fn, orig_fopen_fn, orig_fclose_fn,
             &anon_stats, &anon_fail_reason)) {
@@ -1598,14 +1816,14 @@ NativePropSpoofStats apply_cow_prop_spoof(
     anon_fail_reason = "non_arm64";
 #endif
 
-    // 4. 自动回退：原地 MAP_PRIVATE | MAP_FIXED 重映射，并透传匿名重定向失败原因
+    // 4. 引擎内降级：原地 MAP_PRIVATE | MAP_FIXED 重映射（已在 anon_span 记 FALLBACK）
     uint32_t fallback_skipped = unplaced_existing;
     for (const auto &grp : unmapped_groups) {
         fallback_skipped += static_cast<uint32_t>(grp.second.size());
     }
     return apply_inplace_cow_fallback(
-        vmas, vma_existing, vma_missing, fallback_skipped, patch_only_skipped,
-        anon_fail_reason, orig_find_fn, orig_read_cb_fn, orig_get_fn);
+        pre_smaps, old_vals, vmas, vma_existing, vma_missing, fallback_skipped, patch_only_skipped,
+        anon_fail_reason, orig_find_fn, orig_read_cb_fn, orig_get_fn, orig_fopen_fn, orig_fclose_fn);
 }
 
 } // namespace mirage
