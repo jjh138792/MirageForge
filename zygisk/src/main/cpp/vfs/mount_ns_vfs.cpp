@@ -42,7 +42,7 @@ struct CompVfsJob {
 
 struct MountNsUnifiedChildReport {
     uint8_t mode;       // STAGE_MODE_* (1/2=Tier1 匿名零落盘, 3/4=Tier2 私有tmpfs, 5=Tier3 去特征实体)
-    uint8_t fail_stage; // 0=ok, 1=open_ns/unshare_fs, 2=setns, 3=priv, 4=stage_label
+    uint8_t fail_stage; // 0=ok, 1=open_ns/unshare_fs, 2=setns/not_isolated, 3=root_slave, 4=stage_label
     int32_t last_errno;
     uint8_t t1_fail_stage;
     int32_t t1_errno;
@@ -73,9 +73,9 @@ struct DetachedVfsMount {
 
 struct UnifiedMountWorkerArgs {
     int32_t app_pid = 0;
-    const char *app_ns_path = nullptr;
-    bool need_prop = false;
-    bool need_vfs  = false;
+    int32_t ppid    = 0;
+    bool need_prop  = false;
+    bool need_vfs   = false;
     const std::vector<PropMountCompJob> *prop_jobs = nullptr;
     const std::vector<CompVfsJob> *vfs_jobs        = nullptr;
     const TopoMountPlan *topo_plan                 = nullptr;
@@ -251,7 +251,7 @@ void close_detached_vfs_mounts(std::vector<DetachedVfsMount> &list) noexcept {
 // 仅作用于本线程私有 nsproxy，线程退出后内核自动释放，绝不污染 Companion 宿主机命名空间或 umask
 void *unified_mount_ns_worker_thread(void *arg) {
     auto *w = static_cast<UnifiedMountWorkerArgs *>(arg);
-    if (!w || !w->app_ns_path || !w->prop_jobs || !w->vfs_jobs || !w->topo_plan) {
+    if (!w || w->app_pid <= 1 || !w->prop_jobs || !w->vfs_jobs || !w->topo_plan) {
         return nullptr;
     }
 
@@ -275,10 +275,10 @@ void *unified_mount_ns_worker_thread(void *arg) {
     }
     umask(0);
 
-    int ns_fd_proc = open(w->app_ns_path, O_RDONLY | O_CLOEXEC);
-    if (ns_fd_proc < 0) {
+    bool ns_is_pidfd = false;
+    int ns_handle = open_target_mnt_ns_handle(w->app_pid, &ns_is_pidfd, &rep.last_errno);
+    if (ns_handle < 0) {
         rep.fail_stage = 1;
-        rep.last_errno = errno;
         return nullptr;
     }
 
@@ -359,36 +359,20 @@ void *unified_mount_ns_worker_thread(void *arg) {
         umount2(t1_anchor, MNT_DETACH);
     }
 
-    if (syscall(__NR_setns, ns_fd_proc, CLONE_NEWNS) != 0) {
-        rep.fail_stage = 2;
-        rep.last_errno = errno;
-        close(ns_fd_proc);
+    if (!enter_and_verify_target_mnt_ns(
+            w->app_pid, w->ppid, ns_handle, ns_is_pidfd, &rep.fail_stage, &rep.last_errno)) {
+        close(ns_handle);
         close_detached_prop_mounts(detached_props);
         close_detached_vfs_mounts(detached_vfs);
         close_detached_cpu_topo(detached_topo);
         return nullptr;
     }
-    close(ns_fd_proc);
+    close(ns_handle);
 
+    // 仅对根目录执行 MS_REC | MS_SLAVE：既阻止挂载向宿主机/Zygote 反向传播，
+    // 又完整保留 /dev、/proc、/sys 及其子挂载点的 master:<id> 传播标记（避免 peer group gap）
     bool root_slave = (mount(nullptr, "/", nullptr, MS_REC | MS_SLAVE, nullptr) == 0);
-
-    bool prop_dir_priv = false;
-    if (w->need_prop) {
-        bool dev_priv = (mount(nullptr, "/dev", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
-        prop_dir_priv = (mount(nullptr, "/dev/__properties__", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0) ||
-                        (mount(nullptr, "/__properties__", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0) ||
-                        dev_priv;
-    }
-
-    bool proc_priv = false;
-    bool sys_priv  = false;
-    if (w->need_vfs) {
-        proc_priv = (mount(nullptr, "/proc", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
-        sys_priv  = (mount(nullptr, "/sys", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0);
-    }
-
-    bool any_priv_ok = (w->need_prop && prop_dir_priv) || (w->need_vfs && (proc_priv || sys_priv));
-    if (!any_priv_ok) {
+    if (!root_slave) {
         rep.fail_stage = 3;
         rep.last_errno = errno;
         close_detached_prop_mounts(detached_props);
@@ -400,7 +384,7 @@ void *unified_mount_ns_worker_thread(void *arg) {
     uint32_t t1_attached = 0;
 
     if (t1_mode != STAGE_MODE_NONE) {
-        if (w->need_prop && prop_dir_priv) {
+        if (w->need_prop) {
             t1_attached += attach_detached_prop_mounts_in_worker(
                 detached_props,
                 rep.prop_results,
@@ -412,10 +396,9 @@ void *unified_mount_ns_worker_thread(void *arg) {
             close_detached_prop_mounts(detached_props);
         }
 
-        if (w->need_vfs && (proc_priv || sys_priv)) {
+        if (w->need_vfs) {
             for (auto &dv : detached_vfs) {
-                bool can_attach = ((dv.is_proc && proc_priv) || (!dv.is_proc && sys_priv)) &&
-                                  is_safe_vfs_mount_target(dv.tgt_path);
+                bool can_attach = is_safe_vfs_mount_target(dv.tgt_path);
                 struct stat tst{};
                 bool ok = can_attach &&
                           lstat(dv.tgt_path, &tst) == 0 &&
@@ -441,7 +424,7 @@ void *unified_mount_ns_worker_thread(void *arg) {
             }
             detached_vfs.clear();
 
-            if (sys_priv && topo_plan.active() && detached_topo.has_any_tree()) {
+            if (topo_plan.active() && detached_topo.has_any_tree()) {
                 TopoMountResult tres = attach_detached_cpu_topo_in_worker(
                     detached_topo, &live_collector, &rep.t1_errno);
                 rep.topo_flags          = tres.flags;
@@ -481,7 +464,7 @@ void *unified_mount_ns_worker_thread(void *arg) {
             const bool allow_live   = is_tmpfs_stage_mode(rep.mode);
             uint32_t fb_mounted     = 0;
 
-            if (w->need_prop && prop_dir_priv) {
+            if (w->need_prop) {
                 execute_prop_mounts_in_worker(
                     pid_stage_dir,
                     rep.mode,
@@ -497,13 +480,13 @@ void *unified_mount_ns_worker_thread(void *arg) {
                 }
             }
 
-            if (w->need_vfs && (proc_priv || sys_priv)) {
+            if (w->need_vfs) {
                 for (uint32_t i = 0; i < vfs_count; ++i) {
                     const char *tgt = vfs_jobs[i].path.c_str();
                     if (!is_safe_vfs_mount_target(tgt)) continue;
                     bool is_proc = (std::strncmp(tgt, "/proc/", 6) == 0);
                     bool is_sys  = (std::strncmp(tgt, "/sys/", 5) == 0);
-                    if ((is_proc && !proc_priv) || (is_sys && !sys_priv) || (!is_proc && !is_sys)) {
+                    if (!is_proc && !is_sys) {
                         continue;
                     }
                     struct stat tst{};
@@ -547,7 +530,7 @@ void *unified_mount_ns_worker_thread(void *arg) {
                     }
                 }
 
-                if (sys_priv && allow_live && topo_plan.active()) {
+                if (allow_live && topo_plan.active()) {
                     TopoMountResult tres = apply_cpu_topo_overlay_in_worker(
                         pid_stage_dir, topo_plan, is_force_ctx, &live_collector);
                     rep.topo_flags          = tres.flags;
@@ -624,9 +607,7 @@ bool verify_vfs_sentinel_as_app(
 } // namespace
 
 // ============================================================================
-// 统一 MountNS（App 侧，postAppSpecialize）：
-// 单次 IPC 合并提交属性区补丁任务 + CPU/内存正交 VFS 任务 + CPU 拓扑挂载计划（GPU 域不触碰文件系统）
-// 并落盘 /proc/self/mountinfo 增量 Diff 与宿主 vs 伪装 CPU 拓扑对照
+// 统一 MountNS（App 侧，postAppSpecialize）
 // ============================================================================
 MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
     MountNsExecSummary summary{};
@@ -758,8 +739,12 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
         return send_skip("ns_no_jobs(po=" + std::to_string(summary.prop_patch_only_skipped) + ")");
     }
 
-    // 挂载前采集 /proc/self/mountinfo 与宿主机 CPU 拓扑快照（供物理真相表 #3 Diff）
-    auto pre_mounts = capture_self_mountinfo();
+    // 仅在探针模式下读取 /proc/self/mountinfo，正常模式避免提前实例化 mountinfo procfs inode
+    const bool track_mountinfo = g_cfg.probe.enabled && blackbox_is_attached();
+    std::unordered_map<int, MountInfoEntry> pre_mounts;
+    if (track_mountinfo) {
+        pre_mounts = capture_self_mountinfo();
+    }
     const bool track_cpu_snap = want_vfs_ns && g_cfg.vfs.enable_cpu;
     CpuTopoSnapshot pre_cpu = track_cpu_snap ? capture_cpu_topo_snapshot() : CpuTopoSnapshot{};
 
@@ -812,7 +797,6 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
     }
     std::string comp_diag = read_str(ns_fd);
 
-    // 若 MountNS 内部发生了 Tier 1 -> Tier 2/3 降级，显式记入黑匣子告警流
     if (comp_diag.find("t1_fb=") != std::string::npos) {
         blackbox_write_record(
             TraceLevel::FALLBACK, TraceDomain::MOUNT_NS, TraceKind::SPAN_FALLBACK,
@@ -950,17 +934,48 @@ MountNsExecSummary request_unified_mount_ns_in_post_specialize(int ns_fd) {
                      " aliases=" + std::to_string(alias_total) + sentinel_note;
     }
 
-    // 落盘物理真相表 #3：/proc/self/mountinfo 增量 Diff + 宿主 vs 伪装 CPU 拓扑对照
-    emit_mountinfo_and_topo_diff(pre_mounts, track_cpu_snap, pre_cpu);
+    // 探针模式输出 /proc/self/mountinfo 物理 Diff；正常模式基于 IPC 回传结果汇总，零触碰 mountinfo
+    if (track_mountinfo) {
+        emit_mountinfo_and_topo_diff(pre_mounts, track_cpu_snap, pre_cpu);
+    } else if (blackbox_is_attached()) {
+        uint32_t proc_cnt = 0;
+        uint32_t sys_cnt  = 0;
+        for (size_t i = 0; i < vfs_jobs.size(); ++i) {
+            if (vfs_results[i] != 1) continue;
+            if (vfs_jobs[i].path.rfind("/proc/", 0) == 0) ++proc_cnt;
+            else if (vfs_jobs[i].path.rfind("/sys/", 0) == 0) ++sys_cnt;
+        }
+        if ((topo_flags & (kTopoFlagCpuDir | kTopoFlagCpufreqFallback)) != 0) ++sys_cnt;
+        if ((topo_flags & kTopoFlagBusDevs) != 0) ++sys_cnt;
+        uint32_t total_added = summary.prop_vmas_ok + proc_cnt + sys_cnt;
+        char sum_buf[112];
+        std::snprintf(sum_buf, sizeof(sum_buf),
+                      "added=%u(prop=%u,proc=%u,sys=%u) mode=ipc_summary",
+                      total_added, summary.prop_vmas_ok, proc_cnt, sys_cnt);
+        blackbox_write_record(
+            TraceLevel::INFO, TraceDomain::DIFF, TraceKind::DIFF_MOUNT,
+            "mountinfo_diff", "ipc_summary", sum_buf, 0, total_added);
+
+        if (track_cpu_snap) {
+            CpuTopoSnapshot post_cpu = capture_cpu_topo_snapshot();
+            char tbuf[112];
+            std::snprintf(tbuf, sizeof(tbuf),
+                          "cores:%d->%d present:%s->%s pol0_max:%s->%s",
+                          pre_cpu.cpuinfo_cores, post_cpu.cpuinfo_cores,
+                          pre_cpu.present.c_str(), post_cpu.present.c_str(),
+                          pre_cpu.pol0_max.c_str(), post_cpu.pol0_max.c_str());
+            blackbox_write_record(
+                TraceLevel::INFO, TraceDomain::DIFF, TraceKind::DIFF_MOUNT,
+                "cpu_topo_diff", "/sys/devices/system/cpu", tbuf, 0, post_cpu.cpuinfo_cores);
+        }
+    }
 
     summary.diag = comp_diag + app_notes;
     return summary;
 }
 
 // ============================================================================
-// 统一 MountNS（Companion 侧）：
-// 通过独立 pthread + unshare(CLONE_FS) + unshare(CLONE_NEWNS)/setns 执行三级零落盘挂载，
-// 消除多线程 fork() 潜在堆锁死锁，并由单线程 epoll + pidfd + timerfd 事件环统一托管活体节点
+// 统一 MountNS（Companion 侧）
 // ============================================================================
 MountNsExecSummary companion_handle_unified_mount_ns_sync(int ns_fd, int32_t app_pid) {
     MountNsExecSummary summary{};
@@ -1026,10 +1041,8 @@ MountNsExecSummary companion_handle_unified_mount_ns_sync(int ns_fd, int32_t app
         write_str(ns_fd, summary.diag);
     };
 
-    char app_ns_path[64] = {0};
-    if ((summary.prop_requested == 0 && summary.vfs_requested == 0) ||
-        !check_target_mnt_ns_isolated(app_pid, ppid, app_ns_path, sizeof(app_ns_path))) {
-        summary.diag = "ns_skip=ns_not_isolated";
+    if (summary.prop_requested == 0 && summary.vfs_requested == 0) {
+        summary.diag = "ns_skip=no_jobs";
         send_reply();
         return summary;
     }
@@ -1037,13 +1050,13 @@ MountNsExecSummary companion_handle_unified_mount_ns_sync(int ns_fd, int32_t app
     cleanup_stale_stage_dirs_throttled();
 
     UnifiedMountWorkerArgs wargs{};
-    wargs.app_pid     = app_pid;
-    wargs.app_ns_path = app_ns_path;
-    wargs.need_prop   = (prop_count > 0);
-    wargs.need_vfs    = (vfs_count > 0 || topo_plan.active());
-    wargs.prop_jobs   = &prop_jobs;
-    wargs.vfs_jobs    = &vfs_jobs;
-    wargs.topo_plan   = &topo_plan;
+    wargs.app_pid   = app_pid;
+    wargs.ppid      = ppid;
+    wargs.need_prop = (prop_count > 0);
+    wargs.need_vfs  = (vfs_count > 0 || topo_plan.active());
+    wargs.prop_jobs = &prop_jobs;
+    wargs.vfs_jobs  = &vfs_jobs;
+    wargs.topo_plan = &topo_plan;
 
     pthread_t wtid;
     int perr = pthread_create(&wtid, nullptr, unified_mount_ns_worker_thread, &wargs);

@@ -152,11 +152,20 @@ uint8_t prepare_fallback_stage_dir_in_worker(
     uint8_t *out_fail_stage,
     int32_t *out_errno) noexcept;
 
-bool check_target_mnt_ns_isolated(
+// 优先通过 pidfd_open(app_pid) + setns(pidfd, CLONE_NEWNS) 切入目标挂载命名空间并校验隔离性，
+// 全程零触碰 /proc/<app_pid>/ns/mnt；低版本内核自动回退至 /proc/<app_pid>/ns/mnt
+int open_target_mnt_ns_handle(
+    int32_t app_pid,
+    bool *out_is_pidfd,
+    int32_t *out_errno) noexcept;
+
+bool enter_and_verify_target_mnt_ns(
     int32_t app_pid,
     int32_t ppid,
-    char *out_app_ns_path,
-    size_t out_sz) noexcept;
+    int ns_handle,
+    bool is_pidfd,
+    uint8_t *out_fail_stage,
+    int32_t *out_errno) noexcept;
 
 // 交由 Companion 单线程 epoll + pidfd + timerfd 事件环统一托管活体节点与 Tier 3 退出清理；
 // 无论成功与否均由本函数接管 items 中所有 FD 的生命周期，返回已托管的活体节点数

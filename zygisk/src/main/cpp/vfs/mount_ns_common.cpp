@@ -200,7 +200,6 @@ void read_host_meminfo_extras_raw(
 void cleanup_tier3_dir_safe(const std::string &dir_path) {
     if (dir_path.empty()) return;
     remove_dir_recursive_shallow(dir_path, 0);
-    // 若外层去特征化目录已空，一并回收保持零痕迹（非空时 ENOTEMPTY 无害忽略）
     rmdir(TIER3_STAGE_ROOT);
 }
 
@@ -252,10 +251,7 @@ bool mount_anon_tmpfs_onto_anchor(
 }
 
 // ============================================================================
-// Companion 单线程生命周期事件环（epoll + pidfd_open + timerfd）：
-// - 淘汰每应用独立 pthread + usleep 轮询，统一以单线程驱动活体刷新与进程退出回收
-// - 空闲或仅监听 pidfd 时自动撤防 timerfd，零额外唤醒与 CPU 开销
-// - 进程退出瞬间通过 pidfd 释放活体 FD 并秒级清理 Tier 3 实体暂存目录
+// Companion 单线程生命周期事件环（epoll + pidfd_open + timerfd）
 // ============================================================================
 class CompanionLifecycleHub {
 public:
@@ -421,7 +417,6 @@ private:
             }
         }
         if (oldest != sessions_.end()) {
-            // 若旧进程仍存活则不删除其 Tier 3 挂载实体目录，防止引发 (deleted)
             bool dead = is_pid_dead(oldest->first);
             close_session_resources(oldest->second, dead);
             sessions_.erase(oldest);
@@ -440,7 +435,7 @@ private:
         if (need_timer && !timer_armed_) {
             struct itimerspec its{};
             its.it_interval.tv_sec  = 2;
-            its.it_interval.tv_nsec = 500000000L; // 2.5s 统一活体节拍
+            its.it_interval.tv_nsec = 500000000L;
             its.it_value            = its.it_interval;
             if (timerfd_settime(timer_fd_, 0, &its, nullptr) == 0) {
                 timer_armed_ = true;
@@ -586,7 +581,6 @@ private:
     bool started_ = false;
     std::vector<PendingSession> pending_;
 
-    // 以下成员仅由单线程 event_loop 独占访问，无需加锁
     int epoll_fd_ = -1;
     int wake_fd_  = -1;
     int timer_fd_ = -1;
@@ -640,7 +634,6 @@ bool is_safe_prop_mount_target(const char *path) noexcept {
         return false;
     }
     if (rest[0] == '\0') return false;
-    // 属性分区文件均为 /dev/__properties__/<ctx> 一级扁平节点，拒绝任何子目录斜杠或 ..
     for (const char *p = rest; *p != '\0'; ++p) {
         if (*p == '/' || (*p == '.' && p[1] == '.')) return false;
         if (static_cast<unsigned char>(*p) <= 0x20) return false;
@@ -849,7 +842,6 @@ void cleanup_stale_stage_dirs_throttled() {
         return;
     }
 
-    // 仅清理已存在的残留目录，绝不反向创建任何目录
     sweep_stage_root(PRIVATE_STAGE_ROOT, /*remove_root_if_empty=*/false);
     sweep_stage_root(TIER3_STAGE_ROOT, /*remove_root_if_empty=*/true);
     sweep_stage_root(LEGACY_STAGE_ROOT, /*remove_root_if_empty=*/true);
@@ -1151,23 +1143,99 @@ uint8_t prepare_fallback_stage_dir_in_worker(
     return STAGE_MODE_NONE;
 }
 
-bool check_target_mnt_ns_isolated(
+int open_target_mnt_ns_handle(
+    int32_t app_pid,
+    bool *out_is_pidfd,
+    int32_t *out_errno) noexcept {
+    if (out_is_pidfd) *out_is_pidfd = false;
+    if (app_pid <= 1) {
+        if (out_errno) *out_errno = EINVAL;
+        return -1;
+    }
+
+    // 优先用 pidfd_open 锁定目标进程，全程不触碰 /proc/<app_pid>/ns/mnt 避免提前实例化 procfs inode
+    int pfd = sys_pidfd_open(static_cast<pid_t>(app_pid), 0);
+    if (pfd >= 0) {
+        if (out_is_pidfd) *out_is_pidfd = true;
+        return pfd;
+    }
+
+    char app_ns_path[64];
+    std::snprintf(app_ns_path, sizeof(app_ns_path), "/proc/%d/ns/mnt", app_pid);
+    int nfd = open(app_ns_path, O_RDONLY | O_CLOEXEC);
+    if (nfd < 0 && out_errno) {
+        *out_errno = errno;
+    }
+    return nfd;
+}
+
+bool enter_and_verify_target_mnt_ns(
     int32_t app_pid,
     int32_t ppid,
-    char *out_app_ns_path,
-    size_t out_sz) noexcept {
-    char ppid_ns_path[64];
-    char app_ns_id[64] = {0}, ppid_ns_id[64] = {0}, init_ns_id[64] = {0};
-    std::snprintf(out_app_ns_path, out_sz, "/proc/%d/ns/mnt", app_pid);
-    std::snprintf(ppid_ns_path, sizeof(ppid_ns_path), "/proc/%d/ns/mnt", ppid);
+    int ns_handle,
+    bool is_pidfd,
+    uint8_t *out_fail_stage,
+    int32_t *out_errno) noexcept {
+    if (ns_handle < 0) {
+        if (out_fail_stage) *out_fail_stage = 1;
+        if (out_errno) *out_errno = EBADF;
+        return false;
+    }
 
-    ssize_t l_app  = readlink(out_app_ns_path, app_ns_id, sizeof(app_ns_id) - 1);
-    ssize_t l_ppid = (ppid > 0) ? readlink(ppid_ns_path, ppid_ns_id, sizeof(ppid_ns_id) - 1) : -1;
-    ssize_t l_init = readlink("/proc/1/ns/mnt", init_ns_id, sizeof(init_ns_id) - 1);
+    int rc = static_cast<int>(syscall(__NR_setns, ns_handle, CLONE_NEWNS));
+    if (rc != 0 && is_pidfd && (errno == EINVAL || errno == ENOSYS || errno == EBADF)) {
+        // 低于 Linux 5.8 的旧内核不支持 setns(pidfd, CLONE_NEWNS)，自动回退至 /proc/<app_pid>/ns/mnt
+        char app_ns_path[64];
+        std::snprintf(app_ns_path, sizeof(app_ns_path), "/proc/%d/ns/mnt", app_pid);
+        int fallback_fd = open(app_ns_path, O_RDONLY | O_CLOEXEC);
+        if (fallback_fd >= 0) {
+            rc = static_cast<int>(syscall(__NR_setns, fallback_fd, CLONE_NEWNS));
+            int saved = errno;
+            close(fallback_fd);
+            errno = saved;
+        }
+    }
 
-    return (l_app > 0) &&
-           (l_init <= 0 || std::strcmp(app_ns_id, init_ns_id) != 0) &&
-           (l_ppid <= 0 || std::strcmp(app_ns_id, ppid_ns_id) != 0);
+    if (rc != 0) {
+        if (out_fail_stage) *out_fail_stage = 2;
+        if (out_errno) *out_errno = errno;
+        return false;
+    }
+
+    // 切入后仅通过 Companion 自身线程的 /proc/thread-self/ns/mnt 校验隔离性（不触碰目标 App procfs）
+    struct stat st_self{};
+    if (stat("/proc/thread-self/ns/mnt", &st_self) != 0) {
+        char self_tid_path[64];
+        long tid = syscall(__NR_gettid);
+        std::snprintf(self_tid_path, sizeof(self_tid_path), "/proc/self/task/%ld/ns/mnt", tid);
+        if (stat(self_tid_path, &st_self) != 0) {
+            if (out_fail_stage) *out_fail_stage = 2;
+            if (out_errno) *out_errno = errno;
+            return false;
+        }
+    }
+
+    struct stat st_init{};
+    if (stat("/proc/1/ns/mnt", &st_init) == 0 &&
+        st_self.st_dev == st_init.st_dev && st_self.st_ino == st_init.st_ino) {
+        if (out_fail_stage) *out_fail_stage = 2;
+        if (out_errno) *out_errno = EPERM;
+        return false;
+    }
+
+    if (ppid > 0) {
+        char ppid_ns_path[64];
+        std::snprintf(ppid_ns_path, sizeof(ppid_ns_path), "/proc/%d/ns/mnt", ppid);
+        struct stat st_ppid{};
+        if (stat(ppid_ns_path, &st_ppid) == 0 &&
+            st_self.st_dev == st_ppid.st_dev && st_self.st_ino == st_ppid.st_ino) {
+            if (out_fail_stage) *out_fail_stage = 2;
+            if (out_errno) *out_errno = EPERM;
+            return false;
+        }
+    }
+
+    return true;
 }
 
 uint32_t register_companion_mount_session(
