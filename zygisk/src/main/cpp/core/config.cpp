@@ -168,9 +168,22 @@ bool is_sdk_sensitive_prop_key(const std::string &k) noexcept {
 }
 
 bool is_valid_prop_key(const std::string &k) noexcept {
-    if (k.empty() || k.size() > 128) return false;
+    if (k.empty() || k.size() > 128 || k.front() == '.' || k.back() == '.') {
+        return false;
+    }
+    bool prev_dot = false;
     for (unsigned char c : k) {
-        if (c <= 0x20 || c == ':') return false;
+        bool ok = (c >= 'a' && c <= 'z') ||
+                  (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '.' || c == '_' || c == '-';
+        if (!ok) return false;
+        if (c == '.') {
+            if (prev_dot) return false;
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
     }
     return true;
 }
@@ -178,6 +191,7 @@ bool is_valid_prop_key(const std::string &k) noexcept {
 } // namespace
 
 void load_modular_config(const std::vector<std::pair<std::string, std::string>> &raw_kvs) {
+    int conf_schema = 1;
     bool legacy_vfs_on = false;
     bool legacy_vfs_nodes_on = false;
     bool legacy_mount_ns_on = false;
@@ -192,7 +206,8 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
     for (const auto &kv : raw_kvs) {
         const std::string &k = kv.first;
         const std::string &v = kv.second;
-        if (k == "META:ENABLE_BUILD")          g_cfg.build.enabled = (v == "1");
+        if (k == "META:CONF_SCHEMA")           conf_schema = std::atoi(v.c_str());
+        else if (k == "META:ENABLE_BUILD")     g_cfg.build.enabled = (v == "1");
         else if (k == "META:ENABLE_PROP")      { g_cfg.build.prop_enabled = (v == "1"); has_enable_prop = true; }
         else if (k == "META:PROP_MODE")        { g_cfg.build.prop_mode = parse_prop_mode(v); has_prop_mode = true; }
         else if (k == "META:ENABLE_COW_PROP")  legacy_cow_on = (v == "1");
@@ -217,7 +232,6 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
         legacy_vfs_nodes_on = true;
     }
 
-    // 文件引擎严格只服务 CPU / 内存与内核域，GPU 域绝不越界拉起文件引擎
     const bool any_file_domain = g_cfg.vfs.enable_cpu || g_cfg.vfs.enable_mem || legacy_vfs_nodes_on;
     if (!has_vfs_mode) {
         if (any_file_domain) {
@@ -252,7 +266,35 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
     }
     g_cfg.build.effective_prop_mode = g_cfg.build.prop_mode;
 
+    std::unordered_set<std::string> explicit_custom_keys;
     std::unordered_set<std::string> explicit_prop_keys;
+
+    auto accept_prop_custom = [&](const std::string &real_key, const std::string &val) {
+        if (!is_valid_prop_key(real_key)) return;
+        if (!g_cfg.build.force_spoof_sdk && is_sdk_sensitive_prop_key(real_key)) return;
+        g_cfg.build.prop_map[real_key] = val;
+        explicit_custom_keys.insert(real_key);
+        explicit_prop_keys.insert(real_key);
+        g_cfg.build.prop_patch_only_keys.erase(real_key);
+    };
+
+    auto accept_prop_standard = [&](const std::string &real_key, const std::string &val) {
+        if (!is_valid_prop_key(real_key)) return;
+        if (!g_cfg.build.force_spoof_sdk && is_sdk_sensitive_prop_key(real_key)) return;
+        if (explicit_custom_keys.find(real_key) != explicit_custom_keys.end()) return;
+        g_cfg.build.prop_map[real_key] = val;
+        explicit_prop_keys.insert(real_key);
+        g_cfg.build.prop_patch_only_keys.erase(real_key);
+    };
+
+    auto accept_prop_patch_only = [&](const std::string &real_key, const std::string &val) {
+        if (!is_valid_prop_key(real_key)) return;
+        if (!g_cfg.build.force_spoof_sdk && is_sdk_sensitive_prop_key(real_key)) return;
+        if (explicit_custom_keys.find(real_key) != explicit_custom_keys.end()) return;
+        if (explicit_prop_keys.find(real_key) != explicit_prop_keys.end()) return;
+        g_cfg.build.prop_map[real_key] = val;
+        g_cfg.build.prop_patch_only_keys.insert(real_key);
+    };
 
     for (const auto &kv : raw_kvs) {
         const std::string &k = kv.first;
@@ -292,7 +334,6 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
             continue;
         }
 
-        // OpenCL 完全独立解析：不借用 GLES / VULKAN 字段，未配置项恒保持空/0
         if (k.rfind("OPENCL:", 0) == 0) {
             if (!g_cfg.gl.enabled) continue;
             if (k == "OPENCL:DEVICE_NAME")         g_cfg.gl.ocl_device_name = v;
@@ -346,24 +387,17 @@ void load_modular_config(const std::vector<std::pair<std::string, std::string>> 
                 continue;
             }
             g_cfg.build.version_map[v_field] = v;
+        } else if (k.rfind("PROP_CUSTOM_EMPTY:", 0) == 0) {
+            accept_prop_custom(k.substr(18), "");
+        } else if (k.rfind("PROP_CUSTOM:", 0) == 0) {
+            accept_prop_custom(k.substr(12), v);
         } else if (k.rfind("PROP_PATCH:", 0) == 0) {
-            std::string real_key = k.substr(11);
-            if (!is_valid_prop_key(real_key)) continue;
-            if (!g_cfg.build.force_spoof_sdk && is_sdk_sensitive_prop_key(real_key)) {
-                continue;
-            }
-            if (explicit_prop_keys.find(real_key) == explicit_prop_keys.end()) {
-                g_cfg.build.prop_map[real_key] = v;
-                g_cfg.build.prop_patch_only_keys.insert(real_key);
-            }
-        } else {
-            if (!is_valid_prop_key(k)) continue;
-            if (!g_cfg.build.force_spoof_sdk && is_sdk_sensitive_prop_key(k)) {
-                continue;
-            }
-            g_cfg.build.prop_map[k] = v;
-            explicit_prop_keys.insert(k);
-            g_cfg.build.prop_patch_only_keys.erase(k);
+            accept_prop_patch_only(k.substr(11), v);
+        } else if (k.rfind("PROP:", 0) == 0) {
+            accept_prop_standard(k.substr(5), v);
+        } else if (conf_schema < 2) {
+            // 仅对升级前未重编译的 v1.5.0 旧版 .conf 兼容无前缀属性行；Schema >= 2 默认拒绝
+            accept_prop_standard(k, v);
         }
     }
 

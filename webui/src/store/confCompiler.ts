@@ -16,6 +16,7 @@ import {
   sanitizeVfsMode,
   type AppRoute,
   type DeviceTemplate,
+  type TemplateMeta,
   type VfsSpoofMode,
 } from './types';
 
@@ -45,12 +46,33 @@ function cleanInt(v: unknown): number {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
+function cleanTemplateMeta(raw?: Partial<TemplateMeta> | null): TemplateMeta | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: TemplateMeta = {};
+  const source = cleanStr(raw.source).trim();
+  const category = cleanStr(raw.category).trim();
+  const author = cleanStr(raw.author).trim();
+  const version = cleanStr(raw.version).trim();
+  const versionCode = cleanInt(raw.version_code);
+  const description = cleanStr(raw.description).trim();
+  const upstreamKey = cleanStr(raw.upstream_key).trim();
+  if (source) out.source = source;
+  if (category) out.category = category;
+  if (author) out.author = author;
+  if (version) out.version = version;
+  if (versionCode > 0) out.version_code = versionCode;
+  if (description) out.description = description;
+  if (upstreamKey) out.upstream_key = upstreamKey;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 /**
  * 零侵入模板字段归一化：
- * 严格仅保证字段类型完整（缺失项归为 "" 或 0），绝不静默脑补任何默认假值或跨后端借值。
+ * 仅保证字段类型完整（缺失项归为 "" 或 0），不静默填充默认值。
  */
 export function normalizeTemplateFields(raw: Partial<DeviceTemplate>): DeviceTemplate {
-  return {
+  const meta = cleanTemplateMeta(raw._meta);
+  const tpl: DeviceTemplate = {
     id: cleanStr(raw.id),
     name: cleanStr(raw.name),
     MODEL: cleanStr(raw.MODEL),
@@ -62,6 +84,11 @@ export function normalizeTemplateFields(raw: Partial<DeviceTemplate>): DeviceTem
     HARDWARE: cleanStr(raw.HARDWARE),
     BOOTLOADER: cleanStr(raw.BOOTLOADER),
     CHARACTERISTICS: cleanStr(raw.CHARACTERISTICS),
+    BRAND_FOR_ATTESTATION: cleanStr(raw.BRAND_FOR_ATTESTATION),
+    MANUFACTURER_FOR_ATTESTATION: cleanStr(raw.MANUFACTURER_FOR_ATTESTATION),
+    MODEL_FOR_ATTESTATION: cleanStr(raw.MODEL_FOR_ATTESTATION),
+    DEVICE_FOR_ATTESTATION: cleanStr(raw.DEVICE_FOR_ATTESTATION),
+    PRODUCT_FOR_ATTESTATION: cleanStr(raw.PRODUCT_FOR_ATTESTATION),
     SOC_MANUFACTURER: cleanStr(raw.SOC_MANUFACTURER),
     SOC_MODEL: cleanStr(raw.SOC_MODEL),
     SUPPORTED_ABIS: cleanStr(raw.SUPPORTED_ABIS),
@@ -107,9 +134,13 @@ export function normalizeTemplateFields(raw: Partial<DeviceTemplate>): DeviceTem
     KERNEL_VERSION: cleanStr(raw.KERNEL_VERSION),
     CUSTOM_PROPS: cleanStr(raw.CUSTOM_PROPS),
   };
+  if (meta) {
+    tpl._meta = meta;
+  }
+  return tpl;
 }
 
-/** 兼容旧导出名，内部已改为零侵入归一化 */
+/** 兼容旧导出名 */
 export const normalizeTemplateVulkanFields = normalizeTemplateFields;
 
 export function normalizeAppRoute(raw: Partial<AppRoute> & { tplId: string }): AppRoute {
@@ -193,27 +224,25 @@ function parseFingerprintTypeTags(fp: string): [string, string] | null {
   return bt && tg ? [bt, tg] : null;
 }
 
-function isBlockedCustomProp(k: string, sdkSpoof: boolean): boolean {
-  // 严格拦截任何含 ':' 或控制/空白字符的键，防止 CUSTOM_PROPS 注入 META:/GLES:/VFS:/PROP_PATCH: 内部指令
-  if (!k || /[:\x00-\x20]/.test(k) || k.includes('lcd_density') || k.endsWith('.dpi')) {
-    return true;
+function isValidPropKey(k: string): boolean {
+  if (!k || k.length > 128 || k.startsWith('.') || k.endsWith('.') || k.includes('..')) {
+    return false;
   }
-  if (
-    !sdkSpoof &&
-    (k.includes('build.version.sdk') ||
-      k.includes('build.version.release') ||
-      k.includes('first_api_level') ||
-      k.includes('preview_sdk') ||
-      k.includes('version.codename'))
-  ) {
-    return true;
-  }
-  return false;
+  return /^[a-zA-Z0-9._-]+$/.test(k);
+}
+
+function isSdkSensitiveProp(k: string): boolean {
+  return (
+    k.includes('build.version.sdk') ||
+    k.includes('build.version.release') ||
+    k.includes('first_api_level') ||
+    k.includes('preview_sdk') ||
+    k.includes('version.codename')
+  );
 }
 
 /**
- * 与 Rust cli/src/compiler.rs 保持 1:1 完全对齐的编译预览函数
- * （真机落盘统一由 Rust CLI 执行，此函数仅用于前端预览 / 兼容导出）
+ * 与 Rust cli/src/compiler.rs 保持 1:1 对齐的编译预览函数（Schema v2）
  */
 export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRoute): string {
   const tpl = normalizeTemplateFields(rawTpl);
@@ -239,6 +268,7 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
   const enableHdr = (route.build || route.gl) && route.hdrSpoof;
   const effectiveSdkSpoof = route.build && route.sdkSpoof;
 
+  push('META:CONF_SCHEMA', '2');
   push('META:ENABLE_BUILD', route.build ? '1' : '0');
   push('META:ENABLE_PROP', anyProp ? '1' : '0');
   push('META:PROP_MODE', propMode);
@@ -317,9 +347,15 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
       const eq = tr.indexOf('=');
       if (eq > 0) {
         const k = tr.slice(0, eq).trim();
-        if (isBlockedCustomProp(k, effectiveSdkSpoof)) continue;
+        const v = tr.slice(eq + 1).trim();
+        if (!isValidPropKey(k)) continue;
+        if (!effectiveSdkSpoof && isSdkSensitiveProp(k)) continue;
         explicitCustomKeys.add(k);
-        explicitCustomLines.push(tr);
+        if (v === '' || v === '__EMPTY__') {
+          explicitCustomLines.push(`PROP_CUSTOM_EMPTY:${k}=1`);
+        } else {
+          explicitCustomLines.push(`PROP_CUSTOM:${k}=${v}`);
+        }
       }
     }
   };
@@ -329,8 +365,8 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
   const pushProp = (k: string, v: string | number | undefined, patchOnly: boolean) => {
     const kt = k.trim();
     const vt = v === undefined ? '' : String(v).trim();
-    if (!kt || vt.length === 0 || explicitCustomKeys.has(kt)) return;
-    lines.push(patchOnly ? `PROP_PATCH:${kt}=${vt}` : `${kt}=${vt}`);
+    if (!isValidPropKey(kt) || vt.length === 0 || explicitCustomKeys.has(kt)) return;
+    lines.push(patchOnly ? `PROP_PATCH:${kt}=${vt}` : `PROP:${kt}=${vt}`);
   };
 
   if (route.build) {
@@ -347,6 +383,12 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
     push('BUILD:HOST', tpl.BUILD_HOST);
     push('BUILD:USER', tpl.BUILD_USER);
     push('BUILD:FINGERPRINT', tpl.FINGERPRINT);
+
+    push('BUILD:BRAND_FOR_ATTESTATION', tpl.BRAND_FOR_ATTESTATION);
+    push('BUILD:MANUFACTURER_FOR_ATTESTATION', tpl.MANUFACTURER_FOR_ATTESTATION);
+    push('BUILD:MODEL_FOR_ATTESTATION', tpl.MODEL_FOR_ATTESTATION);
+    push('BUILD:DEVICE_FOR_ATTESTATION', tpl.DEVICE_FOR_ATTESTATION);
+    push('BUILD:PRODUCT_FOR_ATTESTATION', tpl.PRODUCT_FOR_ATTESTATION);
 
     const fpPair = parseFingerprintTypeTags(tpl.FINGERPRINT);
     if (fpPair) {
@@ -398,6 +440,18 @@ export function compileModularConfInTs(rawTpl: DeviceTemplate, rawRoute: AppRout
       pushProp(`ro.${part}build.display.id`, tpl.DISPLAY_ID, isPartition);
       pushProp(`ro.${part}build.version.incremental`, tpl.INCREMENTAL, isPartition);
       pushProp(`ro.${part}build.fingerprint`, tpl.FINGERPRINT, isPartition);
+    }
+    for (const part of ['', 'vendor.', 'odm.']) {
+      const isPartition = part.length > 0;
+      pushProp(`ro.product.${part}brand_for_attestation`, tpl.BRAND_FOR_ATTESTATION, isPartition);
+      pushProp(
+        `ro.product.${part}manufacturer_for_attestation`,
+        tpl.MANUFACTURER_FOR_ATTESTATION,
+        isPartition
+      );
+      pushProp(`ro.product.${part}model_for_attestation`, tpl.MODEL_FOR_ATTESTATION, isPartition);
+      pushProp(`ro.product.${part}device_for_attestation`, tpl.DEVICE_FOR_ATTESTATION, isPartition);
+      pushProp(`ro.product.${part}name_for_attestation`, tpl.PRODUCT_FOR_ATTESTATION, isPartition);
     }
     pushProp('ro.product.build.id', tpl.BUILD_ID, true);
     pushProp('ro.product.build.fingerprint', tpl.FINGERPRINT, true);

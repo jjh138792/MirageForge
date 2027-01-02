@@ -91,6 +91,31 @@ pub fn parse_build_prop(raw_text: &str, custom_id: Option<&str>) -> Option<Devic
         "ro.product.build.characteristics",
         "ro.system.build.characteristics",
     ]);
+    let brand_for_attestation = pick(&[
+        "ro.product.brand_for_attestation",
+        "ro.product.vendor.brand_for_attestation",
+        "ro.product.odm.brand_for_attestation",
+    ]);
+    let manufacturer_for_attestation = pick(&[
+        "ro.product.manufacturer_for_attestation",
+        "ro.product.vendor.manufacturer_for_attestation",
+        "ro.product.odm.manufacturer_for_attestation",
+    ]);
+    let model_for_attestation = pick(&[
+        "ro.product.model_for_attestation",
+        "ro.product.vendor.model_for_attestation",
+        "ro.product.odm.model_for_attestation",
+    ]);
+    let device_for_attestation = pick(&[
+        "ro.product.device_for_attestation",
+        "ro.product.vendor.device_for_attestation",
+        "ro.product.odm.device_for_attestation",
+    ]);
+    let product_for_attestation = pick(&[
+        "ro.product.name_for_attestation",
+        "ro.product.vendor.name_for_attestation",
+        "ro.product.odm.name_for_attestation",
+    ]);
     let soc_manufacturer = pick(&["ro.soc.manufacturer"]);
     let soc_model = pick(&["ro.soc.model", "ro.mediatek.platform", "ro.chipname"]);
     let supported_abis = pick(&["ro.product.cpu.abilist", "ro.system.product.cpu.abilist"]);
@@ -233,6 +258,11 @@ pub fn parse_build_prop(raw_text: &str, custom_id: Option<&str>) -> Option<Devic
         hardware,
         bootloader,
         characteristics,
+        brand_for_attestation,
+        manufacturer_for_attestation,
+        model_for_attestation,
+        device_for_attestation,
+        product_for_attestation,
         soc_manufacturer,
         soc_model,
         supported_abis,

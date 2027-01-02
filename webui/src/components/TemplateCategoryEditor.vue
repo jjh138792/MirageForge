@@ -597,6 +597,31 @@ async function handleSaveTemplate() {
                     <input v-model="form.FINGERPRINT" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
                   </label>
                 </div>
+
+                <!-- Android 15+ 认证身份字段（可选，留空原生） -->
+                <div class="sub-section-head">{{ t('tplEditor.subAttestationHead') }}</div>
+                <div class="form-grid">
+                  <label>
+                    <span>{{ t('tplEditor.lblBrandAttest') }}</span>
+                    <input v-model="form.BRAND_FOR_ATTESTATION" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
+                  </label>
+                  <label>
+                    <span>{{ t('tplEditor.lblMfrAttest') }}</span>
+                    <input v-model="form.MANUFACTURER_FOR_ATTESTATION" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
+                  </label>
+                  <label>
+                    <span>{{ t('tplEditor.lblModelAttest') }}</span>
+                    <input v-model="form.MODEL_FOR_ATTESTATION" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
+                  </label>
+                  <label>
+                    <span>{{ t('tplEditor.lblDeviceAttest') }}</span>
+                    <input v-model="form.DEVICE_FOR_ATTESTATION" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
+                  </label>
+                  <label class="span-2">
+                    <span>{{ t('tplEditor.lblProductAttest') }}</span>
+                    <input v-model="form.PRODUCT_FOR_ATTESTATION" class="liquid-input" :placeholder="t('tplEditor.emptyNativePh')" />
+                  </label>
+                </div>
               </div>
 
               <!-- CPU 拓扑与频率 -->
@@ -655,7 +680,7 @@ async function handleSaveTemplate() {
                   </label>
                   <label>
                     <span>{{ t('tplEditor.lblCpuMaxFreq') }}</span>
-                    <input v-model.number="form.CPU_MAX_FREQ" type="number" min="0" class="liquid-input" />
+                    <input v-model.number="form.CPU_MAX_FREQ" type="number" min="0" max="10000000" class="liquid-input" />
                   </label>
                   <label class="span-2">
                     <span>{{ t('tplEditor.lblCpuClusters') }}</span>

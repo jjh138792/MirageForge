@@ -37,6 +37,16 @@ export interface AppSettings {
   autoRestartOnSave: boolean;
 }
 
+export interface TemplateMeta {
+  source?: string;
+  category?: string;
+  author?: string;
+  version?: string;
+  version_code?: number;
+  description?: string;
+  upstream_key?: string;
+}
+
 export interface DeviceTemplate {
   id: string;
   name: string;
@@ -49,6 +59,11 @@ export interface DeviceTemplate {
   HARDWARE: string;
   BOOTLOADER: string;
   CHARACTERISTICS: string;
+  BRAND_FOR_ATTESTATION: string;
+  MANUFACTURER_FOR_ATTESTATION: string;
+  MODEL_FOR_ATTESTATION: string;
+  DEVICE_FOR_ATTESTATION: string;
+  PRODUCT_FOR_ATTESTATION: string;
   SOC_MANUFACTURER: string;
   SOC_MODEL: string;
   SUPPORTED_ABIS: string;
@@ -100,6 +115,7 @@ export interface DeviceTemplate {
   KERNEL_RELEASE: string;
   KERNEL_VERSION: string;
   CUSTOM_PROPS: string;
+  _meta?: TemplateMeta;
 }
 
 export interface AppOverrides {
@@ -403,7 +419,6 @@ export function isAppOverridesEmpty(o?: AppOverrides | null): boolean {
 }
 
 export function createDefaultAutoSpoof(): AutoSpoofConfig {
-  // 极简安全默认：仅开启「系统属性与 Build」+ 纯 COW；高风险域默认关闭
   return {
     enabled: false,
     tplId: '',

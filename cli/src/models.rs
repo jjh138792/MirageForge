@@ -124,6 +124,10 @@ where
     }
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 pub fn sanitize_prop_mode(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "cow" => "cow".into(),
@@ -187,6 +191,24 @@ fn default_cpu_mode_minimal() -> String { "minimal".into() }
 fn default_process_scope_smart() -> String { "smart".into() }
 fn default_one_u32() -> u32 { 1 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TemplateMeta {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub category: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(default, deserialize_with = "de_u32_flex", skip_serializing_if = "is_zero_u32")]
+    pub version_code: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub upstream_key: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DeviceTemplate {
     #[serde(default)]
@@ -211,6 +233,16 @@ pub struct DeviceTemplate {
     pub bootloader: String,
     #[serde(rename = "CHARACTERISTICS", default)]
     pub characteristics: String,
+    #[serde(rename = "BRAND_FOR_ATTESTATION", default)]
+    pub brand_for_attestation: String,
+    #[serde(rename = "MANUFACTURER_FOR_ATTESTATION", default)]
+    pub manufacturer_for_attestation: String,
+    #[serde(rename = "MODEL_FOR_ATTESTATION", default)]
+    pub model_for_attestation: String,
+    #[serde(rename = "DEVICE_FOR_ATTESTATION", default)]
+    pub device_for_attestation: String,
+    #[serde(rename = "PRODUCT_FOR_ATTESTATION", default)]
+    pub product_for_attestation: String,
     #[serde(rename = "SOC_MANUFACTURER", default)]
     pub soc_manufacturer: String,
     #[serde(rename = "SOC_MODEL", default)]
@@ -305,6 +337,9 @@ pub struct DeviceTemplate {
 
     #[serde(rename = "CUSTOM_PROPS", default)]
     pub custom_props: String,
+
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<TemplateMeta>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -801,9 +836,6 @@ pub struct RuntimeStatusEntry {
     pub diag: String,
 }
 
-// ============================================================================
-// 私有 UDS JSON-RPC 协议、飞行记录仪、liblog 直读与尸检模型
-// ============================================================================
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcRequest {
     #[serde(default = "default_one_u32")]
@@ -922,9 +954,6 @@ pub struct LiblogEntry {
     pub message: String,
 }
 
-// ============================================================================
-// 零第三方依赖的 URL-Safe Base64 编解码器
-// ============================================================================
 const B64_CHARS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 pub fn base64_url_encode(data: &[u8]) -> String {
