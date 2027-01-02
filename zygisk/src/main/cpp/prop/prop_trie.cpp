@@ -63,12 +63,21 @@ bool write_prop_info_value(
     uint32_t old_serial = __atomic_load_n(&pi->serial, __ATOMIC_RELAXED);
 
     if (val.size() < PROP_VALUE_MAX) {
+        if ((old_serial & kPropLongFlag) == 0) {
+            uint32_t old_len = (old_serial >> 24) & 0xFFu;
+            if (old_len == val.size() &&
+                pi->value[val.size()] == '\0' &&
+                (val.empty() || std::memcmp(pi->value, val.data(), val.size()) == 0)) {
+                return false;
+            }
+        }
         std::memset(pi->value, 0, PROP_VALUE_MAX);
         if (!val.empty()) {
             std::memcpy(pi->value, val.data(), val.size());
         }
-        uint32_t counter = ((old_serial & 0xFFFFu) + 2u) & 0xFFFEu;
-        uint32_t new_serial = (static_cast<uint32_t>(val.size()) << 24) | counter;
+        // 保留原 serial 低位计数（清除高 8 位长度、long 标志与 dirty 位），避免 ro.* 属性出现非零修改计数
+        uint32_t preserved_low = old_serial & ~(0xFF000000u | kPropLongFlag | 1u);
+        uint32_t new_serial = (static_cast<uint32_t>(val.size()) << 24) | preserved_low;
         __atomic_store_n(&pi->serial, new_serial, __ATOMIC_RELEASE);
         return true;
     }
@@ -80,11 +89,14 @@ bool write_prop_info_value(
             char *dst = reinterpret_cast<char *>(data + pi_off + loff);
             size_t avail = data_cap - (pi_off + loff);
             size_t old_len = strnlen(dst, avail);
+            if (old_len == val.size() && std::memcmp(dst, val.data(), val.size()) == 0) {
+                return false;
+            }
             if (val.size() <= old_len) {
                 std::memcpy(dst, val.data(), val.size());
                 dst[val.size()] = '\0';
-                uint32_t counter = ((old_serial & 0xFFFFu) + 2u) & 0xFFFEu;
-                __atomic_store_n(&pi->serial, counter | kPropLongFlag, __ATOMIC_RELEASE);
+                uint32_t preserved_low = old_serial & ~(0xFF000000u | 1u);
+                __atomic_store_n(&pi->serial, preserved_low | kPropLongFlag, __ATOMIC_RELEASE);
                 return true;
             }
         }
@@ -105,8 +117,8 @@ bool write_prop_info_value(
     std::strncpy(pi->long_property.error_message, kLongPropErrMsg, sizeof(pi->long_property.error_message) - 1);
     pi->long_property.offset = long_off - pi_off;
 
-    uint32_t counter = ((old_serial & 0xFFFFu) + 2u) & 0xFFFEu;
-    __atomic_store_n(&pi->serial, counter | kPropLongFlag, __ATOMIC_RELEASE);
+    uint32_t preserved_low = old_serial & ~(0xFF000000u | 1u);
+    __atomic_store_n(&pi->serial, preserved_low | kPropLongFlag, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -130,7 +142,6 @@ PropAreaPatchResult patch_prop_area_buffer(
         if (off >= hdr->bytes_used || hdr->bytes_used - off < kPropBtHdrSize) return nullptr;
         auto *bt = reinterpret_cast<PropBtRaw *>(data + off);
         if (off == 0) {
-            // AOSP 空属性区根节点位于 data + 0 且 bytes_used 初始为 20（无 name 字节）
             return (bt->namelen == 0) ? bt : nullptr;
         }
         if (bt->namelen > 255 || off + kPropBtHdrSize + bt->namelen + 1 > hdr->bytes_used) return nullptr;
@@ -280,9 +291,6 @@ PropAreaPatchResult patch_prop_area_buffer(
         }
     }
 
-    if (res.patched_existing > 0 || res.inserted_new > 0) {
-        __atomic_fetch_add(&hdr->serial, 2u, __ATOMIC_RELEASE);
-    }
     return res;
 }
 
