@@ -1676,7 +1676,7 @@ export async function importBackupViaCli(
 
 export async function exportDiagnosticBundleViaCli() {
   triggerHaptic('medium');
-  const outPath = `/sdcard/Download/MirageForge_Diag_${Date.now()}.txt`;
+  const outPath = `/sdcard/Download/MirageForge_Diag_${Date.now()}.zip`;
   const res = await execRootShell(`${shellQuote(CLI_BIN)} probe bundle ${shellQuote(outPath)}`);
   if (res.errno === 0 && res.stdout.includes('true')) {
     triggerHaptic('success');

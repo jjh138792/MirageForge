@@ -14,6 +14,8 @@ import {
   Download,
   AlertTriangle,
 } from 'lucide-vue-next';
+import { marked } from 'marked';
+import DOMPurify from 'dompurify';
 import { useI18n } from '../i18n';
 import { triggerHaptic } from '../bridge/ksu-io';
 import { mirageStore, fetchChangelogContent } from '../store/mirageStore';
@@ -29,34 +31,18 @@ const emit = defineEmits<{
 
 const { t } = useI18n();
 
-interface ParsedLogBlock {
-  type: 'h1' | 'h2' | 'h3' | 'li' | 'hr' | 'p';
-  text: string;
-}
-
-const parsedBlocks = computed<ParsedLogBlock[]>(() => {
+const renderedHtml = computed<string>(() => {
   const raw = mirageStore.updateInfo.changelogText || '';
-  if (!raw.trim()) return [];
-
-  const blocks: ParsedLogBlock[] = [];
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    if (/^---+$/.test(line) || /^\*\*\*+$/.test(line)) {
-      blocks.push({ type: 'hr', text: '' });
-    } else if (line.startsWith('### ')) {
-      blocks.push({ type: 'h3', text: line.slice(4).trim() });
-    } else if (line.startsWith('## ')) {
-      blocks.push({ type: 'h2', text: line.slice(3).trim() });
-    } else if (line.startsWith('# ')) {
-      blocks.push({ type: 'h1', text: line.slice(2).trim() });
-    } else if (/^[-*+]\s+/.test(line)) {
-      blocks.push({ type: 'li', text: line.replace(/^[-*+]\s+/, '').trim() });
-    } else {
-      blocks.push({ type: 'p', text: line });
-    }
-  }
-  return blocks;
+  if (!raw.trim()) return '';
+  const html = marked.parse(raw, {
+    gfm: true,
+    breaks: true,
+    async: false,
+  }) as string;
+  return DOMPurify.sanitize(html, {
+    ADD_TAGS: ['details', 'summary'],
+    ADD_ATTR: ['open', 'target', 'rel'],
+  });
 });
 
 watch(
@@ -122,23 +108,11 @@ function handleStartUpdate() {
             </button>
           </div>
 
-          <div v-else-if="parsedBlocks.length === 0" class="changelog-state">
+          <div v-else-if="!renderedHtml" class="changelog-state">
             <span>{{ t('ota.changelogEmpty') }}</span>
           </div>
 
-          <div v-else class="changelog-markdown">
-            <template v-for="(blk, idx) in parsedBlocks" :key="idx">
-              <h4 v-if="blk.type === 'h1'" class="md-h1">{{ blk.text }}</h4>
-              <h5 v-else-if="blk.type === 'h2'" class="md-h2">{{ blk.text }}</h5>
-              <h6 v-else-if="blk.type === 'h3'" class="md-h3">{{ blk.text }}</h6>
-              <hr v-else-if="blk.type === 'hr'" class="md-hr" />
-              <div v-else-if="blk.type === 'li'" class="md-li">
-                <span class="md-bullet"></span>
-                <span>{{ blk.text }}</span>
-              </div>
-              <p v-else class="md-p">{{ blk.text }}</p>
-            </template>
-          </div>
+          <div v-else class="changelog-markdown" v-html="renderedHtml"></div>
         </div>
 
         <div class="ota-modal-foot">
@@ -297,61 +271,130 @@ function handleStartUpdate() {
   border: 1px solid var(--glass-border);
   border-radius: 16px;
   padding: 14px 16px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.changelog-markdown :deep(h1),
+.changelog-markdown :deep(h2),
+.changelog-markdown :deep(h3),
+.changelog-markdown :deep(h4) {
+  font-weight: 800;
+  line-height: 1.35;
+  margin: 12px 0 6px;
+}
+
+.changelog-markdown :deep(h1:first-child),
+.changelog-markdown :deep(h2:first-child),
+.changelog-markdown :deep(h3:first-child) {
+  margin-top: 0;
+}
+
+.changelog-markdown :deep(h1) {
+  font-size: 15.5px;
+  color: var(--text-primary);
+}
+
+.changelog-markdown :deep(h2) {
+  font-size: 14px;
+  color: var(--accent-secondary);
+  padding-bottom: 4px;
+  border-bottom: 1px dashed var(--glass-border);
+}
+
+.changelog-markdown :deep(h3) {
+  font-size: 13px;
+  color: var(--accent-primary);
+}
+
+.changelog-markdown :deep(p) {
+  margin: 6px 0;
+  color: var(--text-secondary);
+}
+
+.changelog-markdown :deep(ul),
+.changelog-markdown :deep(ol) {
+  margin: 6px 0;
+  padding-left: 18px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
-  line-height: 1.6;
+  gap: 5px;
 }
 
-.md-h1 {
-  font-size: 15px;
-  font-weight: 800;
+.changelog-markdown :deep(li) {
   color: var(--text-primary);
-  margin-top: 4px;
 }
 
-.md-h2 {
-  font-size: 13.5px;
-  font-weight: 800;
-  color: var(--accent-secondary);
-  margin-top: 6px;
-}
-
-.md-h3 {
-  font-size: 12.5px;
+.changelog-markdown :deep(strong) {
   font-weight: 700;
-  color: var(--accent-primary);
-  margin-top: 4px;
+  color: var(--text-primary);
 }
 
-.md-hr {
+.changelog-markdown :deep(code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(var(--accent-primary-rgb), 0.14);
+  color: var(--accent-secondary);
+}
+
+.changelog-markdown :deep(pre) {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--glass-border);
+  overflow-x: auto;
+}
+
+.changelog-markdown :deep(pre code) {
+  padding: 0;
+  background: transparent;
+  color: var(--text-primary);
+}
+
+.changelog-markdown :deep(blockquote) {
+  margin: 8px 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--accent-primary);
+  background: rgba(var(--accent-primary-rgb), 0.08);
+  border-radius: 0 8px 8px 0;
+  color: var(--text-secondary);
+}
+
+.changelog-markdown :deep(hr) {
   border: none;
   border-top: 1px dashed var(--glass-border);
-  margin: 4px 0;
+  margin: 10px 0;
 }
 
-.md-li {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  font-size: 12.5px;
-  color: var(--text-primary);
-  word-break: break-word;
+.changelog-markdown :deep(a) {
+  color: var(--accent-secondary);
+  text-decoration: underline;
 }
 
-.md-bullet {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--accent-secondary);
-  margin-top: 8px;
-  flex-shrink: 0;
+.changelog-markdown :deep(details) {
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: rgba(var(--accent-primary-rgb), 0.07);
+  border: 1px solid var(--glass-border);
 }
 
-.md-p {
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  word-break: break-word;
+.changelog-markdown :deep(summary) {
+  cursor: pointer;
+  font-weight: 700;
+  color: var(--accent-primary);
+  user-select: none;
+}
+
+.changelog-markdown :deep(details[open] summary) {
+  margin-bottom: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--glass-border);
 }
 
 .ota-modal-foot {

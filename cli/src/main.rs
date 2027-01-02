@@ -17,6 +17,7 @@ mod models;
 mod probe;
 mod store;
 mod watcher;
+mod diag_bundle;
 
 use alchemy::parse_build_prop;
 use device_info::{clone_host_as_template, collect_host_device_info};
@@ -1225,7 +1226,7 @@ fn main() {
                     println!("{{\"ok\":true}}");
                 }
                 "bundle" if args.len() >= 4 => {
-                    let ok = ProbeDoctor::export_diagnostic_bundle(&store, &args[3]);
+                    let ok = diag_bundle::export_diagnostic_bundle_zip(&store, &args[3]);
                     println!("{{\"ok\":{}}}", ok);
                     if !ok {
                         process::exit(1);
